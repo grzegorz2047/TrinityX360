@@ -297,6 +297,7 @@ checks=(
   check-net-read-ahead.cpp         # fix 250
   check-net-share-web.cpp          # fix 252
   check-net-private-files.cpp      # fix 255
+  check-kinect-ghost.cpp           # fix 183 (test only)
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -577,6 +578,7 @@ declare -A fix_of=(
   [check-net-read-ahead.cpp]=250
   [check-net-share-web.cpp]=252
   [check-net-private-files.cpp]=255
+  [check-kinect-ghost.cpp]=183
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
 # line in build/fix-checks/<check>.includes for compile-one.sh.
