@@ -1,0 +1,546 @@
+diff --git a/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_backend.cc b/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_backend.cc
+--- a/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_backend.cc
++++ b/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_backend.cc
+@@ -23,6 +23,7 @@
+ #include "xenia/cpu/backend/x64/x64_code_cache.h"
+ #include "xenia/cpu/backend/x64/x64_emitter.h"
+ #include "xenia/cpu/backend/x64/x64_function.h"
++#include "xenia/cpu/backend/x64/x64_jit_entry_align_diag.h"  // test 201
+ #include "xenia/cpu/backend/x64/x64_sequences.h"
+ #include "xenia/cpu/backend/x64/x64_stack_layout.h"
+ #include "xenia/cpu/breakpoint.h"
+@@ -31,6 +32,7 @@
+ #include "xenia/cpu/xex_module.h"
+ 
+ DECLARE_bool(record_mmio_access_exceptions);
++DECLARE_bool(jit_entry_align_diag);  // test 201
+ 
+ DEFINE_int64(max_stackpoints, 65536,
+              "Max number of host->guest stack mappings we can record.", "x64");
+@@ -1081,6 +1083,18 @@
+       ecx);  // set next stackpoint index to be after the one we restored to
+   jmp(r8);
+   L(skip_adjust);
++  if (cvars::jit_entry_align_diag) {
++    // Test 201 (diagnostic): the helper runs only when rsp is not 0 mod 16 in
++    // a body, and this path returns with rsp as it was. rax is this helper's
++    // scratch already (stackpoint depth); r8 is where it returns to.
++    mov(rax, reinterpret_cast<uint64_t>(
++                 &jit_entry_align::g_counters.skip_adjust));
++    lock();
++    inc(qword[rax]);
++    mov(rax, reinterpret_cast<uint64_t>(
++                 &jit_entry_align::g_counters.last_skip_adjust_site));
++    mov(qword[rax], r8);
++  }
+   pop(rbx);
+   jmp(r8);  // return to caller
+   code_offsets.prolog_stack_alloc = getSize();
+@@ -1841,6 +1855,7 @@
+ }
+ void X64Backend::DeinitializeBackendContext(void* ctx) {
+   X64BackendContext* bctx = BackendContextForGuestContext(ctx);
++  jit_entry_align::MaybeReport(this, true);  // test 201: counters at thread exit
+ 
+   if (bctx->stackpoints) {
+     delete[] bctx->stackpoints;
+diff --git a/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_emitter.cc b/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_emitter.cc
+--- a/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_emitter.cc
++++ b/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_emitter.cc
+@@ -11,8 +11,11 @@
+ 
+ #include <stddef.h>
+ 
++#include <chrono>
+ #include <climits>
+ #include <cstring>
++#include <iterator>
++#include <string>
+ 
+ #include "third_party/fmt/include/fmt/format.h"
+ #include "xenia/base/assert.h"
+@@ -27,6 +30,7 @@
+ #include "xenia/cpu/backend/x64/x64_backend.h"
+ #include "xenia/cpu/backend/x64/x64_code_cache.h"
+ #include "xenia/cpu/backend/x64/x64_function.h"
++#include "xenia/cpu/backend/x64/x64_jit_entry_align_diag.h"  // test 201
+ #include "xenia/cpu/backend/x64/x64_sequences.h"
+ #include "xenia/cpu/backend/x64/x64_stack_layout.h"
+ #include "xenia/cpu/cpu_flags.h"
+@@ -58,6 +62,14 @@
+               "power of 2, 16 is the recommended value. Results in larger "
+               "icache usage, but potentially faster loops",
+               "x64");
++// Test 201 (DIAGNOSTIC, test images only, never a candidate): on in the test
++// build that carries it.
++DEFINE_bool(jit_entry_align_diag, true,
++            "Test 201 diagnostic: check that the host stack is 8 mod 16 at "
++            "every guest function entry and log where it is not (rare, capped "
++            "lines), with counters of ResolveLongjmp landings and stack sync "
++            "skip_adjust hits.",
++            "x64");
+ #if XE_X64_PROFILER_AVAILABLE == 1
+ DEFINE_bool(instrument_call_times, false,
+             "Compute time taken for functions, for profiling guest code",
+@@ -169,6 +181,27 @@
+   return new_execute_address;
+ }
+ 
++// Test 201 (diagnostic): the entry check of a guest function and its
++// out-of-line tail (jit_entry_align::EmitEntryCheck and
++// EmitMisalignedEntryTail, shared with tools/check-jit-entry-align.cpp).
++// Nothing else changes: rsp and every register are the same afterwards, so
++// the function runs exactly as without it.
++static void EmitJitEntryAlignCheck(X64Emitter& e, uint32_t guest_function) {
++  Xbyak::Label& resume = e.NewCachedLabel();
++  Xbyak::Label& misaligned = e.AddToTail(
++      [guest_function, &resume](X64Emitter& e, Xbyak::Label& tail) {
++        e.L(tail);
++        jit_entry_align::EmitMisalignedEntryTail(
++            e, e.NewCachedLabel(), resume, e.GetContextReg(), guest_function,
++            &jit_entry_align::g_counters.entry_hits,
++            &jit_entry_align::g_counters.lines_full,
++            reinterpret_cast<const void*>(
++                &jit_entry_align::LogMisalignedEntry));
++      });
++  jit_entry_align::EmitEntryCheck(e, misaligned);
++  e.L(resume);
++}
++
+ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
+   Xbyak::Label epilog_label;
+   epilog_label_ = &epilog_label;
+@@ -213,6 +246,10 @@
+   func_info.stack_size = stack_size;
+   stack_size_ = stack_size;
+ 
++  // Test 201 (diagnostic): rsp at entry, before the stackpoint and the adjust.
++  if (cvars::jit_entry_align_diag) {
++    EmitJitEntryAlignCheck(*this, current_guest_function_);
++  }
+   PushStackpoint();
+   sub(rsp, (uint32_t)stack_size);
+ 
+@@ -549,6 +586,19 @@
+     if (flags && flags->is_return_site) {
+       if (uint64_t host_address = ResolveLongjmp(
+               guest_context, static_cast<uint32_t>(target_address), 0)) {
++        if (cvars::jit_entry_align_diag) {
++          // Test 201 (diagnostic): the thunk jumps into the middle of a
++          // function with the return address still pushed.
++          auto& counters = jit_entry_align::g_counters;
++          counters.resolve_longjmp.fetch_add(1, std::memory_order_relaxed);
++          counters.last_longjmp_guest.store(
++              static_cast<uint32_t>(target_address), std::memory_order_relaxed);
++          counters.last_longjmp_host.store(host_address,
++                                           std::memory_order_relaxed);
++          jit_entry_align::MaybeReport(
++              static_cast<X64Backend*>(thread_state->processor()->backend()),
++              false);
++        }
+         return host_address;
+       }
+     }
+@@ -559,8 +609,160 @@
+   auto x64_fn = static_cast<X64Function*>(fn);
+   uint64_t addr = reinterpret_cast<uint64_t>(x64_fn->machine_code());
+ 
++  if (cvars::jit_entry_align_diag) {
++    // Test 201: the counters line, every 30 s at most.
++    jit_entry_align::MaybeReport(
++        static_cast<X64Backend*>(thread_state->processor()->backend()), false);
++  }
+   return addr;
+ }
++
++namespace jit_entry_align {
++// Test 201 (diagnostic). These run on a guest thread whose host stack may be
++// misaligned (MaybeReport from ResolveFunction), so they realign their own
++// frame: what they call (fmt, the logger) may use aligned SSE spills.
++#if defined(__GNUC__) || defined(__clang__)
++#define XE_TEST201_REALIGN __attribute__((force_align_arg_pointer))
++#else
++#define XE_TEST201_REALIGN
++#endif
++
++static std::mutex report_mutex_;
++static uint64_t last_report_ms_ = 0;
++static Snapshot last_reported_;
++
++static uint64_t SteadyMs() {
++  return static_cast<uint64_t>(
++      std::chrono::duration_cast<std::chrono::milliseconds>(
++          std::chrono::steady_clock::now().time_since_epoch())
++          .count());
++}
++
++// The guest function a JIT host address belongs to, 0 if none.
++static uint32_t GuestFunctionOf(X64Backend* backend, uint64_t host_address,
++                                uint32_t* out_guest_site) {
++  if (out_guest_site) {
++    *out_guest_site = 0;
++  }
++  GuestFunction* function =
++      backend && host_address
++          ? backend->code_cache()->LookupFunction(host_address)
++          : nullptr;
++  if (!function) {
++    return 0;
++  }
++  if (out_guest_site) {
++    *out_guest_site = function->MapMachineCodeToGuestAddress(
++        static_cast<uintptr_t>(host_address));
++  }
++  return function->address();
++}
++
++XE_TEST201_REALIGN void MaybeReport(X64Backend* backend, bool at_thread_exit) {
++  if (!cvars::jit_entry_align_diag) {
++    return;
++  }
++  const Snapshot now = SnapshotOf(g_counters);
++  if (!now.any()) {
++    return;
++  }
++  {
++    std::lock_guard<std::mutex> lock(report_mutex_);
++    const uint64_t now_ms = SteadyMs();
++    if (!ReportDue(now_ms, last_report_ms_, at_thread_exit, now,
++                   last_reported_)) {
++      return;
++    }
++    last_report_ms_ = now_ms;
++    last_reported_ = now;
++  }
++  const uint64_t skip_site =
++      g_counters.last_skip_adjust_site.load(std::memory_order_relaxed);
++  const uint64_t longjmp_host =
++      g_counters.last_longjmp_host.load(std::memory_order_relaxed);
++  XELOGW(
++      "JIT entry align (test 201): counters{}: misaligned guest function "
++      "entries {} ({} lines, cap {}); ResolveFunction to a mid-function return "
++      "site (ResolveLongjmp) {} (last guest {:08X} -> host {:X} in guest "
++      "function {:08X}); stack sync skip_adjust (rsp left misaligned) {} "
++      "(last return to host {:X} in guest function {:08X})",
++      at_thread_exit ? " at guest thread exit" : "", now.entry_hits,
++      g_counters.entry_logged.load(std::memory_order_relaxed), kMaxLines,
++      now.resolve_longjmp,
++      g_counters.last_longjmp_guest.load(std::memory_order_relaxed),
++      longjmp_host, GuestFunctionOf(backend, longjmp_host, nullptr),
++      now.skip_adjust, skip_site, GuestFunctionOf(backend, skip_site, nullptr));
++}
++
++XE_TEST201_REALIGN void LogMisalignedEntry(void* raw_context,
++                                           uint64_t guest_function,
++                                           uint64_t incoming_rsp) {
++  auto guest_context = reinterpret_cast<ppc::PPCContext_s*>(raw_context);
++  auto backend =
++      static_cast<X64Backend*>(guest_context->processor->backend());
++  const uint64_t return_address =
++      *reinterpret_cast<const uint64_t*>(incoming_rsp);
++  uint32_t caller_site = 0;
++  const uint32_t caller_function =
++      GuestFunctionOf(backend, return_address, &caller_site);
++  const bool take = g_lines.Take(
++      LineKey(static_cast<uint32_t>(guest_function), caller_function));
++  if (g_lines.full()) {
++    g_counters.lines_full.store(1, std::memory_order_relaxed);
++  }
++  if (!take) {
++    MaybeReport(backend, false);
++    return;
++  }
++  g_counters.entry_logged.fetch_add(1, std::memory_order_relaxed);
++
++  // The innermost stackpoints: the frames below this entry (this function
++  // has not pushed its own yet). host_stack_ is each frame's entry rsp, so the
++  // first one that is not 8 mod 16 is the first frame entered misaligned.
++  std::string top;
++  X64BackendContext* bctx = backend->BackendContextForGuestContext(raw_context);
++  const uint32_t depth = bctx->current_stackpoint_depth;
++  if (bctx->stackpoints) {
++    for (uint32_t i = 0; i < kTopStackpoints && i < depth; ++i) {
++      const X64BackendStackpoint& sp = bctx->stackpoints[depth - 1 - i];
++      uint64_t frame_return = 0;
++      // Live outer frames sit above this rsp on the same thread stack.
++      if (sp.host_stack_ >= incoming_rsp &&
++          sp.host_stack_ - incoming_rsp < (uint64_t(16) << 20) &&
++          !(sp.host_stack_ & 7)) {
++        frame_return = *reinterpret_cast<const uint64_t*>(sp.host_stack_);
++      }
++      uint32_t frame_site = 0;
++      const uint32_t frame_caller =
++          GuestFunctionOf(backend, frame_return, &frame_site);
++      fmt::format_to(std::back_inserter(top),
++                     " [{}: host {:X} ({} mod 16) r1 {:08X} lr {:08X}, "
++                     "returns to {:08X} at {:08X}]",
++                     depth - 1 - i, sp.host_stack_, sp.host_stack_ & 15,
++                     sp.guest_stack_, sp.guest_return_address_, frame_caller,
++                     frame_site);
++    }
++  }
++  const uint64_t skip_site =
++      g_counters.last_skip_adjust_site.load(std::memory_order_relaxed);
++  const Snapshot now = SnapshotOf(g_counters);
++  XELOGW(
++      "JIT entry align (test 201): thread {} entered guest function {:08X} "
++      "with rsp {:X} ({} mod 16, should be 8), called from JIT {:X} = guest "
++      "function {:08X} at {:08X}; r1 {:08X} lr {:08X}; stackpoint depth "
++      "{}{}; so far: misaligned entries {}, ResolveLongjmp landings {} (last "
++      "guest {:08X}), skip_adjust {} (last in guest function {:08X})",
++      guest_context->thread_id, static_cast<uint32_t>(guest_function),
++      incoming_rsp, incoming_rsp & 15, return_address, caller_function,
++      caller_site, static_cast<uint32_t>(guest_context->r[1]),
++      static_cast<uint32_t>(guest_context->lr), depth, top, now.entry_hits,
++      now.resolve_longjmp,
++      g_counters.last_longjmp_guest.load(std::memory_order_relaxed),
++      now.skip_adjust, GuestFunctionOf(backend, skip_site, nullptr));
++  MaybeReport(backend, false);
++}
++#undef XE_TEST201_REALIGN
++}  // namespace jit_entry_align
+ 
+ // Where a dynamic code branch to the instruction after a call continues in
+ // translated code, or 0. While the frame of that call is live, the branch
+diff --git a/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_jit_entry_align_diag.h b/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_jit_entry_align_diag.h
+new file mode 100644
+--- /dev/null
++++ b/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_jit_entry_align_diag.h
+@@ -0,0 +1,237 @@
++/**
++ ******************************************************************************
++ * Test 201 (DIAGNOSTIC, test images only, never a candidate): where does the *
++ * host stack of a guest thread lose its 16-byte alignment?                   *
++ ******************************************************************************
++ */
++// Culdcept Saga crashed 1 start in 5 with SIGBUS in the JIT compiler
++// (X64Emitter::Emit(HIRBuilder*), an aligned vmovaps spill): the resolve
++// thunk was entered with rsp 0 mod 16 instead of 8 mod 16, within the first
++// JIT frames of a new guest thread. X64Emitter::Emit checks rsp at every
++// guest function entry (before PushStackpoint and the stack adjust) and an
++// out-of-line tail calls the logger here for an entry that is not 8 mod 16.
++// The logger writes one rare line per distinct (function, caller function)
++// pair, up to kMaxLines in the whole run, and counts the rest. Two places that
++// can leave rsp misaligned are counted as well: ResolveFunction returning a
++// ResolveLongjmp mid-function address, and the stack synchronization helper's
++// skip_adjust path. Those counters are reported every 30 s (from the logger
++// and ResolveFunction) and at guest thread exit, when they changed.
++//
++// Only the pure parts live here so tools/check-jit-entry-align.cpp can drive
++// them without the emulator.
++
++#ifndef XENIA_CPU_BACKEND_X64_X64_JIT_ENTRY_ALIGN_DIAG_H_
++#define XENIA_CPU_BACKEND_X64_X64_JIT_ENTRY_ALIGN_DIAG_H_
++
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <mutex>
++
++#include "third_party/xbyak/xbyak/xbyak.h"
++
++namespace xe {
++namespace cpu {
++namespace backend {
++namespace x64 {
++class X64Backend;
++namespace jit_entry_align {
++
++// Lines the entry logger writes in the whole run. Every later misaligned
++// entry is only counted (entry_hits), by the emitted code itself.
++constexpr size_t kMaxLines = 32;
++// Report interval of the counters.
++constexpr uint64_t kReportIntervalMs = 30000;
++// Stackpoints listed per line (the innermost ones).
++constexpr uint32_t kTopStackpoints = 4;
++
++// At a guest function's entry the call has pushed the return address, so a
++// correctly aligned host stack is 8 mod 16 there (SysV and Win64 alike).
++constexpr bool EntryMisaligned(uint64_t rsp) { return (rsp & 15) != 8; }
++
++// The dedupe key of one line: the entered function and the guest function
++// whose JIT code made the call (0 when the return address is not JIT code).
++constexpr uint64_t LineKey(uint32_t guest_function, uint32_t caller_function) {
++  return (uint64_t(guest_function) << 32) | caller_function;
++}
++
++// Allows one line per distinct key, up to kCap keys. Thread-safe.
++template <size_t kCap>
++class LineLimiter {
++ public:
++  // True the first time |key| is seen while fewer than kCap keys were taken.
++  bool Take(uint64_t key) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (count_ >= kCap) {
++      return false;
++    }
++    for (size_t i = 0; i < count_; ++i) {
++      if (keys_[i] == key) {
++        return false;
++      }
++    }
++    keys_[count_++] = key;
++    return true;
++  }
++  // No further key can be taken: the emitted code stops calling the logger.
++  bool full() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return count_ >= kCap;
++  }
++  size_t taken() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return count_;
++  }
++
++ private:
++  mutable std::mutex mutex_;
++  uint64_t keys_[kCap] = {};
++  size_t count_ = 0;
++};
++
++// The emitted code increments entry_hits and reads lines_full by absolute
++// address, the stack synchronization helper increments skip_adjust and stores
++// the host address it returns to. Plain lock-free atomics.
++struct Counters {
++  std::atomic<uint64_t> entry_hits{0};    // misaligned guest function entries
++  std::atomic<uint64_t> entry_logged{0};  // of those, lines written
++  std::atomic<uint64_t> resolve_longjmp{0};  // ResolveFunction -> mid-function
++  std::atomic<uint32_t> last_longjmp_guest{0};
++  std::atomic<uint64_t> last_longjmp_host{0};
++  std::atomic<uint64_t> skip_adjust{0};       // sync helper left rsp as it was
++  std::atomic<uint64_t> last_skip_adjust_site{0};  // host address it returned to
++  std::atomic<uint8_t> lines_full{0};  // 1 once the limiter is full
++};
++static_assert(sizeof(std::atomic<uint64_t>) == 8, "lock inc qword");
++static_assert(sizeof(std::atomic<uint8_t>) == 1, "cmp byte");
++
++struct Snapshot {
++  uint64_t entry_hits = 0;
++  uint64_t resolve_longjmp = 0;
++  uint64_t skip_adjust = 0;
++  bool operator==(const Snapshot& o) const {
++    return entry_hits == o.entry_hits && resolve_longjmp == o.resolve_longjmp &&
++           skip_adjust == o.skip_adjust;
++  }
++  bool any() const { return entry_hits || resolve_longjmp || skip_adjust; }
++};
++
++inline Snapshot SnapshotOf(const Counters& c) {
++  Snapshot s;
++  s.entry_hits = c.entry_hits.load(std::memory_order_relaxed);
++  s.resolve_longjmp = c.resolve_longjmp.load(std::memory_order_relaxed);
++  s.skip_adjust = c.skip_adjust.load(std::memory_order_relaxed);
++  return s;
++}
++
++// Whether a counters line is due: never while every counter is 0 or nothing
++// changed since the last line; the first one, and at thread exit, at once;
++// otherwise once kReportIntervalMs passed since the last line.
++inline bool ReportDue(uint64_t now_ms, uint64_t last_report_ms,
++                      bool at_thread_exit, const Snapshot& now,
++                      const Snapshot& last_reported) {
++  if (!now.any() || now == last_reported) {
++    return false;
++  }
++  if (at_thread_exit || !last_reported.any()) {
++    return true;
++  }
++  return now_ms - last_report_ms >= kReportIntervalMs;
++}
++
++// The global state of the diagnostic (one emulator per process).
++inline Counters g_counters;
++inline LineLimiter<kMaxLines> g_lines;
++
++// Defined in x64_emitter.cc. Called by the emitted entry check's tail with an
++// aligned stack: |raw_context| is the PPCContext, |incoming_rsp| the rsp at
++// the function's first instruction ([incoming_rsp] = JIT return address).
++void LogMisalignedEntry(void* raw_context, uint64_t guest_function,
++                        uint64_t incoming_rsp);
++// Defined in x64_emitter.cc: the counters line when ReportDue says so.
++// |backend| (may be null) maps the last host addresses to guest functions.
++void MaybeReport(X64Backend* backend, bool at_thread_exit);
++
++// The code. Both templates take any Xbyak::CodeGenerator (X64Emitter in the
++// emulator, a plain generator in the host check).
++
++// At the function's first instruction: to |misaligned| unless rsp is 8 mod 16.
++// Flags only, no register touched (flags are dead at a function entry).
++template <typename Gen>
++void EmitEntryCheck(Gen& e, const Xbyak::Label& misaligned) {
++  e.test(e.spl, 15);
++  e.jz(misaligned, Xbyak::CodeGenerator::T_NEAR);  // 0 mod 16 (Culdcept)
++  e.test(e.spl, 7);
++  e.jnz(misaligned, Xbyak::CodeGenerator::T_NEAR);  // not even 8-aligned
++}
++
++// Frame of the tail below the realigned rsp: Win64 shadow space (harmless on
++// SysV), 9 volatile GPRs padded to 80 bytes, xmm0-15.
++constexpr int kTailGprArea = 32;
++constexpr int kTailXmmArea = kTailGprArea + 80;
++constexpr uint32_t kTailFrame = kTailXmmArea + 16 * 16;
++static_assert(kTailFrame % 16 == 0, "rsp stays 16-aligned at the call");
++
++// The out-of-line tail, at the current position: count the entry
++// (|entry_hits|, lock inc qword), and unless *|lines_full| is set call
++// |logger|(context, guest_function, entry rsp) with rsp 16-aligned at the call
++// and rax, rcx, rdx, rsi, rdi, r8-r11 and xmm0-15 saved; then back to |resume|
++// with rsp and every register as they were. |done| is a fresh label.
++template <typename Gen>
++void EmitMisalignedEntryTail(Gen& e, Xbyak::Label& done,
++                             const Xbyak::Label& resume,
++                             const Xbyak::Reg64& context_reg,
++                             uint32_t guest_function, const void* entry_hits,
++                             const void* lines_full, const void* logger) {
++  const Xbyak::Reg64 saved[] = {e.rax, e.rcx, e.rdx, e.rsi, e.rdi,
++                                e.r8,  e.r9,  e.r10, e.r11};
++  e.push(e.rbp);
++  e.mov(e.rbp, e.rsp);  // [rbp + 8] = the JIT return address
++  e.push(e.rax);
++  e.mov(e.rax, reinterpret_cast<uint64_t>(entry_hits));
++  e.lock();
++  e.inc(e.qword[e.rax]);
++  e.mov(e.rax, reinterpret_cast<uint64_t>(lines_full));
++  e.cmp(e.byte[e.rax], 0);
++  e.pop(e.rax);  // flags kept
++  e.jnz(done, Xbyak::CodeGenerator::T_NEAR);  // line cap reached: only counted
++  e.and_(e.rsp, -16);
++  e.sub(e.rsp, kTailFrame);
++  for (size_t i = 0; i < sizeof(saved) / sizeof(saved[0]); ++i) {
++    e.mov(e.qword[e.rsp + kTailGprArea + int(i) * 8], saved[i]);
++  }
++  for (int i = 0; i < 16; ++i) {
++    e.vmovups(e.ptr[e.rsp + kTailXmmArea + i * 16], Xbyak::Xmm(i));
++  }
++#if defined(_WIN32)
++  e.mov(e.rcx, context_reg);
++  e.mov(e.edx, guest_function);
++  e.lea(e.r8, e.ptr[e.rbp + 8]);
++#else
++  if (context_reg.getIdx() != e.rdi.getIdx()) {
++    e.mov(e.rdi, context_reg);  // before esi, the JIT's context is rsi
++  }
++  e.mov(e.esi, guest_function);
++  e.lea(e.rdx, e.ptr[e.rbp + 8]);
++#endif
++  e.mov(e.rax, reinterpret_cast<uint64_t>(logger));
++  e.call(e.rax);
++  for (int i = 0; i < 16; ++i) {
++    e.vmovups(Xbyak::Xmm(i), e.ptr[e.rsp + kTailXmmArea + i * 16]);
++  }
++  for (size_t i = 0; i < sizeof(saved) / sizeof(saved[0]); ++i) {
++    e.mov(saved[i], e.qword[e.rsp + kTailGprArea + int(i) * 8]);
++  }
++  e.mov(e.rsp, e.rbp);
++  e.L(done);
++  e.pop(e.rbp);
++  e.jmp(resume, Xbyak::CodeGenerator::T_NEAR);
++}
++
++}  // namespace jit_entry_align
++}  // namespace x64
++}  // namespace backend
++}  // namespace cpu
++}  // namespace xe
++
++#endif  // XENIA_CPU_BACKEND_X64_X64_JIT_ENTRY_ALIGN_DIAG_H_
