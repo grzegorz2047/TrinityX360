@@ -161,7 +161,7 @@ checks=(
   check-kinect-camera-picture.cpp  # fix 119
   check-dynamic-constants.cpp      # fix 120
   check-file-sector.cpp            # fix 121
-  check-content-checked.cpp        # fix 125
+  check-content-checked.cpp        # fixes 125 and 216
   check-sample-ticket.cpp          # fix 126
   check-vfs-host-ops.cpp           # fix 129
   check-submit-parts.cpp           # fix 130
@@ -385,7 +385,7 @@ declare -A fix_of=(
   [check-kinect-camera-picture.cpp]=119
   [check-dynamic-constants.cpp]=120
   [check-file-sector.cpp]=121
-  [check-content-checked.cpp]=125
+  [check-content-checked.cpp]=125  # fix 216 too, detected by its header when left out
   [check-sample-ticket.cpp]=126
   [check-vfs-host-ops.cpp]=129
   [check-submit-parts.cpp]=130
