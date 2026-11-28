@@ -11,7 +11,11 @@
 //  4. Response curves (1.3 / 1.6) soften mid-deflection strictly monotonically while
 //     preserving exact 0 at center and exact 32767 at full tilt;
 //  5. Right-stick anti-deadzone keeps (0, 0) at rest, lifts tiny intentional tilts
-//     immediately past the configured threshold, and stays <= 32767 at full tilt;
+//     immediately past the configured threshold, and stays <= 32767 at full tilt; with a 0% dead
+//     zone a pad resting a step off centre (+-256, +-258) still gives (0, 0) (the old code
+//     drifted 5.7%-25.6%), and the 4% rest zone is where lifting starts;
+//  5b. A diagonal at full tilt still reaches the corners with a dead zone (the old code gave
+//     (23170, 23170) at 10%), and a straight push stays straight;
 //  6. Hair triggers ignore resting noise (<12) and reach full 255 at 20% press (51);
 //  7. L1/R1 <-> L2/R2 swap exchanges bumpers and triggers cleanly without disturbing other buttons;
 //  8. Assembled tree wiring (launcher.hpp, launcher.cpp, option_groups.hpp, dualsense_input.cpp)
@@ -26,6 +30,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <system_error>
 
 #include "xbox360ps5/stick_tuning.hpp"
 
@@ -129,6 +134,55 @@ void CheckStickMath() {
     st::TuneStick(full_x, full_y, 0.05f, 1.0f, 0.20f);
     Expect(full_x == 32767 && full_y == 0, "(b) anti-deadzone preserves full deflection");
   }
+
+  // 4. Anti-deadzone with a 0% dead zone: a pad at rest a step off centre stays at rest.
+  {
+    st::Config anti{};
+    anti.right_anti_deadzone = 4;  // 20%
+    const int16_t rest[][2] = {{-256, 0}, {258, 0}, {0, -256}, {0, 258}, {258, 258}, {-256, 258}, {-256, -256}};
+    for (const auto& r : rest) {
+      uint16_t btns = 0;
+      uint8_t lt = 0, rt = 0;
+      int16_t lx = 0, ly = 0, rx = r[0], ry = r[1];
+      st::Transform(btns, lt, rt, lx, ly, rx, ry, anti);
+      if (rx != 0 || ry != 0) {
+        std::fprintf(stderr, "FAIL: (b) rest (%d, %d) with dead zone 0 and anti-deadzone 20%% gave (%d, %d)\n",
+                     r[0], r[1], rx, ry);
+        ++failures;
+      }
+    }
+    for (int a = 1; a <= 5; ++a) {
+      int16_t x = -256, y = 0;
+      st::TuneStick(x, y, 0.0f, 1.0f, a * 0.05f);
+      Expect(x == 0 && y == 0, "(b) every anti-deadzone keeps a resting pad at 0 with a 0% dead zone");
+    }
+    int16_t x = 1200, y = 0;  // 3.7%: inside the 4% rest zone
+    st::TuneStick(x, y, 0.0f, 1.0f, 0.20f);
+    Expect(x == 0 && y == 0, "(b) a tilt inside the 4% rest zone stays 0");
+    x = 1500; y = 0;  // 4.6%: lifted past 20% at once
+    st::TuneStick(x, y, 0.0f, 1.0f, 0.20f);
+    Expect(x >= 6553 && x < 7000 && y == 0, "(b) a tilt past the rest zone is lifted to the anti-deadzone");
+  }
+
+  // 5. Diagonals keep the corners; a straight push stays straight.
+  {
+    st::Config dz{};
+    dz.deadzone_left = 2;  // 10%
+    dz.deadzone_right = 2;
+    uint16_t btns = 0;
+    uint8_t lt = 0, rt = 0;
+    int16_t lx = 32767, ly = 32767, rx = -32768, ry = -32768;
+    st::Transform(btns, lt, rt, lx, ly, rx, ry, dz);
+    Expect(lx == 32767 && ly == 32767, "(b) a full diagonal reaches (32767, 32767) with a 10% dead zone");
+    Expect(rx == -32768 && ry == -32768, "(b) a full negative diagonal reaches (-32768, -32768)");
+    lx = 0; ly = 20000;
+    rx = 0; ry = 0;
+    st::Transform(btns, lt, rt, lx, ly, rx, ry, dz);
+    Expect(lx == 0 && ly > 16000 && ly < 20000, "(b) a straight push stays straight, rescaled past the edge");
+    int16_t cx = 23170, cy = 23170;  // a full circular-gate diagonal (radius 1)
+    st::TuneStick(cx, cy, 0.0f, st::CurveExponent(2), 0.0f);
+    Expect(cx >= 23160 && cy >= 23160, "(b) the curve keeps full tilt on a diagonal");
+  }
 }
 
 void CheckTriggersAndSwap() {
@@ -175,14 +229,29 @@ void CheckAssembledTree(const char* lang_dir) {
          "(d) DualSenseInput::Submit applies stick_tuning::Transform");
 
   if (lang_dir && *lang_dir) {
-    for (const char* code : {"en.txt", "pt-BR.txt", "pl.txt", "de.txt", "es.txt"}) {
-      const std::string lang = ReadText(fs::path(lang_dir) / code);
-      Expect(lang.find("Right\\sstick\\santi-deadzone = ") != std::string::npos &&
-                 lang.find("Right\\sstick\\sresponse\\scurve = ") != std::string::npos &&
-                 lang.find("Swap\\sL1/R1\\sand\\sL2/R2 = ") != std::string::npos &&
-                 lang.find("Hair\\striggers\\s(L2/R2) = ") != std::string::npos,
-             "(d) language file translates all 4 new Controls options");
+    int files = 0;
+    std::error_code ec;
+    for (const auto& item : fs::directory_iterator(lang_dir, ec)) {
+      if (item.path().extension() != ".txt") continue;
+      ++files;
+      const std::string lang = ReadText(item.path());
+      if (lang.find("Right\\sstick\\santi-deadzone = ") == std::string::npos ||
+          lang.find("Right\\sstick\\sresponse\\scurve = ") == std::string::npos ||
+          lang.find("Swap\\sL1/R1\\sand\\sL2/R2 = ") == std::string::npos ||
+          lang.find("Hair\\striggers\\s(L2/R2) = ") == std::string::npos) {
+        std::fprintf(stderr, "FAIL: (d) %s lacks one of the 4 new Controls options\n",
+                     item.path().filename().string().c_str());
+        ++failures;
+      }
     }
+    Expect(files == 16, "(d) all 16 language files read");
+    // Polish: the Controls page says "galka" for a stick (Martwa strefa prawej galki), not "drazek".
+    const std::string pl = ReadText(fs::path(lang_dir) / "pl.txt");
+    Expect(pl.find("Right\\sstick\\santi-deadzone = Anty-martwa\\sstrefa\\sprawej\\sga\xc5\x82ki") != std::string::npos &&
+               pl.find("Right\\sstick\\sresponse\\scurve = Krzywa\\sreakcji\\sprawej\\sga\xc5\x82ki") !=
+                   std::string::npos &&
+               pl.find("dr\xc4\x85\xc5\xbck") == std::string::npos,
+           "(d) Polish calls the stick 'ga\xc5\x82ka' as the Controls page does");
   }
 }
 

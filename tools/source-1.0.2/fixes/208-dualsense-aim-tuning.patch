@@ -1,5 +1,4 @@
 diff --git a/include/xbox360ps5/launcher.hpp b/include/xbox360ps5/launcher.hpp
-index 5c784b3..8df25bf 100644
 --- a/include/xbox360ps5/launcher.hpp
 +++ b/include/xbox360ps5/launcher.hpp
 @@ -121,6 +121,11 @@ struct Settings {
@@ -15,7 +14,6 @@ index 5c784b3..8df25bf 100644
    int achievement_toasts = 1;
    int web_page = 1;             // The settings page for a phone on the same network.
 diff --git a/include/xbox360ps5/option_groups.hpp b/include/xbox360ps5/option_groups.hpp
-index 8d17df8..4c2fd47 100644
 --- a/include/xbox360ps5/option_groups.hpp
 +++ b/include/xbox360ps5/option_groups.hpp
 @@ -114,6 +114,10 @@ inline constexpr Entry kEntries[] = {
@@ -40,12 +38,11 @@ index 8d17df8..4c2fd47 100644
      {"motion_phone", "A phone as a motion camera (research). It shows diagnostics."},
      {"motion_panel", "Where the motion panel is drawn over the game."},
      {"motion_map", "Shows from above where the game sees you, and where to step."},  // fix 194
-diff --git a/b/include/xbox360ps5/stick_tuning.hpp b/include/xbox360ps5/stick_tuning.hpp
+diff --git a/include/xbox360ps5/stick_tuning.hpp b/include/xbox360ps5/stick_tuning.hpp
 new file mode 100644
-index 0000000..7ca4631
 --- /dev/null
 +++ b/include/xbox360ps5/stick_tuning.hpp
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,178 @@
 +// SPDX-License-Identifier: MIT
 +// Fix 208 (tools/source-1.0.2/fixes/208-dualsense-aim-tuning.patch, GitHub issue #42):
 +// Per-game DualSense stick & trigger tuning applied live in DualSenseInput::Submit:
@@ -54,12 +51,19 @@ index 0000000..7ca4631
 +//  2. Right-stick response curve (Default 1.0 / Precise 1.3 / Extra precise 1.6): gentler
 +//     micro-aim near center while preserving full turn speed at maximum deflection;
 +//  3. Right-stick anti-deadzone (0%-25%): lifts small deflections immediately past an Xbox 360
-+//     game's hardcoded deadzone (often 20%-26.5%) while keeping exact zero at rest;
++//     game's hardcoded deadzone (often 20%-26.5%) while keeping exact zero at rest: with it on,
++//     the stick's own dead zone is at least kAntiDeadzoneRest (4%), so a pad resting a step off
++//     centre (127/129 reads +-256, 0.8%) does not turn the camera;
 +//  4. Hair triggers (L2/R2): reaches full trigger press (255) at ~20% physical pull (51/255)
 +//     with a small 5% resting noise floor (12/255);
 +//  5. L1/R1 <-> L2/R2 swap: exchanges bumpers (LB/RB) and triggers (LT/RT) per game.
 +//
 +// When all tuning options are at their defaults (0), Transform() is an exact no-op.
++// The dead zones replace Xenia's own (Settings::Apply sets its cvars to 0): Xenia zeroed each axis
++// below the dead zone and left the rest as it was; this one is radial and rescales the range past
++// it to start at 0 (a straight push keeps a small sideways part, a tilt just past the edge is
++// small, not a jump). A diagonal still reaches the corners (32767, 32767): the radius is not
++// clamped at 1, each axis is.
 +// Lock-free atomic configuration so Settings::Apply() updates live without blocking input.
 +// Header-only and self-contained so tools/check-stick-tuning.cpp exercises it directly.
 +#pragma once
@@ -76,6 +80,8 @@ index 0000000..7ca4631
 +inline constexpr uint8_t kSwapTriggerThreshold = 30;     // Standard XInput trigger digital threshold
 +inline constexpr uint8_t kHairTriggerFloor = 12;         // ~5% resting noise floor
 +inline constexpr uint8_t kHairTriggerFull = 51;          // ~20% press reaches 255
++// The least dead zone under an anti-deadzone (a share of full tilt): rest noise stays 0.
++inline constexpr float kAntiDeadzoneRest = 0.04f;
 +
 +struct Config {
 +  int deadzone_left = 0;         // 0..5 -> 0%..25% in 5% steps
@@ -150,6 +156,7 @@ index 0000000..7ca4631
 +// to a stick pair (x, y). Exact no-op when deadzone==0, curve==0, and anti_deadzone==0.
 +inline void TuneStick(int16_t& x, int16_t& y, float deadzone, float curve_exp, float anti_deadzone) {
 +  if (deadzone <= 0.0f && curve_exp == 1.0f && anti_deadzone <= 0.0f) return;
++  if (anti_deadzone > 0.0f) deadzone = std::max(deadzone, kAntiDeadzoneRest);
 +  const float fx = x >= 0 ? static_cast<float>(x) / 32767.0f : static_cast<float>(x) / 32768.0f;
 +  const float fy = y >= 0 ? static_cast<float>(y) / 32767.0f : static_cast<float>(y) / 32768.0f;
 +  const float mag = std::sqrt(fx * fx + fy * fy);
@@ -158,19 +165,19 @@ index 0000000..7ca4631
 +    y = 0;
 +    return;
 +  }
-+  // Direction unit vector (preserving exact angle) and radius clamped to [0, 1].
++  // Direction unit vector (preserving exact angle) and the radius rescaled from [dz, 1] to
++  // [0, 1]. Past 1 (a diagonal: the axes' range is a square) it is left as it is and
++  // FloatToAxis clamps each axis, so a full diagonal still gives (32767, 32767).
 +  const float ux = fx / mag;
 +  const float uy = fy / mag;
-+  const float clamped_mag = std::min(mag, 1.0f);
 +  const float denom = std::max(1.0f - deadzone, 1e-4f);
-+  float r = std::clamp((clamped_mag - deadzone) / denom, 0.0f, 1.0f);
-+  if (curve_exp != 1.0f) {
++  float r = std::max((mag - deadzone) / denom, 0.0f);
++  if (curve_exp != 1.0f && r < 1.0f) {
 +    r = std::pow(r, curve_exp);
 +  }
 +  if (anti_deadzone > 0.0f && r > 0.0f) {
 +    r = anti_deadzone + r * (1.0f - anti_deadzone);
 +  }
-+  r = std::clamp(r, 0.0f, 1.0f);
 +  x = FloatToAxis(ux * r);
 +  y = FloatToAxis(uy * r);
 +}
@@ -215,7 +222,6 @@ index 0000000..7ca4631
 +
 +}  // namespace xbox360ps5::stick_tuning
 diff --git a/platform/ps5/dualsense_input.cpp b/platform/ps5/dualsense_input.cpp
-index 268baea..ebf3b03 100644
 --- a/platform/ps5/dualsense_input.cpp
 +++ b/platform/ps5/dualsense_input.cpp
 @@ -2,6 +2,7 @@
@@ -247,18 +253,17 @@ index 268baea..ebf3b03 100644
    if (connected_ != sample.connected || std::memcmp(&next, &state_.gamepad, sizeof(next)))
      state_.packet_number = uint32_t(state_.packet_number) + 1;
 diff --git a/src/launcher.cpp b/src/launcher.cpp
-index 70400a6..2f46090 100644
 --- a/src/launcher.cpp
 +++ b/src/launcher.cpp
-@@ -44,6 +44,7 @@
- #include "xbox360ps5/write_bench.hpp"  // fix 148i
- #include "xbox360ps5/user_storage.hpp"  // fix 165
- #include "xbox360ps5/recent_list.hpp"  // fix 181
-+#include "xbox360ps5/stick_tuning.hpp"  // fix 208
- #include <thread>  // fix 148i
- #include <chrono>
- #include <functional>
-@@ -580,6 +581,16 @@ const std::vector<Option>& Options() {
+@@ -28,6 +28,7 @@
+ #include "xbox360ps5/bug_report.hpp"  // fix 93
+ #include "xbox360ps5/resolution_scale.hpp"  // fix 117
+ #include "xbox360ps5/auto_scale.hpp"  // fix 163
++#include "xbox360ps5/stick_tuning.hpp"  // fix 208: the DualSense dead zones, curve and triggers
+ #include "xbox360ps5/present_limit.hpp"  // fix 146
+ #include "xbox360ps5/video_mode.hpp"  // fix 140
+ #include "xenia/base/cvar.h"
+@@ -725,6 +726,16 @@ const std::vector<Option>& Options() {
         "Ignores small stick movements. Raise it if the character walks by itself.", dead},
        {"deadzone_right", &S::deadzone_right, 3, W::live, 0, true, "Right stick dead zone",
         "Ignores small stick movements. Raise it if the camera turns by itself.", dead},
@@ -275,7 +280,7 @@ index 70400a6..2f46090 100644
        {"motion_phone", &S::motion_phone, 3, W::live, 0, true, "Camera motion (research)",
         "Receives joints over the LAN and shows diagnostics. Does not yet provide a Kinect sensor to games. Requires the settings web page.", off_on},
        {"motion_panel", &S::motion_panel, 3, W::live, 0, true, "Motion panel",
-@@ -894,8 +905,13 @@ void Settings::Apply() const {
+@@ -1039,8 +1050,15 @@ void Settings::Apply() const {
    cvars::render_target_path_vulkan = FsiAtStart() ? "fsi" : "";
    gpu_diag::read_released_pages = released_memory != 0;
    xe::hid::cvars::vibration = vibration != 0;
@@ -283,7 +288,9 @@ index 70400a6..2f46090 100644
 -  xe::hid::cvars::right_stick_deadzone_percentage = deadzone_right * 0.05;
 +  // Fix 208 (issue #42): scaled radial deadzone, right-stick curve/anti-deadzone, hair triggers
 +  // and L1/R1 <-> L2/R2 swap run in DualSenseInput::Submit so Xenia's raw zero-clamp does not
-+  // double-clamp or erase anti-deadzone.
++  // double-clamp or erase anti-deadzone. The dead zone settings keep their values but now mean
++  // a radial dead zone with the range past it rescaled (stick_tuning.hpp), not Xenia's per-axis
++  // cut.
 +  xe::hid::cvars::left_stick_deadzone_percentage = 0.0;
 +  xe::hid::cvars::right_stick_deadzone_percentage = 0.0;
 +  stick_tuning::Set({deadzone_left, deadzone_right, right_anti_deadzone, right_response_curve,
