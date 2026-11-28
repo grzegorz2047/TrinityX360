@@ -14,7 +14,7 @@
 //      checked units in MakeRangeValid but their hash before the copy, GPU-written data never
 //      checked, the check at each part of the ring (invalidate and fire the watches), aging back
 //      to watched, the counters' line.
-// Fix 205 (xenia/gpu/content_check_placement.h): the check runs at the first reader of the GPU
+// Fix 216 (xenia/gpu/content_check_placement.h): the check runs at the first reader of the GPU
 // copy in each part of the ring (a draw, a resolve, the swap, any other request) instead of at
 // the part's start, and a part with no reader is not hashed (The Sims 3: about 6 hashes of each
 // of ~1,500 units a frame, 4.4-5.1 ms, research/sims3-perf-108).
@@ -31,7 +31,7 @@
 //      every reader of the GPU copy in the Vulkan command processor sits behind one of those
 //      hooks (UpdateBindings' texture views reached only from a draw), the switch file and its
 //      line (on or off with fix 125's checks), the counters' line.
-// Without fix 205 (--skip-fix 205) (d)-(g) are left out and (c) expects fix 125's wiring.
+// Without fix 216 (--skip-fix 216) (d)-(g) are left out and (c) expects fix 125's wiring.
 // The tree part runs from the assembled 1.0.2 tree's root (run-fix-checks.sh).
 #undef NDEBUG
 #include <cstdint>
@@ -44,9 +44,9 @@
 #include "xenia/gpu/content_check_policy.h"
 #if __has_include("xenia/gpu/content_check_placement.h")
 #include "xenia/gpu/content_check_placement.h"
-#define FIX205 1
+#define FIX216 1
 #else
-#define FIX205 0
+#define FIX216 0
 #endif
 
 namespace {
@@ -192,13 +192,13 @@ void CheckTree() {
   Expect(smh.find("void CheckContentUnits();") != std::string::npos, "the check is declared");
   const std::string pm4 = Read(gpu + "pm4_command_processor_implement.h");
   const size_t epoch = pm4.find("++xbox360ps5::frame_cost::command_chunk_epoch;");
-#if FIX205
+#if FIX216
   const size_t hook = pm4.find("  BeginContentCheckPart();", epoch);
   Expect(epoch != std::string::npos && hook != std::string::npos && hook - epoch < 400 &&
              hook < pm4.find("COMMAND_PROCESSOR::ExecutePacket()", epoch),
-         "fix 205: each part of the ring makes the check due at its start, before its packets");
+         "fix 216: each part of the ring makes the check due at its start, before its packets");
   Expect(pm4.find("  CheckContentUnits();") == std::string::npos,
-         "fix 205: no hash at the part's start left in the packet loop");
+         "fix 216: no hash at the part's start left in the packet loop");
 #else
   const size_t hook = pm4.find("  CheckContentUnits();", epoch);
   Expect(epoch != std::string::npos && hook != std::string::npos && hook - epoch < 300,
@@ -210,11 +210,11 @@ void CheckTree() {
   // The base command processor instantiates the same code: the hook is a virtual, the Vulkan one's
   // calls its shared memory.
   const std::string cp_h = Read(gpu + "command_processor.h"), vk_h = Read(gpu + "vulkan/vulkan_command_processor.h");
-#if FIX205
+#if FIX216
   Expect(cp_h.find("virtual void BeginContentCheckPart() {}") != std::string::npos &&
              vk_h.find("void BeginContentCheckPart() override {\n    shared_memory_->BeginContentCheckPart();") !=
                  std::string::npos,
-         "fix 205: the part's start reaches the Vulkan shared memory");
+         "fix 216: the part's start reaches the Vulkan shared memory");
 #else
   Expect(cp_h.find("virtual void CheckContentUnits() {}") != std::string::npos &&
              vk_h.find("void CheckContentUnits() override { shared_memory_->CheckContentUnits(); }") != std::string::npos,
@@ -222,7 +222,7 @@ void CheckTree() {
 #endif
 }
 
-#if FIX205
+#if FIX216
 namespace ccp = xe::gpu::content_check;
 
 void CheckSwitchFile() {
@@ -342,7 +342,7 @@ Event Write() { return Event{true, ccp::kReaderDraw}; }
 void CheckPlacementModel() {
   // (1) A hypothetical ring: 7 parts a frame, readers in 2 of them (several draws, a resolve,
   // the swap), the unit rewritten before every frame. Not The Sims 3's measured shape: how many
-  // of its parts reach no reader is not known yet (fix 205's skipped-parts counter bounds it).
+  // of its parts reach no reader is not known yet (fix 216's skipped-parts counter bounds it).
   std::vector<Part> frames;
   const int kFrames = 120;
   for (int f = 0; f < kFrames; ++f) {
@@ -357,12 +357,12 @@ void CheckPlacementModel() {
   const Run start = RunParts(ccp::Placement::kPartStart, frames);
   const Run first = RunParts(ccp::Placement::kFirstReader, frames);
   std::printf("hypothetical ring, 7 parts a frame, readers in 2, 120 frames: fix 125 hashed %d times, "
-              "fix 205 %d times "
+              "fix 216 %d times "
               "(%llu parts skipped); %d and %d changes found\n",
               start.hashes, first.hashes, (unsigned long long)first.skipped, start.changes_found,
               first.changes_found);
   // Hashes count only a valid unit (an invalid one is hashed at its upload): fix 125 hashes it in
-  // 5 of the 7 parts (not while it waits for its upload after a change), fix 205 at the 2 parts'
+  // 5 of the 7 parts (not while it waits for its upload after a change), fix 216 at the 2 parts'
   // first readers; the first frame has no change to find.
   Expect(first.hashes == 2 * kFrames - 1, "a part with no reader is not hashed: 2 hashes a frame instead of 5");
   Expect(start.hashes == 5 * kFrames - 1, "fix 125's placement hashes at every part's start");
@@ -396,7 +396,7 @@ void CheckPlacementModel() {
   // (3) A deterministic random ring: readers in about half the parts, writes between parts and
   // inside them, reads of every kind.
   std::vector<Part> ring;
-  uint32_t seed = 205;
+  uint32_t seed = 216;
   const auto next = [&seed] {
     seed = seed * 1664525u + 1013904223u;
     return seed >> 8;
@@ -420,7 +420,7 @@ void CheckPlacementModel() {
   }
   const Run ring_start = RunParts(ccp::Placement::kPartStart, ring);
   const Run ring_first = RunParts(ccp::Placement::kFirstReader, ring);
-  std::printf("random ring of %zu parts, %d with readers: fix 125 hashed %d times, fix 205 %d; reads behind a "
+  std::printf("random ring of %zu parts, %d with readers: fix 125 hashed %d times, fix 216 %d; reads behind a "
               "write made after their part's publication: %d and %d\n",
               ring.size(), parts_with_reader, ring_start.hashes, ring_first.hashes, ring_start.behind,
               ring_first.behind);
@@ -471,27 +471,27 @@ std::string Body(const std::string& text, const std::string& signature, size_t* 
   return "";
 }
 
-void CheckTree205() {
+void CheckTree216() {
   const std::string gpu = ".deps/xenia-canary/src/xenia/gpu/";
   const std::string sm = Read(gpu + "shared_memory.cc"), smh = Read(gpu + "shared_memory.h");
   const std::string vk = Read(gpu + "vulkan/vulkan_command_processor.cc");
-  Expect(smh.find("#include \"xenia/gpu/content_check_placement.h\"  // fix 205") != std::string::npos &&
+  Expect(smh.find("#include \"xenia/gpu/content_check_placement.h\"  // fix 216") != std::string::npos &&
              smh.find("void BeginContentCheckPart();") != std::string::npos &&
              smh.find("bool content_checks_enabled() const { return ContentChecksEnabled(); }") !=
                  std::string::npos &&
              smh.find("if (content_part_.due() && content_part_.BeforeReader(reader)) {\n      CheckContentUnits();") !=
                  std::string::npos,
-         "fix 205: the shared memory's gate, the part's start and the readers' hook");
+         "fix 216: the shared memory's gate, the part's start and the readers' hook");
   const std::string begin = Body(sm, "void SharedMemory::BeginContentCheckPart() {");
   Expect(begin.find("if (content_part_.BeginPart(content_placement_, has_units)) {\n    CheckContentUnits();") !=
              std::string::npos,
-         "fix 205: the part's start hashes only with fix 125's placement");
+         "fix 216: the part's start hashes only with fix 125's placement");
   const std::string request = Body(sm, "bool SharedMemory::RequestRange(uint32_t start, uint32_t length,");
   const size_t request_hook = request.find("CheckContentUnitsBeforeRead(content_check::kReaderRequest);");
   Expect(request_hook != std::string::npos && request_hook < request.find("kept_pending.load") &&
              request_hook < request.find("lock_free_valid.load") &&
              request_hook < request.find("request_cache_.Hit(") && request_hook < request.find("TryFindUploadRange("),
-         "fix 205: a request runs the part's check before the validity bits and the caches");
+         "fix 216: a request runs the part's check before the validity bits and the caches");
   // Each GPU-thread reader of the GPU copy runs the hook before it reads.
   size_t draw_at = 0, inner_at = 0, copy_at = 0, swap_at = 0, bindings_at = 0;
   const std::string draw = Body(vk, "bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,", &draw_at);
@@ -504,15 +504,15 @@ void CheckTree205() {
   const size_t draw_hook = draw.find("shared_memory_->CheckContentUnitsBeforeRead(");
   Expect(draw_hook != std::string::npos && draw_hook < draw.find("Fix157Serve(") &&
              draw_hook < draw.find("IssueDrawInner(") && draw.find("kReaderCopy") != std::string::npos,
-         "fix 205: a draw (a resolve in copy mode) checks first");
+         "fix 216: a draw (a resolve in copy mode) checks first");
   const size_t copy_hook = copy.find("shared_memory_->CheckContentUnitsBeforeRead(");
   Expect(copy_hook != std::string::npos && copy_hook < copy.find("render_target_cache_->Resolve(") &&
              copy_hook < copy.find("BeginSubmission("),
-         "fix 205: a resolve checks before its RequestRange of the destination");
+         "fix 216: a resolve checks before its RequestRange of the destination");
   const size_t swap_hook = swap.find("shared_memory_->CheckContentUnitsBeforeRead(");
   Expect(swap_hook != std::string::npos && swap_hook < swap.find("RequestSwapTexture(") &&
              swap_hook < swap.find("ReportRequestCacheStats()") && swap.find("kReaderSwap") != std::string::npos,
-         "fix 205: the swap checks before the front buffer and before fix 125's report ages units");
+         "fix 216: the swap checks before the front buffer and before fix 125's report ages units");
   // Every reader of the GPU copy in the Vulkan command processor is inside a hooked function
   // (IssueDrawInner is reached only from IssueDraw, and UpdateBindings, whose texture views can
   // load texture data, only from IssueDrawInner: below).
@@ -537,7 +537,7 @@ void CheckTree205() {
     }
   }
   Expect(readers >= 7 && outside == 0,
-         "fix 205: every reader of the GPU copy in the Vulkan command processor runs behind a hook");
+         "fix 216: every reader of the GPU copy in the Vulkan command processor runs behind a hook");
   int inner_calls = 0, inner_outside = 0;
   const std::string inner_call = "IssueDrawInner(";
   const size_t inner_name = inner_at == std::string::npos
@@ -548,7 +548,7 @@ void CheckTree205() {
     ++inner_calls;
     if (!(draw_at != std::string::npos && pos > draw_at && pos < draw_at + draw.size())) ++inner_outside;
   }
-  Expect(inner_calls == 1 && inner_outside == 0, "fix 205: IssueDrawInner is called from IssueDraw only");
+  Expect(inner_calls == 1 && inner_outside == 0, "fix 216: IssueDrawInner is called from IssueDraw only");
   int bindings_calls = 0, bindings_outside = 0;
   const std::string bindings_call = "UpdateBindings(";
   const size_t bindings_name = bindings_at == std::string::npos
@@ -564,34 +564,34 @@ void CheckTree205() {
   }
   Expect(!bindings.empty() && bindings.find("texture_cache_->GetActiveBindingOrNullImageView(") != std::string::npos &&
              bindings_calls >= 1 && bindings_outside == 0,
-         "fix 205: UpdateBindings (texture views that can load texture data) is called from IssueDrawInner only");
+         "fix 216: UpdateBindings (texture views that can load texture data) is called from IssueDrawInner only");
   // The switch file and the log.
-  const std::string refresh = Body(vk, "static void Fix205RefreshPlacement(SharedMemory& shared_memory) {");
+  const std::string refresh = Body(vk, "static void Fix216RefreshPlacement(SharedMemory& shared_memory) {");
   Expect(refresh.find("XBOX360PS5_DATA_ROOT \"/content-checked.txt\"") != std::string::npos &&
              refresh.find("ccp::ParseSwitchFile(text, next)") != std::string::npos &&
              refresh.find("shared_memory.SetContentCheckPlacement(next);") != std::string::npos &&
              refresh.find("std::chrono::seconds(1)") != std::string::npos &&
-             refresh.find("\"Content-checked units (fix 205): content checks on, {}, from {}{}\"") !=
+             refresh.find("\"Content-checked units (fix 216): content checks on, {}, from {}{}\"") !=
                  std::string::npos,
-         "fix 205: content-checked.txt sets the placement, read at most once a second, logged");
+         "fix 216: content-checked.txt sets the placement, read at most once a second, logged");
   const size_t refresh_on = refresh.find("const bool on = shared_memory.content_checks_enabled();");
   const size_t refresh_off =
-      refresh.find("\"Content-checked units (fix 205): content checks off, content-checked.txt not read\"");
+      refresh.find("\"Content-checked units (fix 216): content checks off, content-checked.txt not read\"");
   Expect(refresh_on != std::string::npos && refresh_off != std::string::npos &&
              refresh_on < refresh.find("std::fopen(path") && refresh_off < refresh.find("std::fopen(path") &&
              refresh.find("if (!logged || logged_on) {") != std::string::npos &&
              refresh.find("if (logged && logged_on && next == shared_memory.content_check_placement() &&") !=
                  std::string::npos,
-         "fix 205: with fix 125's checks off the line says so, the file is not read, and the line comes again "
+         "fix 216: with fix 125's checks off the line says so, the file is not read, and the line comes again "
          "when they go on or off");
-  Expect(swap.find("Fix205RefreshPlacement(*shared_memory_);") != std::string::npos,
-         "fix 205: the switch file is read at the swap");
-  Expect(sm.find("\"fix 205: {}, {} parts skipped with no reader; first reader {} draws, {} resolves, \"") !=
+  Expect(swap.find("Fix216RefreshPlacement(*shared_memory_);") != std::string::npos,
+         "fix 216: the switch file is read at the swap");
+  Expect(sm.find("\"fix 216: {}, {} parts skipped with no reader; first reader {} draws, {} resolves, \"") !=
                  std::string::npos &&
              sm.find("content_part_.TakeSkipped()") != std::string::npos,
-         "fix 205: fix 125's 120-frame line gives the placement, the skipped parts and the first readers");
+         "fix 216: fix 125's 120-frame line gives the placement, the skipped parts and the first readers");
   Expect(sm.find("DEFINE_bool(gpu_content_checked_units, true,") != std::string::npos,
-         "fix 205: the setting gpu_content_checked_units is unchanged");
+         "fix 216: the setting gpu_content_checked_units is unchanged");
 }
 #endif
 
@@ -600,15 +600,15 @@ void CheckTree205() {
 int main(int argc, char** argv) {
   CheckPolicy();
   CheckModel();
-#if FIX205
+#if FIX216
   CheckSwitchFile();
   CheckGate();
   CheckPlacementModel();
 #endif
   if (!(argc > 1 && std::string(argv[1]) == "--model-only")) {
     CheckTree();
-#if FIX205
-    CheckTree205();
+#if FIX216
+    CheckTree216();
 #endif
   }
   if (failures) {
