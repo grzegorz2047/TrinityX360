@@ -253,6 +253,7 @@ checks=(
   check-reader-wait.cpp            # fix 157
   check-readback-deliver-preset.cpp  # fix 184
   check-jit-thunk-align.cpp        # fix 200
+  check-picture-features.cpp       # fix 213
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -293,6 +294,7 @@ declare -A arguments=(
   [check-dlc-remove.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-kinect-camera-picture.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-avatar-skeleton.cpp]="$repo/tools/source-1.0.2/english/lang"
+  [check-picture-features.cpp]="$repo/tools/source-1.0.2/english/lang"
 )
 # The fix each of these checks belongs to: when a test build leaves that fix out
 # (assemble.py --skip-fix, SOURCES.json fixes_skipped) its check is not run.
@@ -474,6 +476,7 @@ declare -A fix_of=(
   [check-reader-wait.cpp]=157
   [check-readback-deliver-preset.cpp]=184
   [check-jit-thunk-align.cpp]=200
+  [check-picture-features.cpp]=213
 )
 skipped_fixes=$("$python" -I -c 'import json, sys, os
 report = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -586,6 +589,33 @@ else
     echo "pass fix 137 shaders"
   else
     echo "FAIL fix 137 shaders"
+    status=1
+  fi
+fi
+# Fix 213: UI presenter shaders (integer scaling nearest & post-scale CRT scanlines).
+echo "=== fix 213 UI shaders (glslangValidator)"
+if [[ " $skipped_fixes " == *" 213 "* ]]; then
+  echo "skip fix 213 UI shaders (fix 213 left out of this build)"
+elif ! command -v glslangValidator > /dev/null || ! command -v spirv-opt > /dev/null || ! command -v spirv-dis > /dev/null; then
+  echo "skip fix 213 UI shaders (no glslangValidator, spirv-opt and spirv-dis on the PATH)"
+else
+  ui_shader_status=0
+  mkdir -p "$tree/build/fix-checks/spirv-ui"
+  for shader in guest_output_nearest.ps.glsl guest_output_nearest_dither.ps.glsl guest_output_scanlines.ps.glsl; do
+    header="$tree/build/fix-checks/spirv-ui/$(echo "${shader%.glsl}" | tr . _).h"
+    if "$python" -I "$tree/.deps/xenia-canary/tools/build/compile_shader_spirv.py" \
+          "$tree/.deps/xenia-canary/src/xenia/ui/shaders/$shader" "$header" &&
+       grep -q 'OpEntryPoint Fragment' "$header"; then
+      echo "compiled $shader"
+    else
+      echo "FAIL: $shader"
+      ui_shader_status=1
+    fi
+  done
+  if [[ $ui_shader_status == 0 ]]; then
+    echo "pass fix 213 UI shaders"
+  else
+    echo "FAIL fix 213 UI shaders"
     status=1
   fi
 fi

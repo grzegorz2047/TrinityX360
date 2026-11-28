@@ -78,7 +78,8 @@ std::vector<Row> Table(const std::string& launcher) {
 }
 
 const std::set<std::string> kPictureKeys = {"image_filter", "antialiasing", "color_preset", "overscan_crop", "sharpness",
-                                            "dither", "stretch", "anisotropic", "present_limit", "draw_scale"};
+                                            "dither", "stretch", "integer_scaling", "scanlines", "anisotropic",
+                                            "present_limit", "draw_scale"};
 const std::set<std::string> kEmulationKeys = {
     "renderer",     "internal_resolution", "video_clock",     "vsync",           "gamma",      "depth_precision",
     "decal_bias",   "mulsc",               "fast_locks",      "memory_boost",    "dynamic_buffers",
