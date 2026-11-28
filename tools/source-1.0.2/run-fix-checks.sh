@@ -253,7 +253,7 @@ checks=(
   check-reader-wait.cpp            # fix 157
   check-readback-deliver-preset.cpp  # fix 184
   check-jit-thunk-align.cpp        # fix 200
-  check-auto-scale-gpu.cpp         # fix 209
+  check-auto-scale-gpu.cpp         # fix 217
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -475,7 +475,7 @@ declare -A fix_of=(
   [check-reader-wait.cpp]=157
   [check-readback-deliver-preset.cpp]=184
   [check-jit-thunk-align.cpp]=200
-  [check-auto-scale-gpu.cpp]=209
+  [check-auto-scale-gpu.cpp]=217
 )
 skipped_fixes=$("$python" -I -c 'import json, sys, os
 report = json.load(open(sys.argv[1], encoding="utf-8"))

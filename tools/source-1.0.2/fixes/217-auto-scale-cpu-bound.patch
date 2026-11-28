@@ -5,7 +5,7 @@ diff --git a/include/xbox360ps5/auto_scale.hpp b/include/xbox360ps5/auto_scale.h
  // and the verdict (game-settings/<TITLE ID>.scale.txt) holds 1x from the next start. Resetting the
  // game's own settings removes it. An explicit 1x or 2x (the general setting or the game's own)
  // is used as it is; fix 150g's 1x for Kinect Sports comes after.
-+// Fix 209: the speed rule says 1x only when the host GPU is the limit at 2x. The Sims 3 (454108E2)
++// Fix 217: the speed rule says 1x only when the host GPU is the limit at 2x. The Sims 3 (454108E2)
 +// got "1x speed: median 27.9" although 1x was no faster there: at 2x the host GPU was busy about 45%
 +// of the time and the GPU command thread's own CPU work set the frame (25-28 ms a frame at either
 +// scale), so 1x only halved GPU time that was not the limit. Every second the watch also gets the
@@ -33,10 +33,10 @@ diff --git a/include/xbox360ps5/auto_scale.hpp b/include/xbox360ps5/auto_scale.h
  inline constexpr int kWarmupSeconds = 60;     // the first minute (loading, menus) does not count
  inline constexpr int kWindowSeconds = 30;
  inline constexpr size_t kWindows = 6;         // three minutes of play
-+#define XBOX360PS5_AUTO_SCALE_GPU_LIMIT 1  // fix 209 (the host checks look for it)
-+inline constexpr double kGpuLimitBusy = 0.70;   // fix 209: the host GPU busy this share of the time
-+inline constexpr double kGpuLimitWaits = 0.40;  // fix 209: or the GPU thread waiting for the GPU
-+inline constexpr double kGpuLimitSync = 0.25;   // fix 209: or waiting for readbacks and queries
++#define XBOX360PS5_AUTO_SCALE_GPU_LIMIT 1  // fix 217 (the host checks look for it)
++inline constexpr double kGpuLimitBusy = 0.70;   // fix 217: the host GPU busy this share of the time
++inline constexpr double kGpuLimitWaits = 0.40;  // fix 217: or the GPU thread waiting for the GPU
++inline constexpr double kGpuLimitSync = 0.25;   // fix 217: or waiting for readbacks and queries
  
  // The choice a game runs with (0 1x, 1 2x) and why, for the start line.
  struct Start {
@@ -45,7 +45,7 @@ diff --git a/include/xbox360ps5/auto_scale.hpp b/include/xbox360ps5/auto_scale.h
    return std::string("1x ") + TriggerName(trigger) + ": " + numbers;
  }
 -inline bool SaysOneX(const std::string& text) { return text.rfind("1x ", 0) == 0; }
-+// Fix 209: a speed verdict saved by fix 163's rule before fix 209, without the GPU: no verdict.
++// Fix 217: a speed verdict saved by fix 163's rule before fix 217, without the GPU: no verdict.
 +inline bool OldSpeedVerdict(const std::string& text) {
 +  return text.rfind("1x speed: ", 0) == 0 && text.find("; the GPU is the limit (") == std::string::npos &&
 +         text.find("; GPU busy not measured") == std::string::npos;
@@ -58,13 +58,13 @@ diff --git a/include/xbox360ps5/auto_scale.hpp b/include/xbox360ps5/auto_scale.h
    Trigger trigger() const { return trigger_; }
    const std::string& numbers() const { return numbers_; }
    const std::vector<double>& windows() const { return windows_; }
-+  // Fix 209: each window's GPU busy share, GPU wait share and readback and query share (-1: not
++  // Fix 217: each window's GPU busy share, GPU wait share and readback and query share (-1: not
 +  // measured).
 +  const std::vector<double>& gpu_busy() const { return gpu_busy_; }
 +  const std::vector<double>& gpu_waits() const { return gpu_waits_; }
 +  const std::vector<double>& gpu_sync() const { return gpu_sync_; }
 +
-+  // Fix 209: the GPU over the second the next Second() reports: whether it was measured (GPU
++  // Fix 217: the GPU over the second the next Second() reports: whether it was measured (GPU
 +  // timestamps), the share of the second the host GPU was busy, the share the GPU command thread
 +  // waited for the GPU (every cause but pipelines) and the part of it for readbacks and queries.
 +  void Gpu(bool measured, double busy, double waits, double sync = 0) {
@@ -73,7 +73,7 @@ diff --git a/include/xbox360ps5/auto_scale.hpp b/include/xbox360ps5/auto_scale.h
 +    gpu_second_waits_ = waits;
 +    gpu_second_sync_ = sync;
 +  }
-+  // Fix 209: why the speed rule kept 2x, the first time it did ("" otherwise, and after that).
++  // Fix 217: why the speed rule kept 2x, the first time it did ("" otherwise, and after that).
 +  std::string TakeHeld() {
 +    if (!held_new_) return "";
 +    held_new_ = false;
@@ -83,7 +83,7 @@ diff --git a/include/xbox360ps5/auto_scale.hpp b/include/xbox360ps5/auto_scale.h
  
    // `seconds` since the game started; `swaps` its swaps a second over the last second.
    Trigger Second(double seconds, double swaps) {
-+    const bool gpu_measured = gpu_measured_;  // fix 209: Gpu() covers one second only
++    const bool gpu_measured = gpu_measured_;  // fix 217: Gpu() covers one second only
 +    gpu_measured_ = false;
      if (!active_ || decided() || seconds < kWarmupSeconds) return Trigger::none;
      const long window = long((seconds - kWarmupSeconds) / kWindowSeconds);
@@ -106,7 +106,7 @@ diff --git a/include/xbox360ps5/auto_scale.hpp b/include/xbox360ps5/auto_scale.h
        if (mean >= kPlaying) {
          windows_.push_back(mean);
 -        if (windows_.size() > kWindows) windows_.erase(windows_.begin());
-+        // Fix 209: the window's GPU, when more than half of its seconds measured it.
++        // Fix 217: the window's GPU, when more than half of its seconds measured it.
 +        const bool measured = gpu_count_ * 2 > count_;
 +        gpu_busy_.push_back(measured ? gpu_busy_sum_ / gpu_count_ : -1);
 +        gpu_waits_.push_back(measured ? gpu_waits_sum_ / gpu_count_ : -1);
@@ -130,7 +130,7 @@ diff --git a/include/xbox360ps5/auto_scale.hpp b/include/xbox360ps5/auto_scale.h
 +            numbers += text;
 +          }
 +          numbers += "), under " + std::to_string(int(kMinSwaps));
-+          // Fix 209: 1x only when the host GPU is the limit (or it was not measured: fix 163's rule).
++          // Fix 217: 1x only when the host GPU is the limit (or it was not measured: fix 163's rule).
 +          std::vector<double> busy, waits, sync;
 +          for (size_t i = 0; i < windows_.size(); ++i) {
 +            if (gpu_busy_[i] < 0) continue;
@@ -174,7 +174,7 @@ diff --git a/include/xbox360ps5/auto_scale.hpp b/include/xbox360ps5/auto_scale.h
    long window_ = -1;
    double sum_ = 0;
    int count_ = 0;
-+  // Fix 209: the GPU of this window's seconds, of the last kWindows windows, and of the next second.
++  // Fix 217: the GPU of this window's seconds, of the last kWindows windows, and of the next second.
 +  std::vector<double> gpu_busy_, gpu_waits_, gpu_sync_;
 +  double gpu_busy_sum_ = 0, gpu_waits_sum_ = 0, gpu_sync_sum_ = 0;
 +  int gpu_count_ = 0;
@@ -195,7 +195,7 @@ diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
 -                 verdict.empty() ? std::string() : "; verdict: " + verdict,
 +                 verdict.empty() ? std::string()
 +                                 : "; verdict: " + verdict +
-+                                       (as::OldSpeedVerdict(verdict) ? " (fix 163's rule before fix 209: not used)" : ""),
++                                       (as::OldSpeedVerdict(verdict) ? " (fix 163's rule before fix 217: not used)" : ""),
                   start.choice == 1 && running == 1 ? "; fix 150g keeps it at 1x" : "");
            as::session().Begin(settings_title,
                                chosen_scale == as::kAutomatic && running == 2 && !settings_title.empty());
@@ -203,7 +203,7 @@ diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
              fps = float(frames - sampled_frames) / elapsed;
              const float swaps_this_second = float(swaps - sampled_swaps) / elapsed;
              swaps_sum += swaps_this_second;
-+            // Fix 209: the host GPU over this second for Automatic's speed rule: the share of it the GPU
++            // Fix 217: the host GPU over this second for Automatic's speed rule: the share of it the GPU
 +            // was busy (fix 49's timestamps), the share the GPU thread waited for the GPU (fix 49's
 +            // "waiting for the GPU": every cause but pipelines) and the part for readbacks and queries.
 +            {
@@ -230,9 +230,9 @@ diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
              // Fix 163: Automatic at 2x: the frame rate in play.
              NoteAutoScaleVerdict(xbox360ps5::auto_scale::session().watch.Second(
                  std::chrono::duration<double>(at - watch_started).count(), swaps_this_second));
-+            // Fix 209: under 28 at 2x while the host GPU is not the limit: 2x stays; the log says why, once.
++            // Fix 217: under 28 at 2x while the host GPU is not the limit: 2x stays; the log says why, once.
 +            if (const std::string held = xbox360ps5::auto_scale::session().watch.TakeHeld(); !held.empty())
-+              XELOGW("Resolution scale (fix 209): {} stays at 2x, no speed verdict: {}",
++              XELOGW("Resolution scale (fix 217): {} stays at 2x, no speed verdict: {}",
 +                     xbox360ps5::auto_scale::session().title, held);
              sampled_swaps = swaps;
              sample_at = at; sampled_frames = frames;

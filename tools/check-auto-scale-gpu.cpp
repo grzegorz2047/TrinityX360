@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Fix 209 (tools/source-1.0.2/fixes/209-auto-scale-cpu-bound.patch): Automatic resolution scale's
+// Fix 217 (tools/source-1.0.2/fixes/217-auto-scale-cpu-bound.patch): Automatic resolution scale's
 // speed rule (fix 163) says 1x only when the host GPU is the limit at 2x. The Sims 3 (454108E2) got
 // "1x speed: median 27.9" on 1.0.8 although 1x was no faster: the GPU command thread's own CPU work
 // set its frame and the host GPU was busy about 45% of the time at 2x.
@@ -13,8 +13,8 @@
 //      40% and 25%; no GPU timestamps, too few windows with them or a window measured in exactly half
 //      of its seconds: fix 163's rule; a GPU sample covers one second only; after a hold the watch
 //      goes on (a later GPU-bound stretch decides, a memory floor still decides); a game at 30 is not
-//      held back; a speed verdict saved by fix 163's rule before fix 209 is no verdict (2x again),
-//      one saved by fix 209 and a memory verdict are;
+//      held back; a speed verdict saved by fix 163's rule before fix 217 is no verdict (2x again),
+//      one saved by fix 217 and a memory verdict are;
 //  (b) the tree: canary_game_main.cpp feeds the GPU's second (fix 49's busy time, samples and waits
 //      for the GPU by cause, with the timestamps flag) before the swaps, logs the hold once and
 //      marks an old speed verdict on the start line; the launcher's start option goes through
@@ -126,7 +126,7 @@ void Decisions() {
              "the limit (busy 85%, waiting for the GPU 0%, for readbacks and queries 0%)",
          "(a) the verdict names the GPU: " + gpu_bound.numbers());
   Expect(as::SaysOneX(as::VerdictText(as::Trigger::speed, gpu_bound.numbers())),
-         "(a) the verdict fix 209 saves says 1x at the next start");
+         "(a) the verdict fix 217 saves says 1x at the next start");
 
   as::Watch in_flight;
   in_flight.Begin(true);
@@ -175,7 +175,7 @@ void Decisions() {
              unmeasured.numbers().find("under 28; GPU busy not measured") != std::string::npos,
          "(a) no GPU timestamps: fix 163's rule, 1x: " + unmeasured.numbers());
   Expect(as::SaysOneX(as::VerdictText(as::Trigger::speed, unmeasured.numbers())),
-         "(a) fix 209's verdict without GPU timestamps says 1x at the next start");
+         "(a) fix 217's verdict without GPU timestamps says 1x at the next start");
 
   as::Watch one_second;
   one_second.Begin(true);
@@ -234,7 +234,7 @@ void Decisions() {
   Expect(!idle.decided() && idle.held().empty(), "(a) not watching: neither a verdict nor a hold");
 }
 
-// The verdicts saved before fix 209 (the game-settings/<TITLE ID>.scale.txt a player already has).
+// The verdicts saved before fix 217 (the game-settings/<TITLE ID>.scale.txt a player already has).
 void SavedVerdicts() {
   const std::string old_sims =
       "1x speed: median 27.9 game swaps/s over 6 windows of 30 s (28.5 27.9 28.0 27.7 28.5 27.7), under 28";
@@ -251,7 +251,7 @@ void SavedVerdicts() {
   const std::string not_measured =
       "1x speed: median 27.9 game swaps/s over 6 windows of 30 s (27.9), under 28; GPU busy not measured";
   Expect(!as::OldSpeedVerdict(not_measured) && as::SaysOneX(not_measured),
-         "(a) a speed verdict without GPU timestamps (fix 209's fallback) gives 1x");
+         "(a) a speed verdict without GPU timestamps (fix 217's fallback) gives 1x");
   const std::string memory = "1x memory: render target classes kept at 1x 3";
   Expect(!as::OldSpeedVerdict(memory) && as::SaysOneX(memory) &&
              as::Resolve(as::kAutomatic, "4D5307E6", as::SaysOneX(memory)).choice == 0,
@@ -293,15 +293,15 @@ void Wiring() {
                                         "!held.empty())"),
                                 second);
   Expect(held != std::string::npos &&
-             main.find(Squeeze("XELOGW(\"Resolution scale (fix 209): {} stays at 2x, no speed verdict: {}\","), held) !=
+             main.find(Squeeze("XELOGW(\"Resolution scale (fix 217): {} stays at 2x, no speed verdict: {}\","), held) !=
                  std::string::npos,
          "(b) the hold logged once, after the swaps");
   const size_t start = main.find(Squeeze("const as::Start start = as::Resolve(chosen_scale, settings_title, "
                                          "as::SaysOneX(verdict));"));
   Expect(start != std::string::npos &&
-             main.find(Squeeze("(as::OldSpeedVerdict(verdict) ? \" (fix 163's rule before fix 209: not used)\" : \"\")"),
+             main.find(Squeeze("(as::OldSpeedVerdict(verdict) ? \" (fix 163's rule before fix 217: not used)\" : \"\")"),
                        start) != std::string::npos,
-         "(b) the start line marks a speed verdict saved before fix 209 as not used");
+         "(b) the start line marks a speed verdict saved before fix 217 as not used");
   const std::string launcher = Squeezed("src/launcher.cpp");
   Expect(launcher.find(Squeeze("xbox360ps5::auto_scale::SaysOneX(ScaleVerdict(title_id))).choice;")) != std::string::npos,
          "(b) the launcher's start option reads the verdict through SaysOneX");
@@ -319,7 +319,7 @@ int main() {
     Expect(false, "run from the assembled tree's root");
   }
 #else
-  Expect(false, "fix 209's auto_scale.hpp (XBOX360PS5_AUTO_SCALE_GPU_LIMIT)");
+  Expect(false, "fix 217's auto_scale.hpp (XBOX360PS5_AUTO_SCALE_GPU_LIMIT)");
 #endif
   if (failures) {
     std::printf("FAIL: %d\n", failures);
