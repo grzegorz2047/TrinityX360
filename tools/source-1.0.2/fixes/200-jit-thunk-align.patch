@@ -1,0 +1,266 @@
+diff --git a/.deps/xenia-canary/src/xenia/cpu/backend/code_cache_base.h b/.deps/xenia-canary/src/xenia/cpu/backend/code_cache_base.h
+--- a/.deps/xenia-canary/src/xenia/cpu/backend/code_cache_base.h
++++ b/.deps/xenia-canary/src/xenia/cpu/backend/code_cache_base.h
+@@ -45,6 +45,14 @@ struct EmitFunctionInfo {
+   } code_size;
+   size_t prolog_stack_alloc_offset;
+   size_t stack_size;
++#if XE_ARCH_AMD64
++  // Fix 200: a System V thunk with an rbp frame (x64/x64_thunk_frame.h): the
++  // offsets just after its "push rbp", "mov rbp, rsp" and epilog "pop rbp".
++  // All 0 for code without one. Read by the POSIX .eh_frame generator only.
++  size_t frame_push_end;
++  size_t frame_set_end;
++  size_t frame_pop_end;
++#endif
+ #if XE_ARCH_ARM64
+   // Offset from SP where x30 (LR) is saved.  ARM64 callees save LR
+   // explicitly at varying offsets; the unwind info generator needs this
+diff --git a/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_backend.cc b/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_backend.cc
+--- a/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_backend.cc
++++ b/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_backend.cc
+@@ -25,6 +25,7 @@
+ #include "xenia/cpu/backend/x64/x64_function.h"
+ #include "xenia/cpu/backend/x64/x64_sequences.h"
+ #include "xenia/cpu/backend/x64/x64_stack_layout.h"
++#include "xenia/cpu/backend/x64/x64_thunk_frame.h"
+ #include "xenia/cpu/breakpoint.h"
+ #include "xenia/cpu/processor.h"
+ #include "xenia/cpu/stack_walker.h"
+@@ -834,12 +835,17 @@ GuestToHostThunk X64HelperEmitter::EmitGuestToHostThunk() {
+     size_t tail;
+   } code_offsets = {};
+ 
+-  constexpr size_t stack_size = StackLayout::THUNK_STACK_SIZE;
++  // Fix 200: an rbp frame that aligns rsp (x64_thunk_frame.h), so the host
++  // function is entered aligned even when the guest code's rsp is off by 8
++  // (Culdcept Saga's SIGBUS in the JIT compiler).
++  constexpr size_t stack_size =
++      AlignedThunkAreaSize(sizeof(StackLayout::Thunk));
++  AlignedThunkFrame frame;
+ 
+   code_offsets.prolog = getSize();
+ 
+   // rsp + 0 = return address
+-  sub(rsp, stack_size);
++  EmitAlignedThunkProlog(*this, stack_size, frame);
+ 
+   code_offsets.prolog_stack_alloc = getSize();
+   code_offsets.body = getSize();
+@@ -861,7 +867,7 @@ GuestToHostThunk X64HelperEmitter::EmitGuestToHostThunk() {
+ 
+   code_offsets.epilog = getSize();
+ 
+-  add(rsp, stack_size);
++  EmitAlignedThunkEpilog(*this, frame);
+   ret();
+ #endif
+ 
+@@ -877,6 +883,11 @@ GuestToHostThunk X64HelperEmitter::EmitGuestToHostThunk() {
+   func_info.prolog_stack_alloc_offset =
+       code_offsets.prolog_stack_alloc - code_offsets.prolog;
+   func_info.stack_size = stack_size;
++#if !XE_PLATFORM_WIN32
++  func_info.frame_push_end = frame.push_end;
++  func_info.frame_set_end = frame.set_end;
++  func_info.frame_pop_end = frame.pop_end;
++#endif
+ 
+   void* fn = Emplace(func_info);
+   return (GuestToHostThunk)fn;
+@@ -932,12 +943,18 @@ ResolveFunctionThunk X64HelperEmitter::EmitResolveFunctionThunk() {
+     size_t epilog;
+     size_t tail;
+   } code_offsets = {};
+-  constexpr size_t stack_size = StackLayout::THUNK_STACK_SIZE;
++  // Fix 200: an rbp frame that aligns rsp (x64_thunk_frame.h). Culdcept Saga
++  // reached the JIT compiler through here with rsp off by 8 and died with
++  // SIGBUS on an aligned spill. rsp is given back exactly as it came, so a
++  // longjmp landing (jmp rax to a return site) sees the same rsp as before.
++  constexpr size_t stack_size =
++      AlignedThunkAreaSize(sizeof(StackLayout::Thunk));
++  AlignedThunkFrame frame;
+ 
+   code_offsets.prolog = getSize();
+ 
+   // rsp + 0 = return address
+-  sub(rsp, stack_size);
++  EmitAlignedThunkProlog(*this, stack_size, frame);
+ 
+   code_offsets.prolog_stack_alloc = getSize();
+   code_offsets.body = getSize();
+@@ -953,7 +970,7 @@ ResolveFunctionThunk X64HelperEmitter::EmitResolveFunctionThunk() {
+ 
+   code_offsets.epilog = getSize();
+ 
+-  add(rsp, stack_size);
++  EmitAlignedThunkEpilog(*this, frame);
+   jmp(rax);
+ #endif
+ 
+@@ -969,6 +986,11 @@ ResolveFunctionThunk X64HelperEmitter::EmitResolveFunctionThunk() {
+   func_info.prolog_stack_alloc_offset =
+       code_offsets.prolog_stack_alloc - code_offsets.prolog;
+   func_info.stack_size = stack_size;
++#if !XE_PLATFORM_WIN32
++  func_info.frame_push_end = frame.push_end;
++  func_info.frame_set_end = frame.set_end;
++  func_info.frame_pop_end = frame.pop_end;
++#endif
+ 
+   void* fn = Emplace(func_info);
+   return (ResolveFunctionThunk)fn;
+diff --git a/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_code_cache_posix.cc b/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_code_cache_posix.cc
+--- a/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_code_cache_posix.cc
++++ b/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_code_cache_posix.cc
+@@ -16,6 +16,7 @@
+ #include "xenia/base/logging.h"
+ #include "xenia/base/math.h"
+ #include "xenia/cpu/backend/x64/x64_stack_layout.h"
++#include "xenia/cpu/backend/x64/x64_thunk_frame.h"
+ 
+ // libgcc/libunwind APIs for registering DWARF .eh_frame unwind info.
+ extern "C" void __register_frame(void*);
+@@ -267,7 +268,20 @@ void PosixX64CodeCache::InitializeUnwindEntry(
+   p += WriteULEB128(p, 0);
+ 
+   // FDE instructions: describe how the stack frame changes during the prolog.
+-  if (func_info.stack_size > 0) {
++  if (func_info.frame_push_end) {
++    // Fix 200: the System V resolve-function and guest-to-host thunks keep an
++    // rbp frame and align rsp, so their CFA is rbp + 16 in the body, not a
++    // fixed distance from rsp (x64_thunk_frame.h).
++    AlignedThunkFrame frame;
++    frame.push_end = func_info.frame_push_end;
++    frame.set_end = func_info.frame_set_end;
++    frame.alloc_end = func_info.prolog_stack_alloc_offset;
++    frame.pop_end = func_info.frame_pop_end;
++    assert_true(frame.push_end < frame.set_end &&
++                frame.set_end < frame.pop_end &&
++                frame.pop_end <= func_info.code_size.total);
++    p += WriteAlignedThunkFrameCfi(p, frame);
++  } else if (func_info.stack_size > 0) {
+     // Advance location to the instruction after the stack allocation.
+     size_t alloc_offset = func_info.prolog_stack_alloc_offset;
+     assert_true(alloc_offset > 0);
+diff --git a/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_thunk_frame.h b/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_thunk_frame.h
+new file mode 100644
+--- /dev/null
++++ b/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_thunk_frame.h
+@@ -0,0 +1,116 @@
++/**
++ ******************************************************************************
++ * Xenia : Xbox 360 Emulator Research Project                                 *
++ ******************************************************************************
++ * Released under the BSD license - see LICENSE in the root for more details. *
++ ******************************************************************************
++ */
++
++#ifndef XENIA_CPU_BACKEND_X64_X64_THUNK_FRAME_H_
++#define XENIA_CPU_BACKEND_X64_X64_THUNK_FRAME_H_
++
++#include <cstddef>
++#include <cstdint>
++
++#include "third_party/xbyak/xbyak/xbyak.h"
++
++namespace xe {
++namespace cpu {
++namespace backend {
++namespace x64 {
++
++// Fix 200: Culdcept Saga closed about 1 start in 5 with SIGBUS in the JIT
++// compiler (an aligned spill in X64Emitter::Emit): generated code of a new
++// thread called the resolve thunk with rsp 0 mod 16 instead of 8 mod 16, and
++// the thunk's fixed "sub rsp, 0x108" passed that on to the C++ it called.
++// The System V resolve-function and guest-to-host thunks now keep an rbp frame
++// and align rsp themselves, so host code is entered aligned whatever the
++// caller's rsp; rsp and rbp are given back exactly as they came.
++//
++//   push rbp; mov rbp, rsp; and rsp, -16; sub rsp, <area rounded to 16>
++//   ... (saves and loads relative to rsp, the call)
++//   mov rsp, rbp; pop rbp            (then ret or jmp rax, as before)
++//
++// rax is not touched by the epilog. rbp is callee-saved in System V and the
++// JIT never allocates it (gpr_reg_map_ is rbx, r10-r15).
++
++// Offsets from the start of the thunk, for its unwind information.
++struct AlignedThunkFrame {
++  size_t push_end = 0;   // just after "push rbp"
++  size_t set_end = 0;    // just after "mov rbp, rsp"
++  size_t alloc_end = 0;  // just after "sub rsp, area"
++  size_t pop_end = 0;    // just after the epilog's "pop rbp"
++};
++
++constexpr size_t AlignedThunkAreaSize(size_t area) {
++  return (area + 15) & ~static_cast<size_t>(15);
++}
++
++// |area| bytes (rounded up to 16) at [rsp, rsp + area) for the thunk's saves,
++// with rsp 16-aligned, so a call from the body enters its target with rsp
++// 8 mod 16 as System V requires.
++inline void EmitAlignedThunkProlog(Xbyak::CodeGenerator& e, size_t area,
++                                   AlignedThunkFrame& frame) {
++  e.push(e.rbp);
++  frame.push_end = e.getSize();
++  e.mov(e.rbp, e.rsp);
++  frame.set_end = e.getSize();
++  e.and_(e.rsp, ~static_cast<uint32_t>(15));
++  e.sub(e.rsp, static_cast<uint32_t>(AlignedThunkAreaSize(area)));
++  frame.alloc_end = e.getSize();
++}
++
++inline void EmitAlignedThunkEpilog(Xbyak::CodeGenerator& e,
++                                   AlignedThunkFrame& frame) {
++  e.mov(e.rsp, e.rbp);
++  e.pop(e.rbp);
++  frame.pop_end = e.getSize();
++}
++
++// DWARF call frame instructions of such a thunk, for the FDE after a CIE that
++// says CFA = rsp + 8 with the return address at CFA - 8:
++//   after "push rbp":    CFA = rsp + 16, rbp saved at CFA - 16
++//   after "mov rbp,rsp": CFA = rbp + 16 (the "and" and "sub" change only rsp)
++//   after "pop rbp":     CFA = rsp + 8, rbp restored
++// Returns the number of bytes written, at most kAlignedThunkFrameCfiMax (offsets
++// below 64 KiB; the thunks' are a few hundred bytes).
++constexpr size_t kAlignedThunkFrameCfiMax = 19;
++
++inline size_t WriteAlignedThunkFrameCfi(uint8_t* out,
++                                        const AlignedThunkFrame& frame) {
++  constexpr uint8_t kRbp = 6, kRsp = 7;
++  uint8_t* p = out;
++  auto advance = [&p](size_t delta) {
++    if (delta < 64) {
++      *p++ = static_cast<uint8_t>(0x40 | delta);  // DW_CFA_advance_loc
++    } else if (delta < 256) {
++      *p++ = 0x02;  // DW_CFA_advance_loc1
++      *p++ = static_cast<uint8_t>(delta);
++    } else {
++      *p++ = 0x03;  // DW_CFA_advance_loc2
++      *p++ = static_cast<uint8_t>(delta & 0xFF);
++      *p++ = static_cast<uint8_t>((delta >> 8) & 0xFF);
++    }
++  };
++  advance(frame.push_end);
++  *p++ = 0x0e;  // DW_CFA_def_cfa_offset 16
++  *p++ = 16;
++  *p++ = 0x80 | kRbp;  // DW_CFA_offset rbp, 2 * 8 (data alignment -8)
++  *p++ = 2;
++  advance(frame.set_end - frame.push_end);
++  *p++ = 0x0d;  // DW_CFA_def_cfa_register rbp
++  *p++ = kRbp;
++  advance(frame.pop_end - frame.set_end);
++  *p++ = 0x0c;  // DW_CFA_def_cfa rsp, 8
++  *p++ = kRsp;
++  *p++ = 8;
++  *p++ = 0xc0 | kRbp;  // DW_CFA_restore rbp
++  return static_cast<size_t>(p - out);
++}
++
++}  // namespace x64
++}  // namespace backend
++}  // namespace cpu
++}  // namespace xe
++
++#endif  // XENIA_CPU_BACKEND_X64_X64_THUNK_FRAME_H_
