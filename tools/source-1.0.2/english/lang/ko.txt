@@ -511,7 +511,7 @@ Saves\swere\snot\scopied\sfrom\sPS5X360:\sthis\sapp\salready\shas\ssaves\sof\sit
 Saving\sshaders\sfor\sfaster\sloading\snext\stime... = 다음에\s더\s빨리\s불러오도록\s셰이더를\s저장하는\s중...
 Saving\sthe\slogs\sfor\sthe\sbug\sreport... = 버그\s신고용\s로그를\s저장하는\s중...
 Scales\sby\sa\swhole\snumber\swith\scrisp\spixels\sand\sblack\sborders. = 선명한\s픽셀과\s검은\s테두리로\s정수\s배율\s확대합니다.
-Scales\sthe\sgame's\spicture\sby\san\sexact\swhole\snumber\s(1x,\s2x,\s3x)\swith\sblack\sborders\sfor\scrisp\spixels.\sOverrides\sPicture\sproportions\sand\simage\sfilters\swhen\sthe\spicture\sfits\syour\sscreen.\sVulkan\sonly. = 게임\s화면을\s정확한\s정수\s배율(1x,\s2x,\s3x)과\s검은\s테두리로\s확대해\s선명한\s픽셀을\s유지합니다.\s화면에\s맞으면\s화면\s비율과\s이미지\s필터를\s대신합니다.\sVulkan\s전용.
+Scales\sthe\sgame's\spicture\sby\san\sexact\swhole\snumber\s(1x,\s2x,\s3x)\swith\sblack\sborders\sfor\scrisp\spixels;\son\sa\s1080p\sTV\sa\s720p\sgame\sstays\sat\s1x.\sOverrides\sPicture\sproportions\sand\simage\sfilters.\sOff\swhile\sResolution\sscale\sis\sabove\s1x,\sor\swhen\sno\swhole\snumbers\skeep\sthe\spicture's\sshape.\sVulkan\sonly. = 게임\s화면을\s정확한\s정수\s배율(1x,\s2x,\s3x)과\s검은\s테두리로\s확대해\s선명한\s픽셀을\s유지합니다.\s1080p\sTV에서는\s720p\s게임이\s1x로\s유지됩니다.\s화면\s비율과\s이미지\s필터를\s대신합니다.\s렌더링\s배율이\s1x보다\s크거나\s정수\s배율로\s화면\s모양을\s유지할\s수\s없으면\s꺼집니다.\sVulkan\s전용.
 Scan\sthe\scode\swith\sa\sphone\sto\sdownload\sthe\s.zip,\sor\sopen\sthis\saddress\son\sa\scomputer\son\sthe\ssame\snetwork: = 휴대폰으로\s코드를\s스캔해\s.zip을\s내려받거나,\s같은\s네트워크의\s컴퓨터에서\s이\s주소를\s여세요:
 Scan\sto\sadd\sthe\sHarmonix\smusic\skeys\s(HvKeys).\sRestart\sthe\sgame\safter. = 스캔하여\sHarmonix\s음악\s키(HvKeys)를\s추가한\s뒤\s게임을\s다시\s시작하세요.
 Scan\swith\syour\sphone\sto\suse\sit\sas\sKinect. = 휴대폰으로\s스캔하여\sKinect로\s사용하세요.

@@ -511,7 +511,7 @@ Saves\swere\snot\scopied\sfrom\sPS5X360:\sthis\sapp\salready\shas\ssaves\sof\sit
 Saving\sshaders\sfor\sfaster\sloading\snext\stime... = 正在儲存著色器，以便下次載入更快...
 Saving\sthe\slogs\sfor\sthe\sbug\sreport... = 正在儲存錯誤回報記錄...
 Scales\sby\sa\swhole\snumber\swith\scrisp\spixels\sand\sblack\sborders. = 按整數倍縮放，像素銳利並帶黑邊。
-Scales\sthe\sgame's\spicture\sby\san\sexact\swhole\snumber\s(1x,\s2x,\s3x)\swith\sblack\sborders\sfor\scrisp\spixels.\sOverrides\sPicture\sproportions\sand\simage\sfilters\swhen\sthe\spicture\sfits\syour\sscreen.\sVulkan\sonly. = 以精確整數倍（1x、2x、3x）縮放遊戲畫面並加黑邊，保持像素銳利。畫面可容納於螢幕時會覆蓋畫面比例與影像濾鏡。僅限\sVulkan。
+Scales\sthe\sgame's\spicture\sby\san\sexact\swhole\snumber\s(1x,\s2x,\s3x)\swith\sblack\sborders\sfor\scrisp\spixels;\son\sa\s1080p\sTV\sa\s720p\sgame\sstays\sat\s1x.\sOverrides\sPicture\sproportions\sand\simage\sfilters.\sOff\swhile\sResolution\sscale\sis\sabove\s1x,\sor\swhen\sno\swhole\snumbers\skeep\sthe\spicture's\sshape.\sVulkan\sonly. = 以精確整數倍（1x、2x、3x）縮放遊戲畫面並加黑邊，保持像素銳利；在\s1080p\s電視上\s720p\s遊戲保持\s1x。會覆蓋畫面比例與影像濾鏡。渲染解析度倍數高於\s1x，或沒有整數倍能保持畫面形狀時關閉。僅限\sVulkan。
 Scan\sthe\scode\swith\sa\sphone\sto\sdownload\sthe\s.zip,\sor\sopen\sthis\saddress\son\sa\scomputer\son\sthe\ssame\snetwork: = 用手機掃描\sQR\s碼下載\s.zip，或在同一網路中的電腦上開啟此位址：
 Scan\sto\sadd\sthe\sHarmonix\smusic\skeys\s(HvKeys).\sRestart\sthe\sgame\safter. = 掃描以新增\sHarmonix\s音樂金鑰（HvKeys），然後重新啟動遊戲。
 Scan\swith\syour\sphone\sto\suse\sit\sas\sKinect. = 用手機掃描，即可將其當作\sKinect\s使用。

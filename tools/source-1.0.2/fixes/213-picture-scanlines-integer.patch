@@ -1,5 +1,4 @@
 diff --git a/.deps/xenia-canary/src/xenia/ui/presenter.cc b/.deps/xenia-canary/src/xenia/ui/presenter.cc
-index ff97961..0187314 100644
 --- a/.deps/xenia-canary/src/xenia/ui/presenter.cc
 +++ b/.deps/xenia-canary/src/xenia/ui/presenter.cc
 @@ -22,6 +22,10 @@
@@ -27,16 +26,19 @@ index ff97961..0187314 100644
    if (modified) {
      {
        std::unique_lock<std::mutex> config_lock(
-@@ -840,6 +851,22 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
+@@ -840,6 +851,25 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
      output_height = rescale_unsigned(output_height, host_rt_height,
                                       surface_height_in_paint_connection_);
    }
 +#if XBOX360PS5_PICTURE_FEATURES
-+  // Fix 213 (issue #54): whole-number scaling centered inside the host render target.
++  // Fix 213 (issue #54): whole-number scaling centered inside the host render target, with
++  // whole factors per axis that keep the game's display aspect ratio (a widescreen 640x480
++  // frontbuffer is 4x3 times on a 4K TV, 2560x1440); none keep it -> as with the option off.
 +  if (config.GetIntegerScaling()) {
 +    const xbox360ps5::picture_features::IntegerRect rect =
 +        xbox360ps5::picture_features::ComputeIntegerRect(
 +            properties.frontbuffer_width, properties.frontbuffer_height,
++            properties.display_aspect_ratio_x, properties.display_aspect_ratio_y,
 +            host_rt_width, host_rt_height);
 +    if (rect.active) {
 +      flow.output_x = rect.x;
@@ -50,7 +52,7 @@ index ff97961..0187314 100644
  
    // The out-of-bounds checks are needed for correct letterbox calculations.
    // Though this normally shouldn't happen, but in case of rounding issues with
-@@ -863,8 +890,9 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
+@@ -863,8 +893,9 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
    uint32_t output_width_clamped = std::min(output_width, max_rt_width);
    uint32_t output_height_clamped = std::min(output_height, max_rt_height);
  
@@ -62,7 +64,7 @@ index ff97961..0187314 100644
      // FidelityFX Super Resolution and Contrast Adaptive Sharpening only work
      // good for up to 2x2 upscaling due to the way they fetch texels.
      // CAS is primarily a sharpening filter, not an upscaling one (its upscaling
-@@ -954,7 +982,9 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
+@@ -954,7 +985,9 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
      assert_true(flow.effect_count < flow.effects.size());
      flow.effect_output_sizes[flow.effect_count] =
          std::make_pair(output_width, output_height);
@@ -73,7 +75,7 @@ index ff97961..0187314 100644
    }
  
    assert_not_zero(flow.effect_count);
-@@ -982,6 +1012,11 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
+@@ -982,6 +1015,11 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
        case GuestOutputPaintEffect::kFsrRcas:
          last_effect = GuestOutputPaintEffect::kFsrRcasDither;
          break;
@@ -86,7 +88,6 @@ index ff97961..0187314 100644
          break;
      }
 diff --git a/.deps/xenia-canary/src/xenia/ui/presenter.h b/.deps/xenia-canary/src/xenia/ui/presenter.h
-index b1d3822..aec1910 100644
 --- a/.deps/xenia-canary/src/xenia/ui/presenter.h
 +++ b/.deps/xenia-canary/src/xenia/ui/presenter.h
 @@ -270,6 +270,16 @@ class Presenter {
@@ -145,13 +146,13 @@ index b1d3822..aec1910 100644
  
      // If there is guest output (effect_count is not 0), contains the letterbox
      // rectangles around the guest output.
-diff --git b/.deps/xenia-canary/src/xenia/ui/shaders/guest_output_nearest.ps.glsl b/.deps/xenia-canary/src/xenia/ui/shaders/guest_output_nearest.ps.glsl
+diff --git a/.deps/xenia-canary/src/xenia/ui/shaders/guest_output_nearest.ps.glsl b/.deps/xenia-canary/src/xenia/ui/shaders/guest_output_nearest.ps.glsl
 new file mode 100644
-index 0000000..78860c8
 --- /dev/null
 +++ b/.deps/xenia-canary/src/xenia/ui/shaders/guest_output_nearest.ps.glsl
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,23 @@
 +#version 460
++// SPDX-License-Identifier: MIT
 +#extension GL_EXT_samplerless_texture_functions : require
 +
 +// Xbox360PS5 (fix 213, issue #54): sharp nearest-neighbor sampling for integer scaling.
@@ -173,13 +174,13 @@ index 0000000..78860c8
 +  vec3 color = texelFetch(xe_nearest_source, src_coord, 0).rgb;
 +  xe_nearest_color = vec4(color, 1.0);
 +}
-diff --git b/.deps/xenia-canary/src/xenia/ui/shaders/guest_output_nearest_dither.ps.glsl b/.deps/xenia-canary/src/xenia/ui/shaders/guest_output_nearest_dither.ps.glsl
+diff --git a/.deps/xenia-canary/src/xenia/ui/shaders/guest_output_nearest_dither.ps.glsl b/.deps/xenia-canary/src/xenia/ui/shaders/guest_output_nearest_dither.ps.glsl
 new file mode 100644
-index 0000000..574de1f
 --- /dev/null
 +++ b/.deps/xenia-canary/src/xenia/ui/shaders/guest_output_nearest_dither.ps.glsl
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,25 @@
 +#version 460
++// SPDX-License-Identifier: MIT
 +#extension GL_EXT_samplerless_texture_functions : require
 +
 +// Xbox360PS5 (fix 213, issue #54): nearest-neighbor sampling with 8 bpc dither for integer scaling.
@@ -203,13 +204,13 @@ index 0000000..574de1f
 +  color = clamp(color + vec3((ign - 0.5) / 255.0), 0.0, 1.0);
 +  xe_nearest_color = vec4(color, 1.0);
 +}
-diff --git b/.deps/xenia-canary/src/xenia/ui/shaders/guest_output_scanlines.ps.glsl b/.deps/xenia-canary/src/xenia/ui/shaders/guest_output_scanlines.ps.glsl
+diff --git a/.deps/xenia-canary/src/xenia/ui/shaders/guest_output_scanlines.ps.glsl b/.deps/xenia-canary/src/xenia/ui/shaders/guest_output_scanlines.ps.glsl
 new file mode 100644
-index 0000000..c179495
 --- /dev/null
 +++ b/.deps/xenia-canary/src/xenia/ui/shaders/guest_output_scanlines.ps.glsl
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,21 @@
 +#version 460
++// SPDX-License-Identifier: MIT
 +
 +// Xbox360PS5 (fix 213, issue #54): post-scaling CRT scanlines blended over the guest rectangle.
 +layout(push_constant) uniform XeScanlinesConstants {
@@ -230,7 +231,6 @@ index 0000000..c179495
 +  xe_scanlines_out = vec4(0.0, 0.0, 0.0, dim);
 +}
 diff --git a/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_presenter.cc b/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_presenter.cc
-index 46670a9..04e36f5 100644
 --- a/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_presenter.cc
 +++ b/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_presenter.cc
 @@ -28,6 +28,10 @@
@@ -280,7 +280,28 @@ index 46670a9..04e36f5 100644
    util::DestroyAndNullHandle(dfn.vkDestroyDescriptorSetLayout, device,
                               guest_output_paint_image_descriptor_set_layout_);
  }
-@@ -1845,7 +1857,8 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
+@@ -1838,6 +1850,20 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
+         guest_output_properties, paint_context_.swapchain_extent.width,
+         paint_context_.swapchain_extent.height, max_framebuffer_extent.width,
+         max_framebuffer_extent.height, guest_output_paint_config);
++#if XBOX360PS5_PICTURE_FEATURES
++    // Fix 213: the nearest shader modules are optional (InitializeSurfaceIndependent): without
++    // them integer scaling's pass is the bilinear one, which reads the same constants.
++    for (size_t i = 0; i < guest_output_flow.effect_count; ++i) {
++      GuestOutputPaintEffect& effect = guest_output_flow.effects[i];
++      if ((effect == GuestOutputPaintEffect::kNearest ||
++           effect == GuestOutputPaintEffect::kNearestDither) &&
++          guest_output_paint_fs_[size_t(effect)] == VK_NULL_HANDLE) {
++        effect = effect == GuestOutputPaintEffect::kNearest
++                     ? GuestOutputPaintEffect::kBilinear
++                     : GuestOutputPaintEffect::kBilinearDither;
++      }
++    }
++#endif
+ #if XE_PLATFORM_PS5
+     {
+       // Xbox360PS5: which passes take the game's picture to the screen, once
+@@ -1845,7 +1871,8 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
        static const char* const kEffectNames[] = {
            "bilinear",     "bilinear+dither",     "CAS sharpen",
            "CAS sharpen+dither", "CAS resample", "CAS resample+dither",
@@ -290,13 +311,8 @@ index 46670a9..04e36f5 100644
        static uint64_t logged_flow = UINT64_MAX;
        uint64_t flow_key = guest_output_flow.effect_count;
        for (size_t i = 0; i < guest_output_flow.effect_count; ++i) {
-@@ -2116,8 +2129,34 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
-                   swapchain_effect, paint_context_.swapchain_render_pass);
-           if (swapchain_effect_pipeline.swapchain_pipeline == VK_NULL_HANDLE) {
+@@ -2118,6 +2145,29 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
              guest_output_flow.effect_count = 0;
-+          } else {
-+            swapchain_effect_pipeline.swapchain_format =
-+                paint_context_.swapchain_render_pass_format;
            }
          }
 +#if XBOX360PS5_PICTURE_FEATURES
@@ -325,7 +341,7 @@ index 46670a9..04e36f5 100644
        }
  
        if (guest_output_flow.effect_count) {
-@@ -2289,6 +2328,38 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
+@@ -2289,6 +2339,38 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
            dfn.vkCmdDraw(draw_command_buffer, 4, 1, 0, 0);
  
            if (is_final_effect) {
@@ -364,7 +380,7 @@ index 46670a9..04e36f5 100644
              // Clear the letterbox around the guest output if the guest output
              // doesn't cover the entire swapchain image.
              if (swapchain_image_clear_needed &&
-@@ -2831,6 +2902,17 @@ bool VulkanPresenter::InitializeSurfaceIndependent() {
+@@ -2831,12 +2913,34 @@ bool VulkanPresenter::InitializeSurfaceIndependent() {
          shader_module_create_info.pCode =
              shaders::guest_output_ffx_fsr_rcas_dither_ps;
          break;
@@ -382,7 +398,24 @@ index 46670a9..04e36f5 100644
        default:
          // Not supported by this implementation.
          continue;
-@@ -2845,6 +2927,36 @@ bool VulkanPresenter::InitializeSurfaceIndependent() {
+     }
+     if (dfn.vkCreateShaderModule(device, &shader_module_create_info, nullptr,
+                                  &guest_output_paint_fs_[i]) != VK_SUCCESS) {
++      if (guest_output_paint_effect == GuestOutputPaintEffect::kNearest ||
++          guest_output_paint_effect == GuestOutputPaintEffect::kNearestDither) {
++        // Fix 213: integer scaling's shaders must never stop the presenter (the OpenGL
++        // renderer runs it too); without them it draws with the bilinear one.
++        XELOGW(
++            "VulkanPresenter: no nearest shader module for effect {} (fix 213); "
++            "integer scaling draws with bilinear",
++            i);
++        guest_output_paint_fs_[i] = VK_NULL_HANDLE;
++        continue;
++      }
+       XELOGE(
+           "VulkanPresenter: Failed to create the guest output painting shader "
+           "module for effect {}",
+@@ -2845,6 +2949,36 @@ bool VulkanPresenter::InitializeSurfaceIndependent() {
      }
    }
  
@@ -419,7 +452,7 @@ index 46670a9..04e36f5 100644
    VkAttachmentDescription intermediate_render_pass_attachment;
    intermediate_render_pass_attachment.flags = 0;
    intermediate_render_pass_attachment.format = kGuestOutputFormat;
-@@ -3100,6 +3212,98 @@ VkPipeline VulkanPresenter::CreateGuestOutputPaintPipeline(
+@@ -3100,6 +3234,98 @@ VkPipeline VulkanPresenter::CreateGuestOutputPaintPipeline(
    return pipeline;
  }
  
@@ -519,7 +552,6 @@ index 46670a9..04e36f5 100644
  }  // namespace ui
  }  // namespace xe
 diff --git a/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_presenter.h b/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_presenter.h
-index ee342d9..9eaad67 100644
 --- a/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_presenter.h
 +++ b/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_presenter.h
 @@ -261,6 +261,8 @@ class VulkanPresenter final : public Presenter {
@@ -559,7 +591,6 @@ index ee342d9..9eaad67 100644
    // same due to different dependencies (this is shader read > color
    // attachment > shader read).
 diff --git a/include/xbox360ps5/launcher.hpp b/include/xbox360ps5/launcher.hpp
-index 5c784b3..bfdb26c 100644
 --- a/include/xbox360ps5/launcher.hpp
 +++ b/include/xbox360ps5/launcher.hpp
 @@ -73,6 +73,10 @@ struct Settings {
@@ -574,7 +605,6 @@ index 5c784b3..bfdb26c 100644
    // Picture.
    int sharpness = 1;            // Of CAS and FSR: 0 soft, 1 as designed, 2 strong.
 diff --git a/include/xbox360ps5/option_groups.hpp b/include/xbox360ps5/option_groups.hpp
-index 8d17df8..73a3ea0 100644
 --- a/include/xbox360ps5/option_groups.hpp
 +++ b/include/xbox360ps5/option_groups.hpp
 @@ -72,6 +72,8 @@ inline constexpr Entry kEntries[] = {
@@ -586,7 +616,7 @@ index 8d17df8..73a3ea0 100644
      {"anisotropic", Group::picture, nullptr, nullptr},
      {"present_limit", Group::picture, nullptr, nullptr},  // fix 146, when it is in the tree
      {"draw_scale", Group::picture, nullptr, nullptr},
-@@ -191,6 +193,7 @@ inline constexpr TreeEntry kTree[] = {
+@@ -195,6 +197,7 @@ inline constexpr TreeEntry kTree[] = {
      {kAaSharpness, "antialiasing"}, {kAaSharpness, "image_filter"}, {kAaSharpness, "sharpness"},
      {kAaSharpness, "dither"},
      {kColorsFit, "color_preset"}, {kColorsFit, "overscan_crop"}, {kColorsFit, "stretch"},
@@ -594,7 +624,7 @@ index 8d17df8..73a3ea0 100644
      {kFrameRate, "present_limit"}, {kFrameRate, kFramegenRowKey}, {kFrameRate, kFramegenOutputRowKey},
      {kDetail, "anisotropic"}, {kDetail, "draw_scale"},
      {kVideoClock, "video_clock"}, {kVideoClock, "vsync"}, {kVideoClock, "internal_resolution"},
-@@ -276,6 +279,8 @@ inline constexpr Brief kBriefs[] = {
+@@ -280,6 +283,8 @@ inline constexpr Brief kBriefs[] = {
      {"sharpness", "How strongly CAS and FSR sharpen the picture."},
      {"dither", "Hides banding in skies and shadows."},
      {"stretch", "Keep the game's proportions, or stretch the picture to fill the screen."},
@@ -603,12 +633,11 @@ index 8d17df8..73a3ea0 100644
      {"anisotropic", "Keeps textures on floors and walls sharp at an angle."},
      {"present_limit", "Shows new pictures at most this often, for even motion. The game runs as before."},
      {"video_clock", "The emulated console's clock, not your TV. 120 Hz can make games run too fast."},
-diff --git b/include/xbox360ps5/picture_features.hpp b/include/xbox360ps5/picture_features.hpp
+diff --git a/include/xbox360ps5/picture_features.hpp b/include/xbox360ps5/picture_features.hpp
 new file mode 100644
-index 0000000..821826a
 --- /dev/null
 +++ b/include/xbox360ps5/picture_features.hpp
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,119 @@
 +// SPDX-License-Identifier: MIT
 +// Fix 213 (issue #54): integer scaling geometry and post-scaling CRT scanlines math (Vulkan
 +// presenter, live, per-game, host-checked by tools/check-picture-features.cpp).
@@ -643,26 +672,48 @@ index 0000000..821826a
 +  }
 +}
 +
-+// Whole-number scaling rectangle inside a dst_w x dst_h render target.
-+// When the source is larger than the screen (scale == 0, e.g. 2x 1440p on a 1080p TV),
-+// active is false so the presenter falls back cleanly to standard aspect-preserving scaling.
++// Whole-number scaling rectangle inside a dst_w x dst_h render target, keeping the game's
++// display aspect ratio (aspect_x:aspect_y, 16:9 for most games): a frontbuffer whose pixels are
++// not square (640x480 shown at 16:9) gets whole factors per axis that keep that shape (4x3:
++// 2560x1440 on a 4K TV). The largest picture whose shape is within kAspectTolerancePercent wins.
++// When none fits (the source is larger than the screen, e.g. 2x 1440p on a 1080p TV, or no whole
++// factors keep the shape, as 640x480 at 16:9 on a 1080p TV), active is false so the presenter
++// falls back to its standard aspect-preserving scaling.
++inline constexpr uint32_t kAspectTolerancePercent = 1;
 +struct IntegerRect {
 +  bool active = false;
-+  uint32_t scale = 1;
++  uint32_t scale = 1;  // the vertical factor (a source line is `scale` host lines)
 +  int32_t x = 0;
 +  int32_t y = 0;
 +  uint32_t width = 0;
 +  uint32_t height = 0;
++  uint32_t scale_x = 1;
 +};
 +
-+constexpr IntegerRect ComputeIntegerRect(uint32_t src_w, uint32_t src_h, uint32_t dst_w,
-+                                         uint32_t dst_h) {
++constexpr IntegerRect ComputeIntegerRect(uint32_t src_w, uint32_t src_h, uint32_t aspect_x,
++                                         uint32_t aspect_y, uint32_t dst_w, uint32_t dst_h) {
 +  if (!src_w || !src_h || !dst_w || !dst_h) return {};
-+  const uint32_t scale = std::min(dst_w / src_w, dst_h / src_h);
-+  if (scale < 1u) return {};
-+  const uint32_t w = src_w * scale;
-+  const uint32_t h = src_h * scale;
-+  return {true, scale, int32_t(dst_w - w) / 2, int32_t(dst_h - h) / 2, w, h};
++  if (!aspect_x || !aspect_y) {
++    aspect_x = src_w;  // unknown: square pixels
++    aspect_y = src_h;
++  }
++  // The picture's shape: width / height = aspect_x / aspect_y, so kx * src_w * aspect_y should
++  // equal ky * src_h * aspect_x.
++  const uint64_t want_w = uint64_t(src_h) * aspect_x;  // per unit of ky
++  const uint64_t want_h = uint64_t(src_w) * aspect_y;  // per unit of kx
++  for (uint32_t ky = dst_h / src_h; ky >= 1u; --ky) {
++    const uint64_t target = uint64_t(ky) * want_w;
++    // The nearest whole kx for this ky.
++    const uint32_t kx = uint32_t((target + want_h / 2) / want_h);
++    if (kx < 1u || uint64_t(kx) * src_w > dst_w) continue;
++    const uint64_t got = uint64_t(kx) * want_h;
++    const uint64_t diff = got > target ? got - target : target - got;
++    if (diff * 100u > target * kAspectTolerancePercent) continue;
++    const uint32_t w = src_w * kx;
++    const uint32_t h = src_h * ky;
++    return {true, ky, int32_t(dst_w - w) / 2, int32_t(dst_h - h) / 2, w, h, kx};
++  }
++  return {};
 +}
 +
 +// Host-pixel scanline cadence chosen to avoid fractional moire:
@@ -707,25 +758,34 @@ index 0000000..821826a
 +
 +}  // namespace xbox360ps5::picture_features
 diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
-index 1475206..5d2bfd0 100644
 --- a/src/canary_game_main.cpp
 +++ b/src/canary_game_main.cpp
-@@ -203,7 +203,8 @@ int PictureState();  // 1: a picture with content was shown; -1: only black for
- #include "xenia/vfs/entry_io.h"  // fix 129: the summary line
+@@ -69,6 +69,8 @@ static std::vector<std::pair<uint32_t, uint32_t>> TakeSaveDriveChoices() {
+ }
+ DECLARE_bool(storage_selection_dialog);
+ DECLARE_uint32(draw_resolution_scale_threshold);  // fix 117e
++DECLARE_int32(draw_resolution_scale_x);  // fix 213: integer scaling stays off above 1x
++DECLARE_int32(draw_resolution_scale_y);
+ DECLARE_uint32(custom_internal_display_resolution_x);  // fix 140c
+ DECLARE_uint32(custom_internal_display_resolution_y);  // fix 140c
+ // The core's system windows (where to save, who is playing) in the emulator's language.
+@@ -205,6 +207,7 @@ int PictureState();  // 1: a picture with content was shown; -1: only black for
  #include "xbox360ps5/guide_quick.hpp"  // fix 115: the guide's quick actions
  #include "xbox360ps5/tab_bar.hpp"  // fix 115c: the guide's tab bar and its pad
--#include "xbox360ps5/option_groups.hpp"  // fix 149: the Emulation (advanced) page's notice
-+#include "xbox360ps5/option_groups.hpp"  // fix 149
-+#include "xbox360ps5/picture_features.hpp"  // fix 213: the Emulation (advanced) page's notice
+ #include "xbox360ps5/option_groups.hpp"  // fix 149: the Emulation (advanced) page's notice
++#include "xbox360ps5/picture_features.hpp"  // fix 213: integer scaling and scanlines
  #include "xbox360ps5/elevate_probe.hpp"  // fix 186c: optional UID-0 elevation probe (issue #80)
  #include "third_party/imgui/imgui.h"
  #include <algorithm>
-@@ -1420,6 +1421,11 @@ void ApplyPicture(const xbox360ps5::Settings& settings, xe::ui::Presenter* prese
+@@ -1421,6 +1424,14 @@ void ApplyPicture(const xbox360ps5::Settings& settings, xe::ui::Presenter* prese
    config.SetCasAdditionalSharpness(kCasSharpness[sharpness]);
    config.SetFsrSharpnessReduction(kFsrReduction[sharpness]);
    config.SetDither(settings.dither != 0);
 +  const bool opengl = settings.renderer == int(xbox360ps5::Renderer::kOpenGL);
-+  config.SetIntegerScaling(!opengl && settings.integer_scaling != 0);
++  // Fix 213: a picture rendered at 2x or 3x is already larger than the game's own; integer
++  // scaling it would show it smaller (2560x1440 fits once on a 4K TV), so it stays off then.
++  const bool draw_scaled = cvars::draw_resolution_scale_x > 1 || cvars::draw_resolution_scale_y > 1;
++  config.SetIntegerScaling(!opengl && !draw_scaled && settings.integer_scaling != 0);
 +  config.SetScanlines(opengl ? 0u
 +                             : uint32_t(xbox360ps5::picture_features::ScanlinesFromSetting(
 +                                   settings.scanlines)));
@@ -733,16 +793,15 @@ index 1475206..5d2bfd0 100644
  }
  // Fix 137: anti-aliasing (FXAA) in the Vulkan swap, before the image filter above. Live: the
 diff --git a/src/launcher.cpp b/src/launcher.cpp
-index 70400a6..d27b412 100644
 --- a/src/launcher.cpp
 +++ b/src/launcher.cpp
-@@ -483,6 +483,13 @@ const std::vector<Option>& Options() {
+@@ -629,6 +629,13 @@ const std::vector<Option>& Options() {
        {"stretch", &S::stretch, 0, W::live, 0, true, "Picture proportions",
         "Keep: the game's picture keeps its original proportions, with bars if needed. Stretch: it fills the whole screen, distorting games that are not 16:9.",
         {"Keep", "Stretch to the screen"}},
 +      // Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines in the Vulkan presenter.
 +      {"integer_scaling", &S::integer_scaling, 0, W::live, 0, true, "Integer scaling",
-+       "Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels. Overrides Picture proportions and image filters when the picture fits your screen. Vulkan only.",
++       "Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only.",
 +       off_on},
 +      {"scanlines", &S::scanlines, 0, W::live, 0, true, "Scanlines",
 +       "Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only.",
@@ -750,7 +809,7 @@ index 70400a6..d27b412 100644
        {"anisotropic", &S::anisotropic, 0, W::live, 0, true, "Anisotropic filtering",
         "Keeps textures sharp on floors and walls seen at an angle. Game's own: what the game asks for. Higher values cost little, but a few games show defects.",
         {"Game's own", "2x", "4x", "8x", "16x"}},
-@@ -747,6 +754,8 @@ Settings ForGame(const Settings& general, const std::string& title_id, const Gam
+@@ -903,6 +910,8 @@ Settings ForGame(const Settings& general, const std::string& title_id, const Gam
      effective.antialiasing = 0;  // fix 137: FXAA is in the Vulkan swap only
      effective.color_preset = 0;  // fix 141: so are the colour preset and the crop
      effective.overscan_crop = 0;
@@ -759,7 +818,7 @@ index 70400a6..d27b412 100644
    }
    return effective;
  }
-@@ -830,6 +839,9 @@ void Settings::Load() {
+@@ -986,6 +995,9 @@ void Settings::Load() {
      // test is the draw_scale option, with its own key: this one is 1 in every file.
      // Fix 141: an unknown colour preset or crop is the default (Off, 0%), not the nearest choice.
      else if ((key == "color_preset" || key == "overscan_crop") && (value < 0 || value > 3)) {}
@@ -769,7 +828,7 @@ index 70400a6..d27b412 100644
      // Fix 146: an unknown frame rate limit is Automatic too.
      else if (key == "present_limit" && (value < 0 || value > 4)) {}
      else if (const Option* option = FindOption(key))
-@@ -1829,6 +1841,11 @@ void Launcher::ChangeOption(const Option& option, int step) {
+@@ -2013,6 +2025,11 @@ void Launcher::ChangeOption(const Option& option, int step) {
      SetMessage(Tr("Color presets and overscan crop work with the Vulkan renderer only."));  // fix 141
      return;
    }
@@ -781,7 +840,7 @@ index 70400a6..d27b412 100644
    const int count = int(option.choices.size());
    int& value = settings_.*option.field;
    if (std::strcmp(option.key, "renderer") == 0 &&
-@@ -1855,6 +1872,11 @@ void Launcher::ChangeGameOption(const Option& option, int step) {
+@@ -2039,6 +2056,11 @@ void Launcher::ChangeGameOption(const Option& option, int step) {
      SetMessage(Tr("Color presets and overscan crop work with the Vulkan renderer only."));  // fix 141
      return;
    }

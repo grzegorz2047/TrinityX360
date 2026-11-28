@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 //  (a) xbox360ps5/picture_features.hpp: exact whole-number scaling rects (720p->4K 3x, 720p->1080p
-//      1x centered, 480p->1080p 2x, 480p->4K 4x, graceful fallback when source > screen),
+//      1x centered, 4:3 480p->1080p 2x, 4:3 480p->4K 4x, graceful fallback when source > screen),
+//      keeping the display aspect ratio (widescreen 640x480 -> 4x3 factors, 2560x1440 on 4K, and
+//      no integer rect on 1080p; a 4% off shape falls back; unknown aspect = square pixels),
 //      scanline strengths (Off / Subtle / Medium), integer-aligned & fixed-period cadence (no
 //      fractional moire), and 16-byte push constant layout;
 //  (b) Core presenter & VulkanPresenter wiring: GuestOutputPaintConfig integer_scaling & scanlines,
@@ -9,7 +11,11 @@
 //      scanlines before UI, and cleanup;
 //  (c) Shaders: guest_output_nearest.ps.glsl, guest_output_nearest_dither.ps.glsl, and
 //      guest_output_scanlines.ps.glsl;
-//  (d) Launcher, option_groups, canary_game_main, and all 16 language files.
+//  (d) Launcher, option_groups, canary_game_main (off at a resolution scale above 1x), and all
+//      16 language files;
+//  (e) the nearest shader modules are optional (OpenGL through glvk never stops on them), and
+//      fix 213's patch leaves the final pass's swapchain pipeline as it was (that present-path
+//      change is fix 218 of its own).
 #undef NDEBUG
 #include <cmath>
 #include <cstdio>
@@ -51,31 +57,61 @@ bool Has(const std::string& text, const std::string& needle) {
 
 void CheckMath() {
   // Integer scaling geometry.
-  const pf::IntegerRect r720_4k = pf::ComputeIntegerRect(1280, 720, 3840, 2160);
+  const pf::IntegerRect r720_4k = pf::ComputeIntegerRect(1280, 720, 16, 9, 3840, 2160);
   Expect(r720_4k.active && r720_4k.scale == 3 && r720_4k.x == 0 && r720_4k.y == 0 &&
              r720_4k.width == 3840 && r720_4k.height == 2160,
          "(a) 720p -> 4K: exact 3x full screen");
 
-  const pf::IntegerRect r720_1080 = pf::ComputeIntegerRect(1280, 720, 1920, 1080);
+  const pf::IntegerRect r720_1080 = pf::ComputeIntegerRect(1280, 720, 16, 9, 1920, 1080);
   Expect(r720_1080.active && r720_1080.scale == 1 && r720_1080.x == 320 && r720_1080.y == 180 &&
              r720_1080.width == 1280 && r720_1080.height == 720,
          "(a) 720p -> 1080p: 1x centered with black border");
 
-  const pf::IntegerRect r480_1080 = pf::ComputeIntegerRect(640, 480, 1920, 1080);
+  const pf::IntegerRect r480_1080 = pf::ComputeIntegerRect(640, 480, 4, 3, 1920, 1080);
   Expect(r480_1080.active && r480_1080.scale == 2 && r480_1080.x == 320 && r480_1080.y == 60 &&
              r480_1080.width == 1280 && r480_1080.height == 960,
-         "(a) 480p -> 1080p: 2x centered");
+         "(a) 4:3 480p -> 1080p: 2x centered");
 
-  const pf::IntegerRect r480_4k = pf::ComputeIntegerRect(640, 480, 3840, 2160);
+  const pf::IntegerRect r480_4k = pf::ComputeIntegerRect(640, 480, 4, 3, 3840, 2160);
   Expect(r480_4k.active && r480_4k.scale == 4 && r480_4k.x == 640 && r480_4k.y == 120 &&
              r480_4k.width == 2560 && r480_4k.height == 1920,
-         "(a) 480p -> 4K: 4x centered");
+         "(a) 4:3 480p -> 4K: 4x centered");
 
-  const pf::IntegerRect r1440_1080 = pf::ComputeIntegerRect(2560, 1440, 1920, 1080);
+  // A widescreen 640x480 frontbuffer ("Rozdzielczosc emulowanej konsoli" 480p since fix 140b):
+  // its pixels are 4:3 wide, so the factors are 4 across and 3 down (the old code gave the
+  // squashed 4:3 2560x1920 on 4K and 1280x960 on 1080p).
+  const pf::IntegerRect w480_4k = pf::ComputeIntegerRect(640, 480, 16, 9, 3840, 2160);
+  Expect(w480_4k.active && w480_4k.scale_x == 4 && w480_4k.scale == 3 && w480_4k.width == 2560 &&
+             w480_4k.height == 1440 && w480_4k.x == 640 && w480_4k.y == 360,
+         "(a) widescreen 480p -> 4K: 4x3 factors keep 16:9 (2560x1440)");
+  Expect(!pf::ComputeIntegerRect(640, 480, 16, 9, 1920, 1080).active,
+         "(a) widescreen 480p -> 1080p: no whole factors keep 16:9 -> as with the option off");
+  Expect(!pf::ComputeIntegerRect(1024, 600, 16, 9, 3840, 2160).active,
+         "(a) a 4% off shape (1024x600 at 16:9) falls back rather than distort");
+  const pf::IntegerRect unknown = pf::ComputeIntegerRect(1280, 720, 0, 0, 3840, 2160);
+  Expect(unknown.active && unknown.scale == 3 && unknown.scale_x == 3,
+         "(a) an unknown aspect ratio is taken as square pixels");
+  for (uint32_t w : {640u, 853u, 960u, 1024u, 1152u, 1280u, 1920u}) {
+    for (uint32_t h : {360u, 480u, 576u, 600u, 640u, 720u, 1080u}) {
+      for (uint32_t d : {1080u, 1440u, 2160u}) {
+        const uint32_t dw = d * 16 / 9;
+        const pf::IntegerRect r = pf::ComputeIntegerRect(w, h, 16, 9, dw, d);
+        if (!r.active) continue;
+        const double shape = double(r.width) / double(r.height);
+        if (r.width > dw || r.height > d || r.x < 0 || r.y < 0 || r.width != w * r.scale_x ||
+            r.height != h * r.scale || shape < 16.0 / 9.0 * 0.99 || shape > 16.0 / 9.0 * 1.01) {
+          Expect(false, "(a) integer rect " + std::to_string(w) + "x" + std::to_string(h) + " on " +
+                            std::to_string(dw) + "x" + std::to_string(d) + " fits, keeps 16:9 within 1%");
+        }
+      }
+    }
+  }
+
+  const pf::IntegerRect r1440_1080 = pf::ComputeIntegerRect(2560, 1440, 16, 9, 1920, 1080);
   Expect(!r1440_1080.active, "(a) 1440p -> 1080p: does not fit -> falls back cleanly");
 
-  Expect(!pf::ComputeIntegerRect(0, 720, 1920, 1080).active &&
-             !pf::ComputeIntegerRect(1280, 720, 0, 1080).active,
+  Expect(!pf::ComputeIntegerRect(0, 720, 16, 9, 1920, 1080).active &&
+             !pf::ComputeIntegerRect(1280, 720, 16, 9, 0, 1080).active,
          "(a) zero dimensions never divide by zero");
 
   // Scanlines modes & strengths.
@@ -131,6 +167,9 @@ void CheckTree() {
              Has(ph, "kNearest,") && Has(ph, "kNearestDither,") &&
              Has(ph, "bool integer_scaling_active;"),
          "(b) presenter.h defines integer scaling, scanlines, and nearest effects");
+  Expect(Has(pc, "properties.display_aspect_ratio_x, properties.display_aspect_ratio_y,\n"
+                    "            host_rt_width, host_rt_height);"),
+         "(a) presenter.cc hands the display aspect ratio to ComputeIntegerRect");
   Expect(Has(pc, "ComputeIntegerRect(") && Has(pc, "GuestOutputPaintEffect::kNearest") &&
              Has(pc, "GetIntegerScaling() !=") && Has(pc, "GetScanlines() !="),
          "(b) presenter.cc applies integer rect, nearest effect, and live repaint");
@@ -143,6 +182,19 @@ void CheckTree() {
              Has(vpc, "MakeScanlinePattern("),
          "(b) vulkan_presenter.cc binds nearest shaders and blends post-scale scanlines before UI");
 
+  // (e) The nearest modules are optional; the flow falls back to bilinear without them.
+  const size_t loop = vpc.find("case GuestOutputPaintEffect::kNearestDither:");
+  const size_t fail = vpc.find("integer scaling draws with bilinear", loop == std::string::npos ? 0 : loop);
+  const size_t fatal = vpc.find("return false;", fail == std::string::npos ? 0 : fail);
+  Expect(loop != std::string::npos && fail != std::string::npos && fatal != std::string::npos &&
+             vpc.find("continue;", fail) < fatal,
+         "(e) a missing nearest shader module does not stop the presenter");
+  Expect(Has(vpc, "guest_output_paint_fs_[size_t(effect)] == VK_NULL_HANDLE) {\n"
+                  "        effect = effect == GuestOutputPaintEffect::kNearest\n"
+                  "                     ? GuestOutputPaintEffect::kBilinear\n"
+                  "                     : GuestOutputPaintEffect::kBilinearDither;"),
+         "(e) without the nearest modules integer scaling draws with bilinear");
+
   // Shaders exist and declare expected entry/push constants.
   const std::string sh_n = Read(core + "shaders/guest_output_nearest.ps.glsl");
   const std::string sh_nd = Read(core + "shaders/guest_output_nearest_dither.ps.glsl");
@@ -150,6 +202,10 @@ void CheckTree() {
   Expect(Has(sh_n, "texelFetch(xe_nearest_source") && Has(sh_nd, "texelFetch(xe_nearest_source") &&
              Has(sh_s, "layout(offset = 16) int output_y;") && Has(sh_s, "xe_scanlines_out = vec4(0.0, 0.0, 0.0, dim);"),
          "(c) nearest and scanlines GLSL shaders present");
+  Expect(Has(sh_n, "#version 460\n// SPDX-License-Identifier: MIT\n") &&
+             Has(sh_nd, "#version 460\n// SPDX-License-Identifier: MIT\n") &&
+             Has(sh_s, "#version 460\n// SPDX-License-Identifier: MIT\n"),
+         "(c) the new GLSL files carry the SPDX line");
 
   // Launcher & option groups.
   const std::string lh = Read("include/xbox360ps5/launcher.hpp");
@@ -163,6 +219,13 @@ void CheckTree() {
          "(d) Options() registers live per-game Integer scaling and Scanlines options");
   Expect(Has(gm, "config.SetIntegerScaling(") && Has(gm, "config.SetScanlines("),
          "(d) canary_game_main ApplyPicture passes both settings to Presenter");
+  Expect(Has(gm, "const bool draw_scaled = cvars::draw_resolution_scale_x > 1 || cvars::draw_resolution_scale_y > 1;") &&
+             Has(gm, "config.SetIntegerScaling(!opengl && !draw_scaled && settings.integer_scaling != 0);") &&
+             Has(gm, "DECLARE_int32(draw_resolution_scale_x);"),
+         "(d) integer scaling stays off at a resolution scale above 1x");
+  Expect(Has(gm, "#include \"xbox360ps5/option_groups.hpp\"  // fix 149: the Emulation (advanced) page's notice\n"
+                 "#include \"xbox360ps5/picture_features.hpp\"  // fix 213: integer scaling and scanlines"),
+         "(d) canary_game_main's include comments say what each header is for");
   Expect(og::Find("integer_scaling") && og::Find("integer_scaling")->group == og::Group::picture &&
              og::Find("scanlines") && og::Find("scanlines")->group == og::Group::picture &&
              og::SectionOf("integer_scaling") == og::kColorsFit &&
@@ -177,9 +240,22 @@ void CheckLanguages(const fs::path& folder) {
   for (const char* lang : kLangs) {
     const std::string text = Read(folder / (std::string(lang) + ".txt"));
     Expect(!text.empty() && Has(text, "\nInteger\\sscaling = ") && Has(text, "\nScanlines = ") &&
-               Has(text, "\nSubtle = ") && Has(text, "\nMedium = "),
+               Has(text, "\nSubtle = ") && Has(text, "\nMedium = ") &&
+               Has(text, "\nScales\\sthe\\sgame's\\spicture\\sby\\san\\sexact\\swhole\\snumber\\s(1x,\\s2x,\\s3x)"
+                         "\\swith\\sblack\\sborders\\sfor\\scrisp\\spixels;\\son\\sa\\s1080p\\sTV"),
            std::string("(d) language ") + lang + " has Integer scaling and Scanlines keys");
   }
+}
+
+// (e) Fix 213's patch leaves the final pass's swapchain pipeline as it was: whether that
+// pipeline is kept between paints is fix 218's change, measured on its own.
+void CheckPatch(const fs::path& lang_folder) {
+  const fs::path patch = lang_folder.parent_path().parent_path() / "fixes" / "213-picture-scanlines-integer.patch";
+  const std::string text = Read(patch);
+  Expect(!text.empty(), "(e) fixes/213-picture-scanlines-integer.patch read");
+  Expect(!Has(text, "\n+            swapchain_effect_pipeline.swapchain_format ="),
+         "(e) fix 213 does not change the final pass's swapchain pipeline");
+  Expect(!Has(text, "\ndiff --git b/"), "(e) every diff --git header is a/... b/...");
 }
 
 }  // namespace
@@ -187,7 +263,10 @@ void CheckLanguages(const fs::path& folder) {
 int main(int argc, char** argv) {
   CheckMath();
   CheckTree();
-  if (argc > 1) CheckLanguages(argv[1]);
+  if (argc > 1) {
+    CheckLanguages(argv[1]);
+    CheckPatch(argv[1]);
+  }
   if (failures) {
     std::printf("check-picture-features: %d failure(s)\n", failures);
     return 1;

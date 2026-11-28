@@ -437,7 +437,7 @@ The camera sees you sideways: stand the phone upright = A câmera vê você de l
 
 # Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 Integer scaling = Escala inteira
-Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels. Overrides Picture proportions and image filters when the picture fits your screen. Vulkan only. = Escala a imagem do jogo por um número inteiro exato (1x, 2x, 3x) com bordas pretas para pixels nítidos. Substitui Proporções da imagem e filtros de imagem quando a imagem cabe na tela. Apenas Vulkan.
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = Escala a imagem do jogo por um número inteiro exato (1x, 2x, 3x) com bordas pretas para pixels nítidos; numa TV 1080p um jogo 720p fica em 1x. Substitui Proporção da imagem e os filtros de imagem. Desligado com Escala de renderização acima de 1x ou quando nenhum número inteiro mantém o formato da imagem. Apenas Vulkan.
 Scanlines = Linhas de varredura
 Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = Adiciona linhas de varredura horizontais sutis após a escala para um visual CRT clássico. Não afeta menus nem sobreposições. Apenas Vulkan.
 Subtle = Sutil
@@ -693,7 +693,7 @@ The camera sees you sideways: stand the phone upright = A câmara vê-o de lado:
 
 # Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 Integer scaling = Escala inteira
-Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels. Overrides Picture proportions and image filters when the picture fits your screen. Vulkan only. = Escala a imagem do jogo por um número inteiro exato (1x, 2x, 3x) com margens pretas para píxeis nítidos. Substitui Proporções da imagem e filtros de imagem quando a imagem cabe no ecrã. Apenas Vulkan.
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = Escala a imagem do jogo por um número inteiro exato (1x, 2x, 3x) com margens pretas para píxeis nítidos; numa TV 1080p um jogo 720p fica em 1x. Substitui Proporção da imagem e os filtros de imagem. Desligado com Escala de renderização acima de 1x ou quando nenhum número inteiro mantém o formato da imagem. Apenas Vulkan.
 Scanlines = Linhas de varrimento
 Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = Adiciona linhas de varrimento horizontais subtis após a escala para um aspeto CRT clássico. Não afeta menus nem sobreposições. Apenas Vulkan.
 Subtle = Subtil
@@ -949,7 +949,7 @@ The camera sees you sideways: stand the phone upright = La cámara te ve de lado
 
 # Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 Integer scaling = Escalado entero
-Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels. Overrides Picture proportions and image filters when the picture fits your screen. Vulkan only. = Escala la imagen del juego por un número entero exacto (1x, 2x, 3x) con bordes negros para píxeles nítidos. Anula Proporciones de imagen y los filtros de imagen cuando la imagen cabe en la pantalla. Solo Vulkan.
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = Escala la imagen del juego por un número entero exacto (1x, 2x, 3x) con bordes negros para píxeles nítidos; en una TV 1080p un juego 720p se queda en 1x. Anula Proporción de la imagen y los filtros de imagen. Desactivado con Escala de renderizado por encima de 1x o cuando ningún número entero mantiene la forma de la imagen. Solo Vulkan.
 Scanlines = Líneas de escaneo
 Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = Añade sutiles líneas horizontales tras el escalado para un aspecto CRT clásico. No afecta a menús ni superposiciones. Solo Vulkan.
 Subtle = Sutil
@@ -1205,7 +1205,7 @@ The camera sees you sideways: stand the phone upright = La cámara te ve de lado
 
 # Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 Integer scaling = Escalado entero
-Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels. Overrides Picture proportions and image filters when the picture fits your screen. Vulkan only. = Escala la imagen del juego por un número entero exacto (1x, 2x, 3x) con bordes negros para píxeles nítidos. Anula Proporciones de imagen y los filtros de imagen cuando la imagen cabe en tu pantalla. Solo Vulkan.
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = Escala la imagen del juego por un número entero exacto (1x, 2x, 3x) con bordes negros para píxeles nítidos; en una TV 1080p un juego 720p se queda en 1x. Anula Proporción de la imagen y los filtros de imagen. Desactivado con Escala de renderizado por encima de 1x o cuando ningún número entero mantiene la forma de la imagen. Solo Vulkan.
 Scanlines = Líneas de escaneo
 Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = Agrega sutiles líneas horizontales después del escalado para un aspecto CRT clásico. No afecta menús ni superposiciones. Solo Vulkan.
 Subtle = Sutil
@@ -1461,7 +1461,7 @@ The camera sees you sideways: stand the phone upright = Die Kamera sieht dich se
 
 # Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 Integer scaling = Ganzzahlige Skalierung
-Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels. Overrides Picture proportions and image filters when the picture fits your screen. Vulkan only. = Skaliert das Spielbild um ein exaktes ganzzahliges Vielfaches (1x, 2x, 3x) mit schwarzen Rändern für scharfe Pixel. Überschreibt Bildproportionen und Bildfilter, wenn das Bild auf den Bildschirm passt. Nur Vulkan.
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = Skaliert das Spielbild um ein exaktes ganzzahliges Vielfaches (1x, 2x, 3x) mit schwarzen Rändern für scharfe Pixel; auf einem 1080p-Fernseher bleibt ein 720p-Spiel bei 1x. Überschreibt Bildproportionen und Bildfilter. Aus, solange die Renderskalierung über 1x liegt oder keine ganzen Zahlen die Form des Bildes erhalten. Nur Vulkan.
 Scanlines = Scanlines
 Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = Fügt nach der Skalierung dezente horizontale Scanlines für einen klassischen CRT-Look hinzu. Betrifft keine Menüs oder Einblendungen. Nur Vulkan.
 Subtle = Dezent
@@ -1717,7 +1717,7 @@ The camera sees you sideways: stand the phone upright = La caméra vous voit de 
 
 # Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 Integer scaling = Mise à l'échelle entière
-Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels. Overrides Picture proportions and image filters when the picture fits your screen. Vulkan only. = Met l'image du jeu à l'échelle par un entier exact (1x, 2x, 3x) avec des bordures noires pour des pixels nets. Remplace Proportions de l'image et les filtres d'image lorsque l'image tient sur votre écran. Vulkan uniquement.
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = Met l'image du jeu à l'échelle par un entier exact (1x, 2x, 3x) avec des bordures noires pour des pixels nets ; sur une TV 1080p, un jeu 720p reste à 1x. Remplace Proportions de l'image et les filtres d'image. Désactivé quand l'Échelle de rendu dépasse 1x ou quand aucun entier ne garde la forme de l'image. Vulkan uniquement.
 Scanlines = Lignes de balayage
 Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = Ajoute de subtiles lignes horizontales après la mise à l'échelle pour un rendu CRT classique. N'affecte pas les menus ni les superpositions. Vulkan uniquement.
 Subtle = Subtil
@@ -1973,7 +1973,7 @@ The camera sees you sideways: stand the phone upright = La fotocamera ti vede di
 
 # Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 Integer scaling = Scalatura intera
-Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels. Overrides Picture proportions and image filters when the picture fits your screen. Vulkan only. = Scala l'immagine del gioco di un multiplo intero esatto (1x, 2x, 3x) con bordi neri per pixel nitidi. Sostituisce Proporzioni immagine e i filtri immagine quando l'immagine rientra nello schermo. Solo Vulkan.
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = Scala l'immagine del gioco di un multiplo intero esatto (1x, 2x, 3x) con bordi neri per pixel nitidi; su una TV 1080p un gioco a 720p resta a 1x. Sostituisce Proporzioni dell'immagine e i filtri immagine. Disattivato con la Scala di rendering sopra 1x o quando nessun numero intero mantiene la forma dell'immagine. Solo Vulkan.
 Scanlines = Linee di scansione
 Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = Aggiunge sottili linee orizzontali dopo la scalatura per un classico effetto CRT. Non influisce su menu o sovrapposizioni. Solo Vulkan.
 Subtle = Leggero
@@ -2229,7 +2229,7 @@ The camera sees you sideways: stand the phone upright = カメラにあなたが
 
 # Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 Integer scaling = 整数スケーリング
-Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels. Overrides Picture proportions and image filters when the picture fits your screen. Vulkan only. = ゲームの映像を正確な整数倍（1x、2x、3x）で黒枠付きに拡大し、くっきりしたピクセルにします。画面に収まる場合は画面比率と画像フィルターより優先されます。Vulkan のみ。
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = ゲームの映像を正確な整数倍（1x、2x、3x）で黒枠付きに拡大し、くっきりしたピクセルにします。1080p のテレビでは 720p のゲームは 1x のままです。画面の比率と画像フィルターより優先されます。描画解像度の倍率が 1x を超えるとき、または整数倍で映像の形を保てないときはオフになります。Vulkan のみ。
 Scanlines = スキャンライン
 Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = 拡大後に控えめな横方向のスキャンラインを追加し、クラシックな CRT 風の見た目にします。メニューやオーバーレイには影響しません。Vulkan のみ。
 Subtle = 弱め
@@ -2485,7 +2485,7 @@ The camera sees you sideways: stand the phone upright = 카메라에 플레이�
 
 # Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 Integer scaling = 정수 스케일링
-Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels. Overrides Picture proportions and image filters when the picture fits your screen. Vulkan only. = 게임 화면을 정확한 정수 배율(1x, 2x, 3x)과 검은 테두리로 확대해 선명한 픽셀을 유지합니다. 화면에 맞으면 화면 비율과 이미지 필터를 대신합니다. Vulkan 전용.
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = 게임 화면을 정확한 정수 배율(1x, 2x, 3x)과 검은 테두리로 확대해 선명한 픽셀을 유지합니다. 1080p TV에서는 720p 게임이 1x로 유지됩니다. 화면 비율과 이미지 필터를 대신합니다. 렌더링 배율이 1x보다 크거나 정수 배율로 화면 모양을 유지할 수 없으면 꺼집니다. Vulkan 전용.
 Scanlines = 스캔라인
 Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = 확대 후 은은한 가로 스캔라인을 더해 클래식 CRT 느낌을 줍니다. 메뉴나 오버레이에는 영향을 주지 않습니다. Vulkan 전용.
 Subtle = 은은함
@@ -2741,7 +2741,7 @@ The camera sees you sideways: stand the phone upright = De camera ziet je zijdel
 
 # Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 Integer scaling = Gehele schaling
-Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels. Overrides Picture proportions and image filters when the picture fits your screen. Vulkan only. = Schaalt het spelbeeld met een exact geheel getal (1x, 2x, 3x) met zwarte randen voor scherpe pixels. Vervangt Beeldverhoudingen en beeldfilters wanneer het beeld op je scherm past. Alleen Vulkan.
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = Schaalt het spelbeeld met een exact geheel getal (1x, 2x, 3x) met zwarte randen voor scherpe pixels; op een 1080p-tv blijft een 720p-game op 1x. Vervangt Beeldverhouding en beeldfilters. Uit zolang de Renderschaal boven 1x staat of geen gehele getallen de vorm van het beeld behouden. Alleen Vulkan.
 Scanlines = Scanlines
 Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = Voegt na het schalen subtiele horizontale scanlines toe voor een klassieke CRT-look. Heeft geen invloed op menu's of overlays. Alleen Vulkan.
 Subtle = Subtiel
@@ -2997,7 +2997,7 @@ The camera sees you sideways: stand the phone upright = Kamera widzi cię bokiem
 
 # Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 Integer scaling = Skalowanie całkowite
-Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels. Overrides Picture proportions and image filters when the picture fits your screen. Vulkan only. = Skaluje obraz gry o dokładną liczbę całkowitą (1x, 2x, 3x) z czarnymi ramkami dla ostrych pikseli. Zastępuje Proporcje obrazu i filtry obrazu, gdy obraz mieści się na ekranie. Tylko Vulkan.
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = Skaluje obraz gry o dokładną liczbę całkowitą (1x, 2x, 3x) z czarnymi ramkami dla ostrych pikseli; na telewizorze 1080p gra 720p zostaje w 1x. Zastępuje Proporcje obrazu i filtry obrazu. Wyłączone, gdy Skala renderowania jest powyżej 1x albo żadne liczby całkowite nie zachowują kształtu obrazu. Tylko Vulkan.
 Scanlines = Linie skanowania
 Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = Dodaje subtelne poziome linie po skalowaniu dla klasycznego efektu CRT. Nie wpływa na menu ani nakładki. Tylko Vulkan.
 Subtle = Subtelne
@@ -3253,7 +3253,7 @@ The camera sees you sideways: stand the phone upright = Камера видит 
 
 # Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 Integer scaling = Целочисленное масштабирование
-Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels. Overrides Picture proportions and image filters when the picture fits your screen. Vulkan only. = Масштабирует изображение игры в точное целое число раз (1x, 2x, 3x) с чёрными полями для чётких пикселей. Перекрывает пропорции и фильтры изображения, если кадр помещается на экран. Только Vulkan.
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = Масштабирует изображение игры в точное целое число раз (1x, 2x, 3x) с чёрными полями для чётких пикселей; на телевизоре 1080p игра в 720p остаётся в 1x. Перекрывает пропорции и фильтры изображения. Выключено, пока масштаб рендеринга выше 1x или целые множители не сохраняют форму кадра. Только Vulkan.
 Scanlines = Линии развёртки
 Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = Добавляет мягкие горизонтальные линии после масштабирования для классического вида ЭЛТ. Не затрагивает меню и оверлеи. Только Vulkan.
 Subtle = Лёгкие
@@ -3509,7 +3509,7 @@ The camera sees you sideways: stand the phone upright = Kamera sizi yan görüyo
 
 # Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 Integer scaling = Tam sayı ölçekleme
-Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels. Overrides Picture proportions and image filters when the picture fits your screen. Vulkan only. = Keskin pikseller için oyun görüntüsünü siyah kenarlıklarla tam katında (1x, 2x, 3x) ölçekler. Görüntü ekrana sığdığında Görüntü oranları ve görüntü filtrelerinin yerine geçer. Yalnızca Vulkan.
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = Keskin pikseller için oyun görüntüsünü siyah kenarlıklarla tam katında (1x, 2x, 3x) ölçekler; 1080p bir TV'de 720p bir oyun 1x'te kalır. Görüntü oranı ve görüntü filtrelerinin yerine geçer. Görüntü işleme ölçeği 1x'in üzerindeyken veya hiçbir tam sayı görüntünün şeklini korumadığında kapalıdır. Yalnızca Vulkan.
 Scanlines = Tarama çizgileri
 Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = Klasik CRT görünümü için ölçeklemeden sonra ince yatay tarama çizgileri ekler. Menüleri veya kaplamaları etkilemez. Yalnızca Vulkan.
 Subtle = Hafif
@@ -3765,7 +3765,7 @@ The camera sees you sideways: stand the phone upright = 摄像头看到你是横
 
 # Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 Integer scaling = 整数缩放
-Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels. Overrides Picture proportions and image filters when the picture fits your screen. Vulkan only. = 以精确整数倍（1x、2x、3x）缩放游戏画面并加黑边，保持像素锐利。画面能放入屏幕时会覆盖画面比例和图像滤镜。仅限 Vulkan。
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = 以精确整数倍（1x、2x、3x）缩放游戏画面并加黑边，保持像素锐利；在 1080p 电视上 720p 游戏保持 1x。会覆盖画面比例和图像滤镜。渲染分辨率倍数高于 1x，或没有整数倍能保持画面形状时关闭。仅限 Vulkan。
 Scanlines = 扫描线
 Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = 缩放后叠加柔和的水平扫描线，呈现经典 CRT 观感。不影响菜单或叠加层。仅限 Vulkan。
 Subtle = 柔和
@@ -4020,7 +4020,7 @@ Good spot = 位置合適
 The camera sees you sideways: stand the phone upright = 攝影機看到你是橫著的：請把手機直立擺放
 # Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 Integer scaling = 整數縮放
-Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels. Overrides Picture proportions and image filters when the picture fits your screen. Vulkan only. = 以精確整數倍（1x、2x、3x）縮放遊戲畫面並加黑邊，保持像素銳利。畫面可容納於螢幕時會覆蓋畫面比例與影像濾鏡。僅限 Vulkan。
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = 以精確整數倍（1x、2x、3x）縮放遊戲畫面並加黑邊，保持像素銳利；在 1080p 電視上 720p 遊戲保持 1x。會覆蓋畫面比例與影像濾鏡。渲染解析度倍數高於 1x，或沒有整數倍能保持畫面形狀時關閉。僅限 Vulkan。
 Scanlines = 掃描線
 Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = 縮放後疊加柔和的水平掃描線，呈現經典 CRT 觀感。不影響選單或疊加層。僅限 Vulkan。
 Subtle = 柔和

@@ -511,7 +511,7 @@ Saves\swere\snot\scopied\sfrom\sPS5X360:\sthis\sapp\salready\shas\ssaves\sof\sit
 Saving\sshaders\sfor\sfaster\sloading\snext\stime... = 次回の読み込みを速くするためにシェーダーを保存しています...
 Saving\sthe\slogs\sfor\sthe\sbug\sreport... = 不具合報告用のログを保存しています...
 Scales\sby\sa\swhole\snumber\swith\scrisp\spixels\sand\sblack\sborders. = 整数倍で拡大し、くっきりしたピクセルと黒枠で表示します。
-Scales\sthe\sgame's\spicture\sby\san\sexact\swhole\snumber\s(1x,\s2x,\s3x)\swith\sblack\sborders\sfor\scrisp\spixels.\sOverrides\sPicture\sproportions\sand\simage\sfilters\swhen\sthe\spicture\sfits\syour\sscreen.\sVulkan\sonly. = ゲームの映像を正確な整数倍（1x、2x、3x）で黒枠付きに拡大し、くっきりしたピクセルにします。画面に収まる場合は画面比率と画像フィルターより優先されます。Vulkan\sのみ。
+Scales\sthe\sgame's\spicture\sby\san\sexact\swhole\snumber\s(1x,\s2x,\s3x)\swith\sblack\sborders\sfor\scrisp\spixels;\son\sa\s1080p\sTV\sa\s720p\sgame\sstays\sat\s1x.\sOverrides\sPicture\sproportions\sand\simage\sfilters.\sOff\swhile\sResolution\sscale\sis\sabove\s1x,\sor\swhen\sno\swhole\snumbers\skeep\sthe\spicture's\sshape.\sVulkan\sonly. = ゲームの映像を正確な整数倍（1x、2x、3x）で黒枠付きに拡大し、くっきりしたピクセルにします。1080p\sのテレビでは\s720p\sのゲームは\s1x\sのままです。画面の比率と画像フィルターより優先されます。描画解像度の倍率が\s1x\sを超えるとき、または整数倍で映像の形を保てないときはオフになります。Vulkan\sのみ。
 Scan\sthe\scode\swith\sa\sphone\sto\sdownload\sthe\s.zip,\sor\sopen\sthis\saddress\son\sa\scomputer\son\sthe\ssame\snetwork: = スマホでコードを読み取って\s.zip\sをダウンロードするか、同じネットワークのパソコンでこのアドレスを開いてください：
 Scan\sto\sadd\sthe\sHarmonix\smusic\skeys\s(HvKeys).\sRestart\sthe\sgame\safter. = スキャンしてHarmonixの音楽キー（HvKeys）を追加し、ゲームを再起動してください。
 Scan\swith\syour\sphone\sto\suse\sit\sas\sKinect. = スマートフォンでスキャンして\sKinect\sとして使用します。
