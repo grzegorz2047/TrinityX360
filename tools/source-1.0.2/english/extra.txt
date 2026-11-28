@@ -435,7 +435,7 @@ Move right = Vá para a direita
 Good spot = Bom lugar
 The camera sees you sideways: stand the phone upright = A câmera vê você de lado: coloque o celular em pé
 Play time = Tempo de jogo
-Last played = Jogado por último
+Last played = Jogado pela última vez
 
 [added pt]
 Console storage = Armazenamento da consola
@@ -2915,7 +2915,7 @@ Move right = W prawo
 Good spot = Dobre miejsce
 The camera sees you sideways: stand the phone upright = Kamera widzi cię bokiem: postaw telefon pionowo
 Play time = Czas gry
-Last played = Ostatnio grane
+Last played = Ostatnia gra
 
 [added ru]
 Console storage = Память консоли

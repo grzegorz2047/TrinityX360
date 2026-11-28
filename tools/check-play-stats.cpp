@@ -10,9 +10,13 @@
 //     - atomic save leaves no leftover .new file;
 //     - accumulates seconds across multiple sessions without losing other titles;
 //     - preserves max last_played and ignores unset 1970 timestamps;
-//     - handles CRLF, comments, blank/malformed lines; rejects oversized/control-char corrupt files;
+//     - handles CRLF, comments, blank/malformed lines; skips a too-long or control-char line
+//       (a torn write) and keeps the other titles;
+//     - a file that cannot be read is never overwritten (Record returns false), an oversized one
+//       is moved to play-stats.txt.bad first (the old code wiped every title in all three cases);
 //  4. SessionTracker runs on a background thread, stamps last_played at start, checkpoints
-//     periodically, and flushes remaining time cleanly on Stop();
+//     periodically, caps a gap between checkpoints at two intervals (rest mode), and flushes
+//     remaining time on RequestStop()/Done() and Stop();
 //  5. Assembled tree wiring in src/launcher.cpp and src/canary_game_main.cpp (including zero
 //     filesystem I/O inside the game loop, preserving fix 152) and all language files.
 
@@ -27,6 +31,7 @@
 #include <iterator>
 #include <string>
 #include <thread>
+#include <system_error>
 
 #include "xbox360ps5/play_stats.hpp"
 
@@ -79,7 +84,10 @@ void CheckFormattingAndIds() {
 
 void CheckStorageAndParsing() {
   const fs::path dir =
-      fs::temp_directory_path() / ("ps5x360-playstats-" + std::to_string(std::rand()));
+      fs::temp_directory_path() /
+      ("ps5x360-playstats-" +
+       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" +
+       std::to_string(reinterpret_cast<uintptr_t>(&failures) & 0xFFFFF));
   std::error_code ec;
   fs::remove_all(dir, ec);
   fs::create_directories(dir, ec);
@@ -128,21 +136,76 @@ void CheckStorageAndParsing() {
     Expect(parsed.entries.at("5454082B").seconds == 3660, "(b) Parse normalizes lowercase ID");
   }
 
-  // Corrupt binary file (NUL byte) is flagged unusable.
+  // A torn write (NUL byte) or a too-long line loses only that line.
   {
     std::string bin("545407F2 100 1764356400\n");
     bin.push_back('\0');
     bin += "junk\n";
+    bin += std::string(300, '7') + "\n";
+    bin += "4D5308C9 50 1764356400\n";
     const auto parsed = ps::Parse(bin);
-    Expect(!parsed.usable, "(b) NUL byte marks file unusable");
+    Expect(parsed.usable && parsed.entries.size() == 2 && parsed.skipped == 2,
+           "(b) NUL and too-long lines are skipped, the other titles kept");
   }
 
-  // Oversized file is flagged unusable.
+  // Oversized text is flagged unusable (and oversized).
   {
     const std::string huge(ps::kMaxBytes + 16, 'A');
     const auto parsed = ps::Parse(huge);
-    Expect(!parsed.usable, "(b) oversized file marked unusable");
+    Expect(!parsed.usable && parsed.oversized, "(b) oversized file marked unusable");
   }
+
+  // Record next to a bad line keeps every other title (the old code kept only the new one).
+  {
+    const fs::path bad = dir / "bad-line.txt";
+    {
+      std::ofstream out(bad, std::ios::binary);
+      out << "4D53085B 36000 1764356400\n" << std::string(300, 'x') << "\n"
+          << "545407F2 7200 1764356400\n";
+      out << "41560817 10 1764356400";
+      out.put('\0');
+      out << "\n";
+    }
+    Expect(ps::Record(bad, "4D5308C9", 60, 1764360000), "(b) Record next to bad lines succeeds");
+    const auto loaded = ps::Load(bad);
+    Expect(loaded.usable && loaded.entries.size() == 3 &&
+               loaded.entries.count("4D53085B") && loaded.entries.at("4D53085B").seconds == 36000 &&
+               loaded.entries.count("545407F2") && loaded.entries.at("545407F2").seconds == 7200 &&
+               loaded.entries.count("4D5308C9") && loaded.entries.at("4D5308C9").seconds == 60,
+           "(b) Record next to a long line and a NUL line keeps the other titles");
+  }
+
+  // A play-stats.txt that cannot be read (here a folder in its place) is not overwritten.
+  {
+    const fs::path blocked = dir / "blocked.txt";
+    fs::create_directories(blocked / "inside", ec);
+    Expect(!ps::Load(blocked).usable, "(b) a folder in place of the file is not usable");
+    Expect(!ps::Record(blocked, "4D5308C9", 60, 1764360000), "(b) Record refuses an unreadable file");
+    Expect(fs::is_directory(blocked / "inside", ec), "(b) the unreadable path is left as it was");
+    Expect(!fs::exists(blocked.string() + ".new", ec), "(b) nothing written beside it");
+  }
+
+  // An oversized file is moved to .bad before a new file is started.
+  {
+    const fs::path big = dir / "big.txt";
+    {
+      std::ofstream out(big, std::ios::binary);
+      out << "4D53085B 36000 1764356400\n" << std::string(ps::kMaxBytes, '#') << "\n";
+    }
+    const auto size_before = fs::file_size(big, ec);
+    Expect(ps::Record(big, "4D5308C9", 60, 1764360000), "(b) Record after an oversized file succeeds");
+    Expect(fs::exists(big.string() + ".bad", ec) && fs::file_size(big.string() + ".bad", ec) == size_before,
+           "(b) the oversized file is kept as .bad");
+    const auto loaded = ps::Load(big);
+    Expect(loaded.usable && loaded.entries.size() == 1 && loaded.entries.count("4D5308C9"),
+           "(b) a new file is started after the oversized one");
+  }
+
+  // Rest mode: a gap between two checkpoints counts two intervals at most.
+  Expect(ps::CountedGapMs(60000, 60000) == 60000, "(c) a normal checkpoint counts in full");
+  Expect(ps::CountedGapMs(61500, 60000) == 61500, "(c) a late checkpoint counts in full");
+  Expect(ps::CountedGapMs(8ULL * 3600 * 1000, 60000) == 120000,
+         "(c) 8 hours of rest mode count as two intervals");
 
   // Background SessionTracker: checkpoints periodically and flushes on Stop().
   {
@@ -152,6 +215,7 @@ void CheckStorageAndParsing() {
       std::this_thread::sleep_for(std::chrono::milliseconds(1250));
       tracker.Stop();
       Expect(tracker.CommittedSeconds() >= 1, "(c) SessionTracker committed >= 1s");
+      Expect(tracker.Done().load(), "(c) Done() after Stop()");
     }
     const auto loaded = ps::Load(live_file);
     Expect(loaded.usable && loaded.entries.count("545408A7") == 1,
@@ -160,6 +224,23 @@ void CheckStorageAndParsing() {
            "(c) SessionTracker persisted elapsed seconds");
     Expect(!fs::exists(live_file.string() + ".new", ec),
            "(c) SessionTracker left no temporary file");
+  }
+
+  // RequestStop() returns at once; Done() turns true after the last save.
+  {
+    const fs::path live_file = dir / "live-stats-2.txt";
+    ps::SessionTracker tracker(live_file, 0x4D5308C9u, std::chrono::milliseconds(5000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    tracker.RequestStop();
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!tracker.Done().load() && std::chrono::steady_clock::now() < until)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    Expect(tracker.Done().load(), "(c) Done() after RequestStop()");
+    const auto loaded = ps::Load(live_file);
+    Expect(loaded.usable && loaded.entries.count("4D5308C9") &&
+               loaded.entries.at("4D5308C9").seconds >= 1,
+           "(c) the last save after RequestStop() holds the played second");
+    tracker.Stop();
   }
 
   fs::remove_all(dir, ec);
@@ -181,25 +262,45 @@ void CheckAssembledTree(const char* lang_dir) {
          "(d) canary_game_main.cpp includes play_stats.hpp");
   Expect(main_cc.find("play_stats::SessionTracker") != std::string::npos,
          "(d) canary_game_main.cpp starts SessionTracker around the game loop");
-  Expect(main_cc.find("play_stats_tracker->Stop()") != std::string::npos,
-         "(d) canary_game_main.cpp stops SessionTracker after the game loop");
+  Expect(main_cc.find("play_stats_tracker->RequestStop()") != std::string::npos,
+         "(d) canary_game_main.cpp asks SessionTracker for its last save after the game loop");
 
   // Confirm SessionTracker is started BEFORE the game loop and stopped AFTER it
-  // (zero calls inside while (!context.HasQuitFromUIThread()), preserving fix 152).
+  // (zero calls inside while (!context.HasQuitFromUIThread()), preserving fix 152), and that the
+  // last save is waited for only once the leaving notice is painted, with a time limit.
   const size_t start = main_cc.find("play_stats_tracker = ");
   const size_t loop = main_cc.find("while (!context.HasQuitFromUIThread()) {");
-  const size_t stop = main_cc.find("play_stats_tracker->Stop()");
+  const size_t stop = main_cc.find("play_stats_tracker->RequestStop()");
   Expect(start != std::string::npos && loop != std::string::npos && stop != std::string::npos &&
              start < loop && stop > loop,
          "(d) SessionTracker wraps the game loop without UI-loop I/O");
+  const size_t show = main_cc.find("leaving::Show(", stop == std::string::npos ? 0 : stop);
+  const size_t painted = main_cc.find("paint_notice();", show == std::string::npos ? 0 : show);
+  const size_t wait = main_cc.find("leaving::PaintUntil(play_stats_tracker->Done()");
+  Expect(show != std::string::npos && painted != std::string::npos && wait != std::string::npos &&
+             stop < show && painted < wait,
+         "(d) the last play-time save is waited for under the painted leaving notice");
+  Expect(main_cc.find("play_stats_tracker->Stop()") == std::string::npos,
+         "(d) no blocking Stop() before the leaving notice");
 
   if (lang_dir && *lang_dir) {
-    for (const char* code : {"en.txt", "pt-BR.txt", "pl.txt", "de.txt", "es.txt"}) {
-      const std::string lang = ReadText(fs::path(lang_dir) / code);
-      Expect(lang.find("Play\\stime = ") != std::string::npos &&
-                 lang.find("Last\\splayed = ") != std::string::npos,
-             "(d) language file contains Play time and Last played keys");
+    int files = 0;
+    std::error_code ec;
+    for (const auto& item : fs::directory_iterator(lang_dir, ec)) {
+      if (item.path().extension() != ".txt") continue;
+      ++files;
+      const std::string lang = ReadText(item.path());
+      if (lang.find("Play\\stime = ") == std::string::npos ||
+          lang.find("Last\\splayed = ") == std::string::npos) {
+        std::fprintf(stderr, "FAIL: %s lacks Play time or Last played\n",
+                     item.path().filename().string().c_str());
+        ++failures;
+      }
     }
+    Expect(files == 16, "(d) all 16 language files read");
+    Expect(ReadText(fs::path(lang_dir) / "pl.txt").find("Last\\splayed = Ostatnia\\sgra") !=
+               std::string::npos,
+           "(d) Polish 'Last played' is not the 'Recently played' list's name");
   }
 }
 
