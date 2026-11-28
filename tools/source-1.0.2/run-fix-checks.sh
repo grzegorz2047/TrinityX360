@@ -167,7 +167,7 @@ checks=(
   check-submit-parts.cpp           # fix 130
   check-game-language.cpp          # fix 132
   check-readback-batching.cpp      # fix 133
-  check-async-submit.cpp           # fix 134
+  check-async-submit.cpp           # fix 134 (134b, 134c, 134e, 204)
   check-resolution-scale.cpp       # fixes 117 to 117k
   check-library-groups.cpp         # fixes 112 to 112f
   check-guide-per-game.cpp         # fix 143
@@ -392,7 +392,7 @@ declare -A fix_of=(
   [check-readback-batching.cpp]=133
   [check-resolution-scale.cpp]="117 117b 117c 117d 117e 117f 117g 117h 117i 117j 117k"
   [check-library-groups.cpp]="112 112b 112c 112d 112e 112f"
-  [check-async-submit.cpp]="134 134b 134c 134e"
+  [check-async-submit.cpp]="134 134b 134c 134e 204"
   [check-guide-per-game.cpp]=143
   [check-vulkan-fxaa.cpp]="137 137b"
   [check-swap-effects.cpp]="141 141b"

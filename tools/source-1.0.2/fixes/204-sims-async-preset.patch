@@ -1,0 +1,19 @@
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h
+@@ -81,10 +81,15 @@ inline int Parse(const std::string& text, Settings& settings) {
+ // Grand Theft Auto IV (545407F2) 43 to 45.5 frames a second, 45-55 in 8 windows, 13 minutes
+ // clean; Red Dead Redemption (5454082B) a minimum of 30 instead of 28 at its 30, the GPU
+ // thread's own work from 945 down to 780 ms/s, 17 minutes clean. Everything else: 0, as before.
++// Fix 204: The Sims 3 (454108E2) too, with the default chunk (256 KiB). Its console A/B on
++// 1.0.8-work-fix200 (2026-11-28): mode 1 cut the GPU command thread's own work by about 3.0 ms a
++// frame at 1x and 2.7 ms at 2x (27.2-27.4 down to 24.6-24.7 ms), no drains, the picture fine;
++// mode 2 (the chunks without the worker) gained nothing.
+ inline uint32_t PresetMode(uint32_t title_id) {
+   switch (title_id) {
+     case 0x545407F2:  // Grand Theft Auto IV
+     case 0x5454082B:  // Red Dead Redemption
++    case 0x454108E2:  // The Sims 3 (fix 204)
+       return kWorker;
+     default:
+       return kOff;

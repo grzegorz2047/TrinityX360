@@ -41,6 +41,11 @@
 //      cvar other than 0 wins over the preset (and is clamped), the file's "mode" line over
 //      both; the tree: RefreshAsyncSubmitSettings takes the mode from ModeFor with the running
 //      title, the file's lines decide when it exists, the settings line names the preset.
+// Fix 204: mode 1 by default for The Sims 3 (454108E2) too, with the default chunk (256 KiB):
+// about 3 ms a frame less GPU-thread work at 1x and 2.7 ms at 2x on the console (2026-11-28).
+//  (k) PresetMode: The Sims 3 mode 1, the two games of 134e still, a title without a preset
+//      0; ModeFor: the preset at the cvar 0, the cvar's 2 and the file's "mode 0" over it, the
+//      chunk 256 KiB unless the cvar or the file sets another; the tree: the chunk cvar 256.
 // The tree part runs from the assembled 1.0.2 tree's root (run-fix-checks.sh).
 #undef NDEBUG
 #include <atomic>
@@ -220,6 +225,50 @@ void CheckPreset() {
          "fix 134e: a file without a mode line keeps the preset's mode");
 }
 
+// Fix 204.
+void CheckSimsPreset() {
+  constexpr uint32_t kSims3 = 0x454108E2;
+  constexpr uint32_t kNoPreset = 0x4D5307E6;  // a title without a preset
+  Expect(as::PresetMode(kSims3) == as::kWorker, "fix 204: The Sims 3 gets mode 1");
+  Expect(as::PresetMode(0x545407F2) == as::kWorker && as::PresetMode(0x5454082B) == as::kWorker,
+         "fix 204: Grand Theft Auto IV and Red Dead Redemption keep mode 1");
+  Expect(as::PresetMode(kNoPreset) == as::kOff && as::PresetMode(kSims3 + 1) == as::kOff &&
+             as::PresetMode(kSims3 ^ 0x00010000) == as::kOff,
+         "fix 204: a title without a preset (and the neighbours of The Sims 3's id): 0");
+  bool from_preset = false;
+  Expect(as::ModeFor(0, kSims3, &from_preset) == as::kWorker && from_preset,
+         "fix 204: The Sims 3 with the cvar at 0: mode 1 from the preset");
+  from_preset = true;
+  Expect(as::ModeFor(0, kNoPreset, &from_preset) == as::kOff && !from_preset,
+         "fix 204: a title without a preset with the cvar at 0: off, not from a preset");
+  Expect(as::ModeFor(2, kSims3, &from_preset) == as::kChunkOnly && !from_preset,
+         "fix 204: the cvar's 2 wins over The Sims 3's preset");
+  Expect(as::ModeFor(1, kNoPreset, &from_preset) == as::kWorker && !from_preset,
+         "fix 204: the cvar's 1 still works for a title without a preset");
+  // RefreshAsyncSubmitSettings: the mode from ModeFor, the chunk from its cvar (256 by default,
+  // the Settings default too), then the file.
+  as::Settings s;
+  s.mode = as::ModeFor(0, kSims3, &from_preset);
+  Expect(s.mode == as::kWorker && s.chunk_kib == 256, "fix 204: The Sims 3's preset with the 256 KiB chunk");
+  Expect(as::Parse("mode 0\n", s) == 0 && s.mode == as::kOff && s.chunk_kib == 256,
+         "fix 204: async-submit.txt's mode 0 turns The Sims 3's preset off");
+  as::Settings t;
+  t.mode = as::ModeFor(0, kSims3, &from_preset);
+  Expect(as::Parse("chunk 512\n", t) == 0 && t.mode == as::kWorker && t.chunk_kib == 512,
+         "fix 204: a file's chunk line changes the chunk and keeps the preset's mode");
+  as::Settings u;
+  u.mode = as::ModeFor(0, kNoPreset, &from_preset);
+  Expect(as::Parse("# nothing\n", u) == 0 && u.mode == as::kOff && u.chunk_kib == 256,
+         "fix 204: a title without a preset stays off with a file that sets nothing");
+  const uint32_t sims_mode = as::ModeFor(0, kSims3, &from_preset);
+  const uint32_t other_mode = as::ModeFor(0, kNoPreset, &from_preset);
+  Expect(as::ChunkDue(sims_mode, 256 * 1024, 256) && !as::ChunkDue(sims_mode, 255 * 1024, 256) &&
+             as::HandOff(sims_mode, false, false, false) && !as::HandOff(sims_mode, true, false, false),
+         "fix 204: in The Sims 3's mode 1 a chunk ends from 256 KiB on and is handed off (never the swap's)");
+  Expect(!as::ChunkDue(other_mode, 64 << 20, 256) && !as::HandOff(other_mode, false, false, false),
+         "fix 204: a title without a preset: no chunks, no hand-offs, as before");
+}
+
 void CheckNeedsDrain() {
   Expect(!as::NeedsDrain(0, 0, 0, false), "a wait for 0 with nothing handed off: no drain");
   Expect(!as::NeedsDrain(0, 7, 9, false), "BeginSubmission's wait for 0: no drain");
@@ -382,6 +431,14 @@ void CheckTree() {
              refresh_body.find("\"the preset for title {:08X} (fix 134e)\"") != std::string::npos &&
              vk.find("DEFINE_uint32(gpu_async_submit, 0,") != std::string::npos,
          "fix 134e: the preset taken while the cvar is 0, before the file, and named in the settings line");
+  // Fix 204: The Sims 3's preset runs at the default chunk, the cvar's 256 KiB.
+  Expect(vk.find("DEFINE_uint32(gpu_async_submit_chunk_kib, 256,") != std::string::npos &&
+             refresh_body.find("next.chunk_kib = std::max<uint32_t>(cvars::gpu_async_submit_chunk_kib, 16);") <
+                 refresh_body.find("not_understood = async_submit::Parse(text, next);"),
+         "fix 204: the preset's chunk is the cvar's (256 KiB), the file's chunk line over it");
+  const std::string ash = Read(".deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h");
+  Expect(ash.find("    case 0x454108E2:  // The Sims 3 (fix 204)\n      return kWorker;") != std::string::npos,
+         "fix 204: The Sims 3 in PresetMode");
   const std::string fc = Read("include/xbox360ps5/frame_cost.hpp");
   Expect(fc.find("\"; kept on the GPU thread per frame: swap %.2f, sparse binds %.2f, query resolves %.2f; \"") !=
              std::string::npos,
@@ -409,6 +466,7 @@ int main(int argc, char** argv) {
   CheckWorker();
   CheckNeedsDrain();
   CheckPreset();
+  CheckSimsPreset();
   CheckKept();
   CheckModel();
   if (!(argc > 1 && std::string(argv[1]) == "--model-only")) CheckTree();
