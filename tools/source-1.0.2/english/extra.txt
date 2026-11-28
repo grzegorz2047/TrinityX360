@@ -434,6 +434,8 @@ Move left = Vá para a esquerda
 Move right = Vá para a direita
 Good spot = Bom lugar
 The camera sees you sideways: stand the phone upright = A câmera vê você de lado: coloque o celular em pé
+Play time = Tempo de jogo
+Last played = Jogado por último
 
 [added pt]
 Console storage = Armazenamento da consola
@@ -680,6 +682,8 @@ Move left = Vá para a esquerda
 Move right = Vá para a direita
 Good spot = Bom local
 The camera sees you sideways: stand the phone upright = A câmara vê-o de lado: coloque o telemóvel na vertical
+Play time = Tempo de jogo
+Last played = Jogado pela última vez
 
 [added es]
 Console storage = Almacenamiento de la consola
@@ -926,6 +930,8 @@ Move left = Muévete a la izquierda
 Move right = Muévete a la derecha
 Good spot = Buen sitio
 The camera sees you sideways: stand the phone upright = La cámara te ve de lado: pon el móvil en vertical
+Play time = Tiempo de juego
+Last played = Jugado por última vez
 
 [added es-419]
 Console storage = Almacenamiento de la consola
@@ -1172,6 +1178,8 @@ Move left = Muévete a la izquierda
 Move right = Muévete a la derecha
 Good spot = Buen lugar
 The camera sees you sideways: stand the phone upright = La cámara te ve de lado: pon el celular en vertical
+Play time = Tiempo de juego
+Last played = Jugado por última vez
 
 [added de]
 Console storage = Konsolenspeicher
@@ -1418,6 +1426,8 @@ Move left = Geh nach links
 Move right = Geh nach rechts
 Good spot = Guter Platz
 The camera sees you sideways: stand the phone upright = Die Kamera sieht dich seitlich: Stell das Handy aufrecht
+Play time = Spielzeit
+Last played = Zuletzt gespielt
 
 [added fr]
 Console storage = Stockage de la console
@@ -1664,6 +1674,8 @@ Move left = Allez à gauche
 Move right = Allez à droite
 Good spot = Bonne place
 The camera sees you sideways: stand the phone upright = La caméra vous voit de côté : mettez le téléphone à la verticale
+Play time = Temps de jeu
+Last played = Dernière partie
 
 [added it]
 Console storage = Memoria della console
@@ -1910,6 +1922,8 @@ Move left = Spostati a sinistra
 Move right = Spostati a destra
 Good spot = Posizione giusta
 The camera sees you sideways: stand the phone upright = La fotocamera ti vede di lato: metti il telefono in verticale
+Play time = Tempo di gioco
+Last played = Ultima partita
 
 [added ja]
 Console storage = 本体ストレージ
@@ -2156,6 +2170,8 @@ Move left = 左へ移動してください
 Move right = 右へ移動してください
 Good spot = 良い位置です
 The camera sees you sideways: stand the phone upright = カメラにあなたが横向きに映っています：スマートフォンを縦に立ててください
+Play time = プレイ時間
+Last played = 最終プレイ
 
 [added ko]
 Console storage = 본체 저장 공간
@@ -2402,6 +2418,8 @@ Move left = 왼쪽으로 이동하세요
 Move right = 오른쪽으로 이동하세요
 Good spot = 좋은 위치입니다
 The camera sees you sideways: stand the phone upright = 카메라에 플레이어가 옆으로 누워 보입니다: 휴대폰을 세로로 세우세요
+Play time = 플레이 시간
+Last played = 마지막 플레이
 
 [added nl]
 Console storage = Consoleopslag
@@ -2648,6 +2666,8 @@ Move left = Ga naar links
 Move right = Ga naar rechts
 Good spot = Goede plek
 The camera sees you sideways: stand the phone upright = De camera ziet je zijdelings: zet de telefoon rechtop
+Play time = Speeltijd
+Last played = Laatst gespeeld
 
 [added pl]
 Console storage = Pamięć konsoli
@@ -2894,6 +2914,8 @@ Move left = W lewo
 Move right = W prawo
 Good spot = Dobre miejsce
 The camera sees you sideways: stand the phone upright = Kamera widzi cię bokiem: postaw telefon pionowo
+Play time = Czas gry
+Last played = Ostatnio grane
 
 [added ru]
 Console storage = Память консоли
@@ -3140,6 +3162,8 @@ Move left = Сместитесь влево
 Move right = Сместитесь вправо
 Good spot = Хорошее место
 The camera sees you sideways: stand the phone upright = Камера видит вас боком: поставьте телефон вертикально
+Play time = Время игры
+Last played = Последний запуск
 
 [added tr]
 Console storage = Konsol depolama alanı
@@ -3386,6 +3410,8 @@ Move left = Sola geçin
 Move right = Sağa geçin
 Good spot = İyi konum
 The camera sees you sideways: stand the phone upright = Kamera sizi yan görüyor: telefonu dik konuma getirin
+Play time = Oynama süresi
+Last played = Son oynama
 
 [added zh-Hans]
 Console storage = 主机存储空间
@@ -3632,6 +3658,8 @@ Move left = 请向左移动
 Move right = 请向右移动
 Good spot = 位置合适
 The camera sees you sideways: stand the phone upright = 摄像头看到你是横着的：请把手机竖直放置
+Play time = 游玩时间
+Last played = 上次游玩
 
 [added zh-Hant]
 Console storage = 主機儲存空間
@@ -3878,3 +3906,5 @@ Move left = 請向左移動
 Move right = 請向右移動
 Good spot = 位置合適
 The camera sees you sideways: stand the phone upright = 攝影機看到你是橫著的：請把手機直立擺放
+Play time = 遊玩時間
+Last played = 上次遊玩
