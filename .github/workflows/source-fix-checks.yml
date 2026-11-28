@@ -253,6 +253,7 @@ on:
       - 'tools/check-readback-deliver.cpp'
       - 'tools/check-reader-wait.cpp'
       - 'tools/check-readback-deliver-preset.cpp'
+      - 'tools/check-rest-resume-diag.cpp'
       - 'assets/patches/**'
       - 'tools/check-nui-device-status.cpp'
       - 'tools/check-kernel-timer.cpp'

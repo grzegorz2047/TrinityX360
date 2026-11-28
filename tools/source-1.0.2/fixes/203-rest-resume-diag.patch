@@ -1,0 +1,1112 @@
+diff --git a/include/xbox360ps5/crash_report.hpp b/include/xbox360ps5/crash_report.hpp
+--- a/include/xbox360ps5/crash_report.hpp
++++ b/include/xbox360ps5/crash_report.hpp
+@@ -63,6 +63,15 @@ void StageLight(const char* text);
+ // 60 ms a line right after a game's caches were written: the 160 memory map lines of a start
+ // after a game took 9.7 s, with nothing on the screen.
+ void StageBlock(const char* const* lines, size_t count, bool sync);
++// Fix 203 (test patch 203-rest-resume-diag, xbox360ps5/rest_diag.hpp): the rest and exit trail.
++// SetTrailFile: a file of its own (logs/rest-trail.txt, -1 for none; set only while the diagnostic
++// is on) that survives the next start, unlike boot.log. Trail: one line (up to 480 characters,
++// "[X360] " and the line break added) to the kernel log, the TCP stream, the report file (the game
++// log while a game runs), the hang-watch mirror and the trail file, each written and fsync'd.
++// The ending signals the report catches (SIGTERM, SIGHUP, ...) write "Exit (fix 203): signal ..."
++// to the report and trail files too, while a trail file is set.
++void SetTrailFile(int fd);
++void Trail(const char* text);
+ // Logs the process address-space layout and memory budgets through Stage.
+ void ReportPlatformMemory();
+ }
+diff --git a/include/xbox360ps5/frame_cost.hpp b/include/xbox360ps5/frame_cost.hpp
+--- a/include/xbox360ps5/frame_cost.hpp
++++ b/include/xbox360ps5/frame_cost.hpp
+@@ -50,6 +50,11 @@ struct Totals {
+ inline Totals totals;
+ // Whether the GPU's busy time is measured (timestamps on the GPU thread's queue).
+ inline std::atomic<bool> timestamps{false};
++// Fix 203 (test patch 203-rest-resume-diag): GpuBusy's newest end timestamp (raw ticks) and how
++// many submissions ended below the previous end (the counter going back, as after a rest, when
++// GPU busy then reads 0), for the rest diagnostic's lines (xbox360ps5/rest_diag.hpp). Bookkeeping
++// only: nothing here changes what is measured or logged.
++inline std::atomic<uint64_t> gpu_last_end_tick{0}, gpu_went_back{0};
+ 
+ // The GPU command thread, and the reason its next GPU wait has (set by CauseScope).
+ inline thread_local bool gpu_thread = false;
+@@ -1280,6 +1285,8 @@ class GpuBusy {
+     end &= mask_;
+     totals.submissions.fetch_add(1, std::memory_order_relaxed);
+     if (end < start) return 0;  // wrapped: skip one sample
++    if (last_end_ && end < last_end_) gpu_went_back.fetch_add(1, std::memory_order_relaxed);  // fix 203
++    gpu_last_end_tick.store(end, std::memory_order_relaxed);  // fix 203
+     if (last_end_ && start < last_end_) start = std::min(last_end_, end);
+     if (end > last_end_) last_end_ = end;
+     const uint64_t ns = uint64_t(double(end - start) * period_);
+diff --git a/include/xbox360ps5/rest_diag.hpp b/include/xbox360ps5/rest_diag.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/rest_diag.hpp
+@@ -0,0 +1,374 @@
++// SPDX-License-Identifier: MIT
++// Fix 203 (tools/source-1.0.2/fixes/203-rest-resume-diag.patch): a TEST patch, a diagnostic for a
++// test image only. It must not ride into a candidate.
++//
++// The console froze as a whole (the power button was needed) when the app was closed with the PS
++// button > Close application after the PS5 had been in rest mode with a game running. The app has
++// no rest-mode handling, and the evidence of that run was lost: the hang-watch files rotate (the
++// newest 12 kept), the hang watch's shader dumps were overwritten by hash (O_TRUNC), and fix 190's
++// FOCUS GATE lines went only to stdout (boot.log, overwritten at every start). This test build
++// leaves the whole trail on the disk, each line written and fsync'd:
++//   * Rest and focus: every change of the system's status (overlaid, in the background, a failed
++//     reading) once, eventNum when it changes, the system events' type ids (drained through
++//     sceSystemServiceReceiveEvent, looked up at run time), and "Rest mode (fix 203): resumed after
++//     N s" with what the app still holds (GPU timestamps, vblanks, the Vulkan device, the presenter).
++//     A rest is a stop of more than kResumeGapMs between two observations on steady_clock, which
++//     counts the suspend: ResumeDetector, fed by a heartbeat thread (one beat each kBeatMs) and by
++//     the focus poll. A poll gap alone is no rest while the heartbeat went on (a long load does not
++//     read the pad), and the first observation of each source is no gap.
++//   * Exit: "Exit (fix 203): <step>" for every step of the ways out the app controls, the LoadExec
++//     wrapper, SIGTERM/SIGHUP and the other ending signals the crash report catches, exit() and
++//     quick_exit() (SIGKILL, the system's own end of the process, cannot be caught).
++//   * GPU after a detected rest, once: an empty submission with a fence on a helper thread, its
++//     wait capped at kProbeFenceMs (nothing in the game waits for it), and fix 49's GPU end
++//     timestamp before the stop against the newest one (CompareCounter).
++//   * Hang-watch retention: the newest kKeepNewest files, plus up to kKeepHangReports older ones
++//     that hold a "HANG report" line (HangWatchToRemove); shader dumps named with the episode and
++//     the UTC time (DumpName) instead of overwriting by hash, the newest kKeepDumpFiles kept.
++// One switch: kOnByDefault (on in this test patch); <data>/rest-diag.txt with "off" or "0" turns
++// all of it off (ParseSwitch, the same rule as fix 190's focus-gate.txt), and the app then behaves
++// as without the patch. Header only and free of the rest of the title, so
++// tools/check-rest-resume-diag.cpp drives it.
++#pragma once
++#include <algorithm>
++#include <atomic>
++#include <cctype>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <ctime>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace xbox360ps5::rest_diag {
++
++constexpr bool kOnByDefault = true;  // a test patch: on
++inline std::atomic<bool> enabled{kOnByDefault};
++inline bool On() { return enabled.load(std::memory_order_relaxed); }
++
++constexpr uint64_t kResumeGapMs = 5000;
++constexpr uint64_t kBeatMs = 1000;
++constexpr uint64_t kProbeFenceMs = 500;
++constexpr uint64_t kProbeAnswerMs = 2000;
++constexpr unsigned kMaxProbes = 4;
++constexpr size_t kKeepNewest = 12;
++constexpr size_t kKeepHangReports = 4;
++constexpr size_t kKeepDumpFiles = 96;
++constexpr unsigned kMaxFocusLines = 256;
++constexpr unsigned kMaxEventLines = 128;
++
++// The switch file's first line: "off" or "0" (any case, spaces and a line end around it) turns
++// the diagnostic off; anything else, an empty line or no file leaves it as kOnByDefault says.
++inline bool ParseSwitch(std::string_view line) {
++  while (!line.empty() && std::isspace(static_cast<unsigned char>(line.front()))) line.remove_prefix(1);
++  while (!line.empty() && std::isspace(static_cast<unsigned char>(line.back()))) line.remove_suffix(1);
++  if (line == "0") return false;
++  if (line.size() != 3) return kOnByDefault;
++  for (size_t n = 0; n < 3; ++n)
++    if (std::tolower(static_cast<unsigned char>(line[n])) != "off"[n]) return kOnByDefault;
++  return false;
++}
++
++// Rest detection on steady_clock milliseconds. Beat and Poll return the gap that ends a stop of
++// more than kResumeGapMs (to be logged as a rest), or 0. One stop is reported once, by whichever
++// source sees it first: a gap that starts before the end of the last reported one is the same stop.
++class ResumeDetector {
++ public:
++  uint64_t Beat(uint64_t now_ms) {
++    const uint64_t from = last_beat_;
++    const uint64_t gap = beat_seen_ && now_ms > from ? now_ms - from : 0;
++    beat_seen_ = true;
++    last_beat_ = now_ms;
++    return Report(gap, from, now_ms);
++  }
++  uint64_t Poll(uint64_t now_ms) {
++    const uint64_t from = last_poll_;
++    const uint64_t gap = poll_seen_ && now_ms > from ? now_ms - from : 0;
++    poll_seen_ = true;
++    last_poll_ = now_ms;
++    // A recent beat: the process ran all along and only the pad was not read (a long load).
++    if (beat_seen_ && now_ms >= last_beat_ && now_ms - last_beat_ <= kResumeGapMs) return 0;
++    return Report(gap, from, now_ms);
++  }
++  unsigned resumes() const { return resumes_; }
++
++ private:
++  uint64_t Report(uint64_t gap, uint64_t from, uint64_t now_ms) {
++    if (gap <= kResumeGapMs) return 0;
++    if (resumes_ && from < reported_until_) return 0;
++    reported_until_ = now_ms;
++    ++resumes_;
++    return gap;
++  }
++  bool beat_seen_ = false, poll_seen_ = false;
++  uint64_t last_beat_ = 0, last_poll_ = 0, reported_until_ = 0;
++  unsigned resumes_ = 0;
++};
++
++// The status record's eventNum (its first int32, little-endian), -1 when the call failed or the
++// record is too short (fix 190's layout: focus_gate.hpp).
++inline int32_t EventCount(int result, const uint8_t* raw, size_t size) {
++  if (result != 0 || !raw || size < 4) return -1;
++  return int32_t(uint32_t(raw[0]) | uint32_t(raw[1]) << 8 | uint32_t(raw[2]) << 16 | uint32_t(raw[3]) << 24);
++}
++
++struct Reading {
++  bool valid = false;
++  bool overlaid = false;
++  bool background = false;
++  int32_t events = -1;
++};
++
++// The focus trail: a line for the first reading and for each change of the status (valid,
++// overlaid, background), and one for each change of eventNum, each capped; past a cap one line
++// says the rest are not logged. A status that stays the same writes nothing.
++class FocusTrail {
++ public:
++  std::vector<std::string> Observe(const Reading& reading, uint64_t now_ms) {
++    std::vector<std::string> lines;
++    char text[200];
++    const bool changed = !seen_ || reading.valid != last_.valid ||
++                         (reading.valid && (reading.overlaid != last_.overlaid || reading.background != last_.background));
++    if (changed) {
++      if (focus_lines_ < kMaxFocusLines) {
++        if (!reading.valid)
++          std::snprintf(text, sizeof(text), "Focus (fix 203): %s: no reading (the status call failed) at %llu ms",
++                        seen_ ? "changed" : "first reading", (unsigned long long)now_ms);
++        else
++          std::snprintf(text, sizeof(text), "Focus (fix 203): %s: overlaid %d, background %d (%s) at %llu ms",
++                        seen_ ? "changed" : "first reading", int(reading.overlaid), int(reading.background),
++                        reading.overlaid || reading.background ? "the system is on top" : "the app is on top",
++                        (unsigned long long)now_ms);
++        lines.emplace_back(text);
++      } else if (focus_lines_ == kMaxFocusLines) {
++        lines.emplace_back("Focus (fix 203): further focus changes are not logged");
++      }
++      ++focus_lines_;
++    }
++    const int32_t events = reading.valid ? reading.events : -1;
++    if (events >= 0 && (!events_seen_ || events != last_events_)) {
++      if (event_lines_ < kMaxEventLines) {
++        std::snprintf(text, sizeof(text), "Focus (fix 203): eventNum %d (was %d) at %llu ms", int(events),
++                      events_seen_ ? int(last_events_) : -1, (unsigned long long)now_ms);
++        lines.emplace_back(text);
++      } else if (event_lines_ == kMaxEventLines) {
++        lines.emplace_back("Focus (fix 203): further eventNum changes are not logged");
++      }
++      ++event_lines_;
++      events_seen_ = true;
++      last_events_ = events;
++    }
++    seen_ = true;
++    last_ = reading;
++    return lines;
++  }
++
++ private:
++  bool seen_ = false, events_seen_ = false;
++  Reading last_;
++  int32_t last_events_ = -1;
++  unsigned focus_lines_ = 0, event_lines_ = 0;
++};
++
++// What the app holds, sampled by the heartbeat (the last sample before a stop is "before").
++struct Held {
++  bool timestamps = false;          // fix 49's GPU timestamps measured
++  uint64_t gpu_end_tick = 0;        // the newest submission's end timestamp (raw ticks)
++  uint64_t gpu_went_back = 0;       // submissions whose end came below the previous end
++  uint64_t vblanks = 0;             // the guest's vblank counter
++  uint64_t vblank_age_ms = UINT64_MAX;  // since the counter last moved (UINT64_MAX: never seen)
++  uint64_t swaps = 0;               // the guest's swaps
++  bool device = false;              // a Vulkan device is held
++  bool device_lost = false;
++  bool presenter = false;
++  long long wall_ms = 0;            // system_clock, for the wall-clock gap
++};
++
++inline std::string ResumeLine(uint64_t gap_ms, const char* source, const Held& before, long long wall_now_ms) {
++  char text[480];
++  char age[40];
++  if (before.vblank_age_ms == UINT64_MAX)
++    std::snprintf(age, sizeof(age), "none seen");
++  else
++    std::snprintf(age, sizeof(age), "%llu ms before", (unsigned long long)before.vblank_age_ms);
++  std::snprintf(text, sizeof(text),
++                "Rest mode (fix 203): resumed after %.1f s (seen by the %s; wall clock %.1f s); held before it: "
++                "GPU timestamps %s, end tick %llu (%llu went back), vblank counter %llu (last change %s), "
++                "swaps %llu, Vulkan device %s%s, presenter %s; the swapchain and VideoOut live in the driver",
++                double(gap_ms) / 1000.0, source, double(wall_now_ms - before.wall_ms) / 1000.0,
++                before.timestamps ? "on" : "off", (unsigned long long)before.gpu_end_tick,
++                (unsigned long long)before.gpu_went_back, (unsigned long long)before.vblanks, age,
++                (unsigned long long)before.swaps, before.device ? "held" : "not held",
++                before.device && before.device_lost ? " (lost)" : "", before.presenter ? "held" : "not held");
++  return text;
++}
++
++enum class Counter { kNoNew, kMovedOn, kWentBack };
++inline Counter CompareCounter(uint64_t before_end, uint64_t now_end) {
++  if (now_end == before_end) return Counter::kNoNew;
++  return now_end < before_end ? Counter::kWentBack : Counter::kMovedOn;
++}
++inline const char* CounterName(Counter counter) {
++  switch (counter) {
++    case Counter::kWentBack: return "went back (the GPU counter restarted: GPU busy reads 0 until it passes the old end)";
++    case Counter::kMovedOn: return "moved on";
++    default: return "no new submission completed";
++  }
++}
++inline std::string CounterLine(const Held& before, bool timestamps_now, uint64_t end_now, uint64_t went_back_now) {
++  char text[400];
++  if (!before.timestamps && !timestamps_now)
++    return "Rest mode (fix 203): GPU timestamps: not measured on this queue (fix 49 off), nothing to compare";
++  std::snprintf(text, sizeof(text),
++                "Rest mode (fix 203): GPU end timestamp before the rest %llu, now %llu: %s; %llu submissions ended "
++                "below the previous end since the start (%llu before the rest)",
++                (unsigned long long)before.gpu_end_tick, (unsigned long long)end_now,
++                CounterName(CompareCounter(before.gpu_end_tick, end_now)), (unsigned long long)went_back_now,
++                (unsigned long long)before.gpu_went_back);
++  return text;
++}
++
++// The probe's result line. answered: the helper thread finished within kProbeAnswerMs; then the
++// rest is what it got (VkResult values, as numbers; 2 is VK_TIMEOUT). Not answered: only `stage`,
++// the call the helper thread was in when the time was up, is known.
++enum ProbeStage : int { kNotStarted = 0, kCreating = 1, kSubmitting = 2, kWaiting = 3, kFinished = 4 };
++inline const char* ProbeStageName(int stage) {
++  switch (stage) {
++    case kCreating: return "vkCreateFence";
++    case kSubmitting: return "vkQueueSubmit (or the queue's lock)";
++    case kWaiting: return "vkWaitForFences";
++    case kFinished: return "finished";
++    default: return "not started";
++  }
++}
++struct Probe {
++  bool answered = false;
++  int stage = kNotStarted;
++  int create = 1, submit = 1, wait = 1;  // 1: not reached (VK_NOT_READY)
++  uint64_t submit_ms = 0, wait_ms = 0;
++};
++inline std::string ProbeLine(const Probe& probe) {
++  char text[300];
++  if (!probe.answered)
++    std::snprintf(text, sizeof(text),
++                  "Rest mode (fix 203): GPU probe: no answer in %llu ms: the helper thread is still in %s",
++                  (unsigned long long)kProbeAnswerMs, ProbeStageName(probe.stage));
++  else
++    std::snprintf(text, sizeof(text),
++                  "Rest mode (fix 203): GPU probe: fence %d, empty submission %d in %llu ms, fence wait %d in %llu ms "
++                  "(%s)",
++                  probe.create, probe.submit, (unsigned long long)probe.submit_ms, probe.wait,
++                  (unsigned long long)probe.wait_ms,
++                  probe.create != 0   ? "no fence"
++                  : probe.submit != 0 ? "the submission failed"
++                  : probe.wait == 0   ? "the queue drains"
++                  : probe.wait == 2   ? "the queue did not drain in 500 ms"
++                                      : "the wait failed");
++  return text;
++}
++
++inline std::string ExitLine(std::string_view step) { return "Exit (fix 203): " + std::string(step); }
++
++// A file of the logs folder: its name, its time of change, and whether it holds a HANG report.
++struct LogFile {
++  std::string name;
++  long long mtime = 0;
++  bool hang_report = false;
++};
++
++inline bool EndsWith(std::string_view text, std::string_view end) {
++  return text.size() >= end.size() && text.compare(text.size() - end.size(), end.size(), end) == 0;
++}
++inline bool IsHangWatchName(std::string_view name) {
++  return name.rfind("hang-watch", 0) == 0 && EndsWith(name, ".txt");
++}
++
++// Newest first; the same time of change by name (they carry the UTC time), newest first too.
++inline void SortNewestFirst(std::vector<LogFile>& files) {
++  std::sort(files.begin(), files.end(), [](const LogFile& a, const LogFile& b) {
++    return a.mtime != b.mtime ? a.mtime > b.mtime : a.name > b.name;
++  });
++}
++
++// The hang-watch files to delete: the newest keep_newest stay, and of the older ones the newest
++// keep_reports that hold a HANG report; so no report goes while fewer than keep_reports newer old
++// reports exist. hang_report needs to be known only for the files past keep_newest.
++inline std::vector<std::string> HangWatchToRemove(std::vector<LogFile> files, size_t keep_newest, size_t keep_reports) {
++  SortNewestFirst(files);
++  std::vector<std::string> remove;
++  size_t reports = 0;
++  for (size_t n = keep_newest; n < files.size(); ++n) {
++    if (files[n].hang_report && reports < keep_reports) {
++      ++reports;
++      continue;
++    }
++    remove.push_back(files[n].name);
++  }
++  return remove;
++}
++
++// Finds "HANG report" in a file read in chunks (a match across two chunks counts).
++class ReportScanner {
++ public:
++  static constexpr std::string_view kNeedle = "HANG report";
++  void Feed(const char* data, size_t size) {
++    if (found_) return;
++    std::string window = tail_;
++    window.append(data, size);
++    if (window.find(kNeedle) != std::string::npos) {
++      found_ = true;
++      return;
++    }
++    const size_t keep = kNeedle.size() - 1;
++    tail_ = window.size() > keep ? window.substr(window.size() - keep) : window;
++  }
++  bool found() const { return found_; }
++
++ private:
++  std::string tail_;
++  bool found_ = false;
++};
++
++// A shader dump's name (without .ucode / .txt): the hash and kind as before, then the hang
++// episode and the UTC time, so a later episode never overwrites an earlier one.
++inline std::string DumpName(uint64_t hash, const char* kind, unsigned episode, const std::tm& utc) {
++  char name[96];
++  std::snprintf(name, sizeof(name), "hang-%016llX-%s-e%u-%04d%02d%02d-%02d%02d%02dZ", (unsigned long long)hash, kind,
++                episode, utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday, utc.tm_hour, utc.tm_min, utc.tm_sec);
++  return name;
++}
++
++// A dump named by DumpName, with .ucode or .txt (the old hash-only names are not).
++inline bool IsUniqueDumpName(std::string_view name) {
++  std::string_view base;
++  if (EndsWith(name, ".ucode")) base = name.substr(0, name.size() - 6);
++  else if (EndsWith(name, ".txt")) base = name.substr(0, name.size() - 4);
++  else return false;
++  // hang- + 16 hex + -vs|-ps + -e<digits> + -YYYYMMDD-HHMMSSZ
++  if (base.size() < 5 + 16 + 3 + 3 + 17 || base.rfind("hang-", 0) != 0) return false;
++  for (size_t n = 5; n < 21; ++n)
++    if (!std::isxdigit(static_cast<unsigned char>(base[n]))) return false;
++  if (base.substr(21, 3) != "-vs" && base.substr(21, 3) != "-ps") return false;
++  if (base.substr(24, 2) != "-e") return false;
++  size_t at = 26;
++  if (at >= base.size() || !std::isdigit(static_cast<unsigned char>(base[at]))) return false;
++  while (at < base.size() && std::isdigit(static_cast<unsigned char>(base[at]))) ++at;
++  const std::string_view time = base.substr(at);
++  if (time.size() != 17 || time[0] != '-' || time[9] != '-' || time[16] != 'Z') return false;
++  for (size_t n = 1; n < 16; ++n)
++    if (n != 9 && !std::isdigit(static_cast<unsigned char>(time[n]))) return false;
++  return true;
++}
++
++// The unique dumps to delete past the newest `keep`; other files are never named.
++inline std::vector<std::string> DumpsToRemove(std::vector<LogFile> files, size_t keep) {
++  files.erase(std::remove_if(files.begin(), files.end(), [](const LogFile& f) { return !IsUniqueDumpName(f.name); }),
++              files.end());
++  SortNewestFirst(files);
++  std::vector<std::string> remove;
++  for (size_t n = keep; n < files.size(); ++n) remove.push_back(files[n].name);
++  return remove;
++}
++
++}  // namespace xbox360ps5::rest_diag
+diff --git a/platform/ps5/crash_report.cpp b/platform/ps5/crash_report.cpp
+--- a/platform/ps5/crash_report.cpp
++++ b/platform/ps5/crash_report.cpp
+@@ -63,6 +63,8 @@ std::atomic<int> report_file{-1};
+ char report_note[160] = "";
+ // Fix 47, candidate 11: logs/hang-watch.txt while a game runs (boot.log cannot be read back).
+ std::atomic<int> mirror_file{-1};
++// Fix 203 (test patch): logs/rest-trail.txt while the rest diagnostic is on (SetTrailFile).
++std::atomic<int> trail_file{-1};
+ void Mirror(const char* text, size_t size) {
+   const int fd = mirror_file.load(std::memory_order_relaxed);
+   if (fd >= 0) { (void)!write(fd, text, size); fsync(fd); }
+@@ -374,6 +376,20 @@ void HandleEnding(int number, siginfo_t* info, void*) {
+   if (report_file >= 0) { (void)!write(report_file, text, size); fsync(report_file); }
+   Mirror(text, size);
+   sceKernelDebugOutText(0, text);
++  if (const int trail = trail_file.load(std::memory_order_relaxed); trail >= 0 && number != SIGPIPE) {
++    // Fix 203 (test patch): the exit trail's line for a signal that ends the process (SIGKILL
++    // cannot be caught: the system's own end of the process leaves no line).
++    size = 0;
++    put("[X360] Exit (fix 203): signal "); number_text(uint64_t(number));
++    put(number == SIGTERM ? " (SIGTERM)" : number == SIGHUP ? " (SIGHUP)" : number == SIGINT ? " (SIGINT)"
++        : number == SIGQUIT ? " (SIGQUIT)" : "");
++    put(" from pid "); number_text(uint64_t(info ? info->si_pid : 0));
++    put(": the process ends now\n");
++    text[size] = 0;
++    if (report_file >= 0) { (void)!write(report_file, text, size); fsync(report_file); }
++    (void)!write(trail, text, size);
++    fsync(trail);
++  }
+   if (number == SIGPIPE) return;
+   struct sigaction standard{};
+   standard.sa_handler = SIG_DFL;
+@@ -544,6 +560,22 @@ void Stage(const char* text) {
+   if (report_file >= 0) { (void)!write(report_file, buffer, size); fsync(report_file); }
+   Mirror(buffer, size);
+ }
++// Fix 203 (test patch, xbox360ps5/rest_diag.hpp): the rest and exit trail.
++void SetTrailFile(int fd) { trail_file.store(fd); }
++void Trail(const char* text) {
++  char buffer[500];
++  size_t size = 0;
++  for (const char* prefix = "[X360] "; *prefix; ++prefix) buffer[size++] = *prefix;
++  for (; *text && size + 2 < sizeof(buffer); ++text) buffer[size++] = *text;
++  buffer[size++] = '\n'; buffer[size] = 0;
++  sceKernelDebugOutText(0, buffer);
++  NetLog(buffer, size);
++  const int report = report_file.load();
++  if (report >= 0) { (void)!write(report, buffer, size); fsync(report); }
++  Mirror(buffer, size);
++  const int trail = trail_file.load(std::memory_order_relaxed);
++  if (trail >= 0) { (void)!write(trail, buffer, size); fsync(trail); }
++}
+ // Fix 153: Stage's line without an fsync of the report file or of its mirror (hang-watch.txt).
+ void StageLight(const char* text) {
+   char buffer[200];
+diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
+--- a/src/canary_game_main.cpp
++++ b/src/canary_game_main.cpp
+@@ -156,6 +156,8 @@ int PictureState();  // 1: a picture with content was shown; -1: only black for
+ #include "xbox360ps5/display_surface.hpp"
+ #include "xbox360ps5/dualsense_input.hpp"
+ #include "xbox360ps5/focus_gate.hpp"  // fix 190: the pad rests while the system's UI is on top
++#include "xbox360ps5/rest_diag.hpp"  // fix 203 (test patch): the rest and exit trail
++#include "xenia/ui/vulkan/vulkan_device.h"  // fix 203: the GPU probe after a rest
+ #include "xbox360ps5/frame_cost.hpp"  // fix 49: where a frame's time goes
+ #include "xbox360ps5/auto_scale.hpp"  // fix 163
+ #include "xbox360ps5/resolution_scale.hpp"  // fix 117
+@@ -1891,6 +1893,249 @@ void ReportStall(xe::Emulator& emulator, int pass) {
+     xbox360ps5::ProbeThread(thread->thread()->native_handle(), name);
+   }
+ }
++// Fix 203 (TEST patch 203-rest-resume-diag, xbox360ps5/rest_diag.hpp; for a test image only, never
++// a candidate): the rest-mode and exit trail. Every line goes through xbox360ps5::Trail: the game
++// log (boot.log outside a game), hang-watch.txt and logs/rest-trail.txt, each written and fsync'd.
++// <data>/rest-diag.txt with "off" turns it off; nothing here runs then.
++namespace rest203 {
++namespace rd = xbox360ps5::rest_diag;
++uint64_t NowMs() { return xbox360ps5::hang_watch::NowMs(); }  // steady_clock: counts the suspend
++long long WallMs() {
++  return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
++             std::chrono::system_clock::now().time_since_epoch()).count();
++}
++void Line(const std::string& text) {
++  if (rd::On()) xbox360ps5::Trail(text.c_str());
++}
++void ExitStep(const char* step) {
++  if (rd::On()) xbox360ps5::Trail(rd::ExitLine(step).c_str());
++}
++// What the heartbeat samples: set once the graphics system is up (Holding), cleared before it goes.
++std::atomic<xe::gpu::CommandProcessor*> processor{nullptr};
++std::atomic<xe::ui::vulkan::VulkanDevice*> device{nullptr};
++std::atomic<xe::ui::Presenter*> presenter{nullptr};
++struct Holding {
++  Holding(xe::gpu::CommandProcessor* p, xe::ui::vulkan::VulkanDevice* d, xe::ui::Presenter* s) {
++    processor.store(p);
++    device.store(d);
++    presenter.store(s);
++  }
++  ~Holding() {
++    // A probe already running keeps its device pointer: it runs once, right after a rest.
++    device.store(nullptr);
++    presenter.store(nullptr);
++    processor.store(nullptr);
++  }
++};
++std::mutex mutex;  // everything below
++rd::ResumeDetector detector;
++rd::Held last_held;     // the heartbeat's newest sample: before a stop, the last one before it
++rd::Held probe_before;  // what the probe compares with
++uint64_t vblanks_seen = 0, vblank_changed_ms = 0;
++bool vblank_seen = false;
++bool probe_wanted = false;
++unsigned probes = 0;
++rd::Held Sample(uint64_t now_ms) {
++  namespace fc = xbox360ps5::frame_cost;
++  rd::Held held;
++  held.timestamps = fc::timestamps.load();
++  held.gpu_end_tick = fc::gpu_last_end_tick.load(std::memory_order_relaxed);
++  held.gpu_went_back = fc::gpu_went_back.load(std::memory_order_relaxed);
++  if (auto* cp = processor.load()) {
++    // counter() is the guest's vblank counter, a plain value the vblank thread bumps: read
++    // without a lock (an aligned 32-bit read; a diagnostic).
++    const uint64_t vblanks = cp->counter();
++    if (!vblank_seen || vblanks != vblanks_seen) {
++      vblank_seen = true;
++      vblanks_seen = vblanks;
++      vblank_changed_ms = now_ms;
++    }
++    held.vblanks = vblanks;
++    held.vblank_age_ms = now_ms - vblank_changed_ms;
++    held.swaps = cp->swap_count();
++  }
++  if (auto* d = device.load()) {
++    held.device = true;
++    held.device_lost = d->IsLost();
++  }
++  held.presenter = presenter.load() != nullptr;
++  held.wall_ms = WallMs();
++  return held;
++}
++// Under mutex: the rest's line, and the probe asked of the heartbeat thread (kMaxProbes at most).
++void Resumed(uint64_t gap_ms, const char* source, const rd::Held& before) {
++  Line(rd::ResumeLine(gap_ms, source, before, WallMs()));
++  if (probes >= rd::kMaxProbes) {
++    Line("Rest mode (fix 203): no GPU probe this time (4 made already)");
++    return;
++  }
++  ++probes;
++  probe_before = before;
++  probe_wanted = true;
++}
++// The focus poll (NativePad::PollFocus, under the pad's lock): the focus trail and the poll's gap.
++rd::FocusTrail focus_trail;
++bool Polled(uint64_t now_ms, const rd::Reading& reading) {
++  for (const auto& line : focus_trail.Observe(reading, now_ms)) Line(line);
++  std::lock_guard<std::mutex> lock(mutex);
++  const uint64_t gap = detector.Poll(now_ms);
++  if (!gap) return false;
++  Resumed(gap, "focus poll", last_held);
++  return true;
++}
++// After a rest, once: an empty submission with a fence on a thread of its own, its wait capped at
++// kProbeFenceMs; this (the heartbeat) thread waits kProbeAnswerMs at most, nothing else waits.
++struct ProbeState {
++  std::atomic<int> stage{rd::kNotStarted};
++  std::atomic<bool> done{false};
++  rd::Probe result;  // the helper's until done
++};
++void RunProbe(const rd::Held& before) {
++  rd::Probe probe;
++  auto* d = device.load();
++  if (!d) {
++    Line("Rest mode (fix 203): GPU probe skipped: no Vulkan device held");
++  } else {
++    Line("Rest mode (fix 203): GPU probe: an empty submission with a fence on a thread of its own, its wait 500 ms at most");
++    auto state = std::make_shared<ProbeState>();
++    std::thread([d, state] {
++      const auto& f = d->functions();
++      rd::Probe& r = state->result;
++      VkFenceCreateInfo info = {};
++      info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
++      VkFence fence = VK_NULL_HANDLE;
++      state->stage.store(rd::kCreating);
++      r.create = int(f.vkCreateFence(d->device(), &info, nullptr, &fence));
++      if (r.create == VK_SUCCESS) {
++        state->stage.store(rd::kSubmitting);
++        const uint64_t submit_at = NowMs();
++        {
++          auto queue = d->AcquireQueue(d->queue_family_graphics_compute(), 0);
++          r.submit = int(f.vkQueueSubmit(queue.queue(), 0, nullptr, fence));
++        }
++        r.submit_ms = NowMs() - submit_at;
++        if (r.submit == VK_SUCCESS) {
++          state->stage.store(rd::kWaiting);
++          const uint64_t wait_at = NowMs();
++          r.wait = int(f.vkWaitForFences(d->device(), 1, &fence, VK_TRUE, rd::kProbeFenceMs * 1000000ull));
++          r.wait_ms = NowMs() - wait_at;
++        }
++        // A fence still pending is left alone: destroying it would be invalid.
++        if (r.submit != VK_SUCCESS || r.wait == VK_SUCCESS) f.vkDestroyFence(d->device(), fence, nullptr);
++      }
++      state->stage.store(rd::kFinished);
++      state->done.store(true, std::memory_order_release);
++    }).detach();
++    const uint64_t until = NowMs() + rd::kProbeAnswerMs;
++    while (!state->done.load(std::memory_order_acquire) && NowMs() < until)
++      std::this_thread::sleep_for(std::chrono::milliseconds(10));
++    if (state->done.load(std::memory_order_acquire)) {
++      probe = state->result;
++      probe.answered = true;
++    }
++    probe.stage = state->stage.load();
++    Line(rd::ProbeLine(probe));
++  }
++  // Fix 49's timestamps of what completed since the rest, against the last ones before it.
++  namespace fc = xbox360ps5::frame_cost;
++  Line(rd::CounterLine(before, fc::timestamps.load(), fc::gpu_last_end_tick.load(std::memory_order_relaxed),
++                       fc::gpu_went_back.load(std::memory_order_relaxed)));
++}
++void Heartbeat() {
++  for (;;) {
++    std::this_thread::sleep_for(std::chrono::milliseconds(rd::kBeatMs));
++    const uint64_t now = NowMs();
++    rd::Held before;
++    bool probe = false;
++    {
++      std::lock_guard<std::mutex> lock(mutex);
++      const rd::Held held = Sample(now);
++      const uint64_t gap = detector.Beat(now);
++      if (gap) Resumed(gap, "heartbeat", last_held);
++      last_held = held;
++      if (probe_wanted) {
++        probe_wanted = false;
++        probe = true;
++        before = probe_before;
++      }
++    }
++    if (probe) RunProbe(before);
++  }
++}
++void AtExit() { ExitStep("exit() runs its atexit handlers"); }
++void AtQuickExit() { ExitStep("quick_exit() runs its handlers"); }
++// At the start, once the logs folder is known: the switch, the trail file, the heartbeat.
++void Start(const std::filesystem::path& log_root, bool log_ready) {
++  if (std::FILE* file = std::fopen(XBOX360PS5_DATA_ROOT "/rest-diag.txt", "r")) {
++    char line[64] = {};
++    const bool on = std::fgets(line, sizeof(line), file) ? rd::ParseSwitch(line) : rd::kOnByDefault;
++    std::fclose(file);
++    rd::enabled.store(on);
++  }
++  if (!rd::On()) {
++    xbox360ps5::Stage("Rest mode (fix 203): off (rest-diag.txt): no rest or exit trail");
++    return;
++  }
++  int fd = -1;
++  std::string where = "none (no logs folder)";
++  if (log_ready) {
++    const auto path = log_root / "rest-trail.txt";
++    struct stat info {};
++    if (::stat(path.c_str(), &info) == 0 && info.st_size > (8 << 20))
++      ::rename(path.c_str(), (log_root / "rest-trail.old.txt").c_str());  // one older file is kept
++    fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
++    where = path.string() + (fd >= 0 ? "" : " (could not be opened)");
++  }
++  xbox360ps5::SetTrailFile(fd);
++  const std::time_t now = std::time(nullptr);
++  std::tm utc{};
++  gmtime_r(&now, &utc);
++  char text[400];
++  std::snprintf(text, sizeof(text),
++                "Rest mode (fix 203, test build " XBOX360PS5_VERSION "): on, started %04d-%02d-%02d %02d:%02d:%02d UTC: "
++                "a heartbeat each %llu ms, a stop over %llu ms is a rest; trail file %s",
++                utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday, utc.tm_hour, utc.tm_min, utc.tm_sec,
++                (unsigned long long)rd::kBeatMs, (unsigned long long)rd::kResumeGapMs, where.c_str());
++  Line(text);
++  std::atexit(AtExit);
++  std::at_quick_exit(AtQuickExit);
++  std::thread(Heartbeat).detach();
++}
++// Fix 203: a file of the logs folder holds a HANG report (read in chunks, 64 MiB at most).
++bool HasHangReport(const std::filesystem::path& path) {
++  const int fd = ::open(path.c_str(), O_RDONLY);
++  if (fd < 0) return false;
++  rd::ReportScanner scanner;
++  std::vector<char> buffer(64 << 10);
++  size_t total = 0;
++  for (ssize_t got; !scanner.found() && total < (size_t(64) << 20) && (got = ::read(fd, buffer.data(), buffer.size())) > 0;) {
++    scanner.Feed(buffer.data(), size_t(got));
++    total += size_t(got);
++  }
++  ::close(fd);
++  return scanner.found();
++}
++// Fix 203: the shader dumps named by DumpName past the newest kKeepDumpFiles are removed.
++void KeepNewestDumps(const std::filesystem::path& folder) {
++  std::vector<rd::LogFile> files;
++  std::error_code error;
++  for (std::filesystem::directory_iterator at(folder, error), end; !error && at != end; at.increment(error)) {
++    const std::string name = at->path().filename().string();
++    if (!rd::IsUniqueDumpName(name)) continue;
++    struct stat info {};
++    if (::stat(at->path().c_str(), &info) != 0) continue;
++    files.push_back({name, static_cast<long long>(info.st_mtime), false});
++  }
++  const auto remove = rd::DumpsToRemove(files, rd::kKeepDumpFiles);
++  for (const auto& name : remove) ::unlink((folder / name).c_str());
++  if (!remove.empty()) {
++    char text[160];
++    std::snprintf(text, sizeof(text), "Hang watch (fix 203): %zu shader dumps, the newest %zu kept, %zu removed",
++                  files.size(), rd::kKeepDumpFiles, remove.size());
++    Line(text);
++  }
++}
++}  // namespace rest203
+ // Fix 47 (issue #11): a thread of its own that watches the UI loop, the GPU command thread and
+ // the Vulkan calls (xbox360ps5/hang_watch.hpp). Every 2 s it writes a heartbeat line (the
+ // loops' counters, frames, the GPU ring, the last submission, the log writer's progress, the
+@@ -1958,6 +2203,7 @@ void HangWatchAtQuickExit() { xbox360ps5::hang_watch::Raw("PROCESS quick_exit():
+ int LoadExecLogged(const char* path, const char** argv, int line) {
+   char text[160];
+   std::snprintf(text, sizeof(text), "PROCESS LoadExec(%s) from canary_game_main.cpp:%d", path ? path : "null", line);
++  rest203::ExitStep(text);  // fix 203 (test patch)
+   xbox360ps5::Stage(text);
+   return (sceSystemServiceLoadExec)(path, argv);
+ }
+@@ -1992,6 +2238,24 @@ void KeepNewestHangWatchFiles(const std::filesystem::path& folder, size_t keep)
+     files.emplace_back(static_cast<long long>(info.st_mtime), at->path());
+   }
+   std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
++  if (xbox360ps5::rest_diag::On()) {
++    // Fix 203 (test patch): past the newest `keep`, the newest kKeepHangReports files that hold a
++    // HANG report stay too (rest_diag.hpp HangWatchToRemove); only those past `keep` are read.
++    namespace rd = xbox360ps5::rest_diag;
++    std::vector<rd::LogFile> listed;
++    for (const auto& file : files) listed.push_back({file.second.filename().string(), file.first, false});
++    rd::SortNewestFirst(listed);
++    for (size_t n = keep; n < listed.size(); ++n) listed[n].hang_report = rest203::HasHangReport(folder / listed[n].name);
++    const auto remove = rd::HangWatchToRemove(listed, keep, rd::kKeepHangReports);
++    for (const auto& name : remove) ::unlink((folder / name).c_str());
++    const size_t kept = std::min(keep, listed.size());
++    char text[200];
++    std::snprintf(text, sizeof(text),
++                  "Hang watch (fix 203): %zu files, the newest %zu kept, %zu older ones with a HANG report kept, %zu removed",
++                  listed.size(), kept, listed.size() - kept - remove.size(), remove.size());
++    rest203::Line(text);
++    return;
++  }
+   for (size_t n = keep; n < files.size(); ++n) ::unlink(files[n].second.c_str());
+ }
+ 
+@@ -2013,6 +2277,7 @@ class HangWatchThread {
+       // until the next game started and truncated hang-watch.txt (Ninja Gaiden II, then MW2 on
+       // candidate 18). The newest 12 are kept.
+       KeepNewestHangWatchFiles(folder_, 11);
++      if (xbox360ps5::rest_diag::On()) rest203::KeepNewestDumps(folder_);  // fix 203 (test patch)
+       char name[64];
+       const std::time_t now = std::time(nullptr);
+       std::tm utc{};
+@@ -2136,7 +2401,7 @@ class HangWatchThread {
+           xbox360ps5::ProbeThread(reinterpret_cast<void*>(uintptr_t(slot.owner)), name.c_str());
+         }
+       }
+-      for (const void* object : step.dump) DumpShader(static_cast<const xe::gpu::Shader*>(object));
++      for (const void* object : step.dump) DumpShader(static_cast<const xe::gpu::Shader*>(object), watcher.reports());
+     }
+   }
+   // The command processor's ring and WAIT_REG_MEM (fix 24's trace; its lock is only ever held briefly).
+@@ -2157,11 +2422,21 @@ class HangWatchThread {
+     }
+   }
+   // A shader of a draw in flight: its microcode and, when analysed, its disassembly.
+-  void DumpShader(const xe::gpu::Shader* shader) {
++  // Fix 203 (test patch): with the episode and the UTC time in the name, so a later episode does
++  // not overwrite this one's (rest_diag.hpp DumpName).
++  void DumpShader(const xe::gpu::Shader* shader, unsigned episode) {
+     if (!shader) return;
+     const char* kind = shader->type() == xe::gpu::xenos::ShaderType::kVertex ? "vs" : "ps";
+-    char name[64];
+-    std::snprintf(name, sizeof(name), "hang-%016llX-%s", (unsigned long long)shader->ucode_data_hash(), kind);
++    char name[96];
++    if (xbox360ps5::rest_diag::On()) {
++      const std::time_t now = std::time(nullptr);
++      std::tm utc{};
++      gmtime_r(&now, &utc);
++      std::snprintf(name, sizeof(name), "%s",
++                    xbox360ps5::rest_diag::DumpName(shader->ucode_data_hash(), kind, episode, utc).c_str());
++    } else {
++      std::snprintf(name, sizeof(name), "hang-%016llX-%s", (unsigned long long)shader->ucode_data_hash(), kind);
++    }
+     const auto base = folder_ / name;
+     bool written = false;
+     const int ucode = ::open((base.string() + ".ucode").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+@@ -2393,6 +2668,7 @@ class NativeWindow final : public xe::ui::Window {
+   }
+   void RequestCloseImpl() override {
+     xbox360ps5::Stage("PROCESS window close requested: the game loop ends");  // fix 47, candidate 11
++    rest203::ExitStep("the window's close was requested: the game loop ends");  // fix 203
+     WindowDestructionReceiver receiver(this);
+     OnBeforeClose(receiver);
+     OnAfterClose();
+@@ -2439,6 +2715,8 @@ class NativePad {
+       }
+     }
+     if (!focus_gate_.Disabled()) std::printf("FOCUS GATE (fix 190): on: the pad rests while the system's UI is on top\n");
++    // Fix 203 (test patch): the system's events, looked up the same way, never imported.
++    if (xbox360ps5::rest_diag::On() && status_call_ != nullptr) receive_call_ = FindReceiveCall();
+   }
+   ~NativePad() { for (auto handle : handles_) if (handle >= 0) scePadClose(handle); }
+   xbox360ps5::PadSample Read(size_t slot = 0) {
+@@ -2531,6 +2809,7 @@ class NativePad {
+       if (handle >= 0) break;
+     }
+     if (handle < 0) return nullptr;
++    service_module_ = handle;  // fix 203
+     void* address = nullptr;
+     const int found = sceKernelDlsym(handle, "sceSystemServiceGetStatus", &address);
+     std::printf("FOCUS GATE (fix 190): sceSystemServiceGetStatus lookup gave %08x\n", unsigned(found));
+@@ -2541,7 +2820,12 @@ class NativePad {
+   void PollFocus(std::chrono::steady_clock::time_point now) {
+     const uint64_t now_ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+         now.time_since_epoch()).count());
+-    if (!focus_gate_.PollDue(now_ms) || status_call_ == nullptr) return;
++    // Fix 203 (test patch): the rest diagnostic reads the status at the same pace while the gate is
++    // off (focus-gate.txt or its failures), as long as the call was found.
++    const bool diag_poll = xbox360ps5::rest_diag::On() && focus_gate_.Disabled() && status_call_ != nullptr &&
++                           now_ms - rest_poll_ms_ >= xbox360ps5::focus_gate::kPollIntervalMs;
++    if (diag_poll) rest_poll_ms_ = now_ms;
++    else if (!focus_gate_.PollDue(now_ms) || status_call_ == nullptr) return;
+     alignas(16) std::array<uint8_t, xbox360ps5::focus_gate::kStatusBufferSize> record{};
+     const int result = status_call_(record.data());
+     const auto status = xbox360ps5::focus_gate::Parse(result, record.data(), record.size());
+@@ -2555,7 +2839,64 @@ class NativePad {
+                   int(status.background));
+       ++focus_log_lines_;
+     }
++    if (xbox360ps5::rest_diag::On()) {
++      // Fix 203 (test patch): each change of the status once, eventNum, a rest (the poll's gap),
++      // and the system's events while eventNum says some wait or right after a rest.
++      xbox360ps5::rest_diag::Reading reading;
++      reading.valid = status.valid;
++      reading.overlaid = status.overlaid;
++      reading.background = status.background;
++      reading.events = xbox360ps5::rest_diag::EventCount(result, record.data(), record.size());
++      const bool resumed = rest203::Polled(now_ms, reading);
++      DrainEvents(reading.events, resumed);
++    }
+   }
++  // Fix 203 (test patch): sceSystemServiceReceiveEvent, from the module fix 190 loaded.
++  using ReceiveCall = int (*)(void*);
++  static inline int service_module_ = -1;
++  static ReceiveCall FindReceiveCall() {
++    void* address = nullptr;
++    const int found = service_module_ >= 0 ? sceKernelDlsym(service_module_, "sceSystemServiceReceiveEvent", &address) : -1;
++    char text[120];
++    std::snprintf(text, sizeof(text), "Rest mode (fix 203): sceSystemServiceReceiveEvent lookup gave %08x", unsigned(found));
++    rest203::Line(text);
++    return found >= 0 && address != nullptr ? reinterpret_cast<ReceiveCall>(address) : nullptr;
++  }
++  // Up to 16 events a poll, each logged with its type id and its first parameter bytes
++  // (kMaxEventLines lines at most); a refusal is logged when its code changes.
++  void DrainEvents(int32_t events, bool resumed) {
++    if (receive_call_ == nullptr || (!resumed && events <= 0)) return;
++    if (event_buffer_.empty()) event_buffer_.assign(size_t(64) << 10, 0);
++    for (int n = 0; n < 16; ++n) {
++      std::fill_n(event_buffer_.data(), 64, uint8_t(0));
++      const int rc = receive_call_(event_buffer_.data());
++      char text[200];
++      if (rc != 0) {
++        if (rc != last_receive_rc_ && event_lines_ < xbox360ps5::rest_diag::kMaxEventLines) {
++          std::snprintf(text, sizeof(text), "System event (fix 203): sceSystemServiceReceiveEvent gave %08x (eventNum %d)",
++                        unsigned(rc), int(events));
++          rest203::Line(text);
++          ++event_lines_;
++        }
++        last_receive_rc_ = rc;
++        break;
++      }
++      last_receive_rc_ = 0;
++      if (event_lines_ >= xbox360ps5::rest_diag::kMaxEventLines) continue;
++      const uint8_t* e = event_buffer_.data();
++      std::snprintf(text, sizeof(text),
++                    "System event (fix 203): type 0x%08X (eventNum %d), data %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x",
++                    unsigned(uint32_t(e[0]) | uint32_t(e[1]) << 8 | uint32_t(e[2]) << 16 | uint32_t(e[3]) << 24),
++                    int(events), e[4], e[5], e[6], e[7], e[8], e[9], e[10], e[11], e[12], e[13], e[14], e[15]);
++      rest203::Line(text);
++      ++event_lines_;
++    }
++  }
++  ReceiveCall receive_call_ = nullptr;
++  std::vector<uint8_t> event_buffer_;
++  unsigned event_lines_ = 0;
++  int last_receive_rc_ = 0;
++  uint64_t rest_poll_ms_ = 0;
+   StatusCall status_call_ = nullptr;
+   xbox360ps5::focus_gate::Gate focus_gate_;
+   int focus_log_lines_ = 0;
+@@ -3024,6 +3365,7 @@ int main(int argc, char** argv) {
+   // Fix 186g: the elevation probe moved UP to the single-threaded window (see above); it no longer
+   // runs here (after InitializeLogging), where the async logger thread made the helper reject us.
+   if (log_ready) XELOGW("Logs: {}", game_log->session.Path().string());
++  rest203::Start(log_root, log_ready);  // fix 203 (test patch): the rest and exit trail
+   if (imported.plan.decision != xbox360ps5::official_import::Decision::kAlreadyDone) {
+     // What it did, why a folder could not be checked (the error and errno) and why no marker.
+     XELOGW("Import from PS5X360: {}", xbox360ps5::official_import::Summary(imported));
+@@ -3376,6 +3718,12 @@ int main(int argc, char** argv) {
+       exit_cache->processor = static_cast<xe::gpu::vulkan::VulkanCommandProcessor*>(
+             emulator.graphics_system()->command_processor());
+       ExitCacheScope exit_cache_scope{exit_cache};
++      // Fix 203 (test patch): what the rest diagnostic samples, until this scope ends.
++      rest203::Holding rest_holding(
++          emulator.graphics_system()->command_processor(),
++          started.renderer == int(xbox360ps5::Renderer::kVulkan) && exit_cache->processor
++              ? exit_cache->processor->GetVulkanDevice() : nullptr,
++          emulator.graphics_system()->presenter());
+       BootTiming("immediate drawer");  // fix 93f
+       auto immediate = emulator.graphics_system()->provider()->CreateImmediateDrawer();
+       BootTiming("immediate drawer made");  // fix 93f
+@@ -3672,6 +4020,7 @@ int main(int argc, char** argv) {
+       xe::kernel::xam::XamModule::restart_hook = [exit_cache, xam, storage] {
+         // Fix 47: each step straight to hang-watch.txt as well; the restart replaces the process.
+         xbox360ps5::hang_watch::Raw("Title switch: the game ends or relaunches the title; Vulkan cache checkpoint");
++        rest203::ExitStep("title switch: the game ends or starts another executable; the shader cache checkpoint");  // fix 203
+         // Fix 93b: said on screen (another executable of the game, or back to the menu); the UI
+         // thread still draws the game loop's frames meanwhile.
+         xbox360ps5::leaving_notice::Show(xam->loader_data().launch_path.empty()
+@@ -3796,7 +4145,11 @@ int main(int argc, char** argv) {
+           uint32_t held = ~0u;  // Buttons already down when the screen opens do not count.
+           auto repeat_at = std::chrono::steady_clock::now();
+           while (!launcher.TakeLaunch(chosen) && !context.HasQuitFromUIThread()) {
+-            if (launcher.TakeRestart()) { restart = true; break; }
++            if (launcher.TakeRestart()) {
++              rest203::ExitStep("launcher: a restart (settings, library or menu)");  // fix 203
++              restart = true;
++              break;
++            }
+             if (started.renderer == int(xbox360ps5::Renderer::kOpenGL)) {
+               // The library always draws: black for 300 pictures means the driver shows nothing.
+               const int picture = glvk::PictureState();
+@@ -4165,6 +4518,7 @@ int main(int argc, char** argv) {
+             global.Save();
+           }
+           restart_into_game();
++          rest203::ExitStep(with_logs ? "guide: Restart this game with logs" : "guide: Restart game");  // fix 203
+           XELOGW("Guide: restarting {}{}", game_name, with_logs ? " with logs for a bug report" : "");
+           restart_same_game = true;
+           restart = true;
+@@ -4375,6 +4729,7 @@ int main(int argc, char** argv) {
+               switch (items[size_t(guide.row)].action) {
+                 case GuideAction::resume: guide.open = false; changed = false; break;
+                 case GuideAction::shelf:
++                  rest203::ExitStep("guide: Close the game and return to the menu");  // fix 203
+                   if (xbox360ps5::forward::CloseTitleOnShelf(exit_after_game)) {
+                     // --exit-after-game: closing the forwarder's game closes the title.
+                     XELOGW("Guide: closing the game and the title (--exit-after-game)");
+@@ -4389,6 +4744,7 @@ int main(int argc, char** argv) {
+                   changed = false;
+                   break;
+                 case GuideAction::library:
++                  rest203::ExitStep("guide: Go to the library (the game stays open)");  // fix 203
+                   // The library over the game: the game hears that the system interface is up
+                   // (most pause themselves, as under the Xbox guide) and is muted.
+                   guide.open = false;
+@@ -4421,7 +4777,11 @@ int main(int argc, char** argv) {
+                   guide.slide_direction = 1;
+                   changed = false;
+                   break;
+-                case GuideAction::quit: quit = true; changed = false; break;
++                case GuideAction::quit:
++                  rest203::ExitStep("guide: Exit emulator");  // fix 203
++                  quit = true;
++                  changed = false;
++                  break;
+                 case GuideAction::notice: changed = false; break;  // fix 149: it only tells
+                 case GuideAction::section: changed = false; break;  // fix 149b: never focused
+                 case GuideAction::back_button:
+@@ -4873,7 +5233,14 @@ int main(int argc, char** argv) {
+             }
+           }
+         }
++        if (xbox360ps5::rest_diag::On()) {  // fix 203 (test patch)
++          char step[160];
++          std::snprintf(step, sizeof(step), "the game loop ended (quit %d, restart %d, same game %d); the hang watch stops",
++                        int(quit), int(restart), int(restart_same_game));
++          rest203::ExitStep(step);
++        }
+         hang_watch_thread.reset();  // fix 47
++        rest203::ExitStep("the hang watch stopped");  // fix 203
+         // Fix 93b: from here to the restart the screen says what happens, and keeps moving while
+         // the steps below run (leaving_notice.hpp); the last frame stays through the restart.
+         namespace leaving = xbox360ps5::leaving_notice;
+@@ -4893,6 +5260,7 @@ int main(int argc, char** argv) {
+           quiet.Apply();
+         }
+         paint_notice();
++        rest203::ExitStep("the leaving notice is up, the game's sound off");  // fix 203
+         // Fix 93e (GTA IV with logs for a bug report stood on "Returning to the menu..." with its
+         // music playing, the dots still): the game's last system calls, about a megabyte, went
+         // through the log a line each on this thread. They are taken at once and written to a
+@@ -4922,8 +5290,10 @@ int main(int argc, char** argv) {
+           if (!quit) leaving::Show(leaving::Kind::menu);  // fix 93b
+         }
+         // Fix 22: a network change from the guide uses the emulator; let it finish first.
++        rest203::ExitStep("waiting for the guide's network change (25 s at most)");  // fix 203
+         leaving::WhilePainting([] { xbox360ps5::guide_network::WaitIdle(std::chrono::seconds(25)); },
+                                paint_notice);  // fix 93b
++        rest203::ExitStep("the guide's network change is done");  // fix 203
+         if (recent_calls) {
+           // Fix 93e: the file of the last system calls, 3 s at most.
+           leaving::ShowStep(leaving::Step::bug_logs);  // fix 93h
+@@ -4953,12 +5323,16 @@ int main(int argc, char** argv) {
+           leaving::ShowStep(leaving::Step::shaders);
+           leaving::WhilePainting(
+               [&exit_cache] {
++                rest203::ExitStep("Exit emulator: cache checkpoint starts");
+                 CheckpointExitCache(exit_cache);
++                rest203::ExitStep("Exit emulator: the checkpoint ended; the pending writes are flushed (3 s at most)");
+                 leaving::ShowStep(leaving::Step::writing);
+                 FlushWritesBeforeRestart("exit emulator");
++                rest203::ExitStep("Exit emulator: the writes are flushed");  // fix 203
+               },
+               paint_notice);
+           XELOGW("Menu: closing the title");
++          rest203::ExitStep("Exit emulator: the log and the stream are flushed, then LoadExec(exit)");  // fix 203
+           xe::FlushLog();
+           xbox360ps5::DrainNetLog();
+           sceSystemServiceLoadExec("exit", nullptr);
+@@ -4968,22 +5342,33 @@ int main(int argc, char** argv) {
+         // Normal quit is also saved before TerminateTitle tears down storage.
+         if (!restart) {
+           leaving::ShowStep(leaving::Step::shaders);  // fix 93h
++          rest203::ExitStep("the shader cache checkpoint starts");  // fix 203
+           leaving::WhilePainting([&exit_cache] { CheckpointExitCache(exit_cache); }, paint_notice);  // fix 93b
++          rest203::ExitStep("the shader cache checkpoint ended");  // fix 203
++        }
++        if (!restart && emulator.is_title_open()) {
++          rest203::ExitStep("the title is terminated");  // fix 203
++          emulator.TerminateTitle();
++          rest203::ExitStep("the title is terminated: done");  // fix 203
+         }
+-        if (!restart && emulator.is_title_open()) emulator.TerminateTitle();
+       }
+       if (restart && xbox360ps5::leaving_notice::Current() != xbox360ps5::leaving_notice::Kind::none) {
+         // Fix 93b: back from a game, the notice keeps moving while the cache is saved.
+         xbox360ps5::leaving_notice::ShowStep(xbox360ps5::leaving_notice::Step::shaders);  // fix 93h
+         xbox360ps5::leaving_notice::WhilePainting(
+             [&exit_cache] {
++              rest203::ExitStep("back to the menu: cache checkpoint starts");
+               CheckpointExitCache(exit_cache);
++              rest203::ExitStep("back to the menu: the checkpoint ended; the pending writes are flushed (3 s at most)");
+               xbox360ps5::leaving_notice::ShowStep(xbox360ps5::leaving_notice::Step::writing);  // fix 93h
+               FlushWritesBeforeRestart("back to the menu");  // fix 93g
++              rest203::ExitStep("back to the menu: the writes are flushed");  // fix 203
+             },
+             [&context, &window] { context.Tick(); window.Paint(); });
+       } else if (restart) {
++        rest203::ExitStep("restart: the shader cache checkpoint starts");  // fix 203
+         CheckpointExitCache(exit_cache);
++        rest203::ExitStep("restart: the shader cache checkpoint ended");  // fix 203
+       }
+       if (!restart) context.ExecutePendingFunctionsFromUIThread();
+     }
+@@ -4991,6 +5376,7 @@ int main(int argc, char** argv) {
+       // A fresh process is the reliable way back to the launcher: the system
+       // ends this one and runs the title's executable again.
+       XELOGI("ENGINE RESTART");
++      rest203::ExitStep("restart: the log's writer gets 3 s, then LoadExec(/app0/eboot.bin)");  // fix 203
+       // Fix 93c: back from a game, the next process shows the notice again from its first frame.
+       xbox360ps5::leaving_notice::Remember(storage / "leaving-notice.txt", xbox360ps5::leaving_notice::Current(),
+                                            xbox360ps5::leaving_notice::NowMs());
+@@ -5012,9 +5398,11 @@ int main(int argc, char** argv) {
+       char text[64];
+       std::snprintf(text, sizeof(text), "BOOT restart refused %08x", unsigned(refused));
+       Stage(text);
++      rest203::ExitStep(text);  // fix 203
+     }
+   }
+   XELOGI("ENGINE EXIT {}", result);
++  rest203::ExitStep("main ends (ENGINE EXIT)");  // fix 203 (test patch)
+   xe::ui::controller_keyboard::SetAvailable(false);
+   xe::ShutdownLogging();
+   return result;
+@@ -5037,6 +5425,7 @@ extern "C" void catchReturnFromMain(int status) {
+   char text[64];
+   std::snprintf(text, sizeof(text), "BOOT main returned %d", status);
+   xbox360ps5::Stage(text);
++  rest203::ExitStep("main returned: LoadExec(exit)");  // fix 203 (test patch)
+   sceSystemServiceLoadExec("exit", nullptr);
+   for (;;) usleep(100000);
+ }
