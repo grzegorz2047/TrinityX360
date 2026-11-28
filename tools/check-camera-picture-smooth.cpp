@@ -280,9 +280,10 @@ void CheckQueueStats() {
 
 void CheckTree() {
   const std::string page = Read("port/phone_camera_page.hpp");
-  Expect(page.find("let picturePackChain = Promise.resolve();") != std::string::npos,
+  Expect(page.find("let picturePackChain = Promise.resolve(), lastPictureDrawn = -1;") != std::string::npos,
          "phone page declares picturePackChain to serialize canvas encode");
   Expect(page.find("await withTimeout(prevPack, PICTURE_PACK_WAIT_MS);") != std::string::npos &&
+             page.find("if (video.currentTime === lastPictureDrawn) return;") != std::string::npos &&
              page.find("}), PICTURE_PACK_WAIT_MS, PICTURE_STALLED) : null;") != std::string::npos &&
              page.find("export function withTimeout(promise, ms, fallback)") != std::string::npos,
          "sendPicture bounds its waits for the picture before and for toBlob");
