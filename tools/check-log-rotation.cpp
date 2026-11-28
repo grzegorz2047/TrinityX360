@@ -9,17 +9,21 @@
 //  2. PruneGameLogs on a real temporary directory: under-limit no-op, over-limit pruning
 //     keeping the newest 30 sessions together with all their .partN.log files, deleting
 //     older sessions and their .partN.log files, protecting active/bug-report logs even
-//     when oldest, preserving boot.log/hang-watch/BugReport/subfolders, and mtime fallback
-//     for non-standard Game-*.log names;
+//     when oldest, preserving boot.log/hang-watch/BugReport/subfolders; Launcher sessions
+//     counted apart (30 game + 10 Launcher, a game titled "Launcher" counts as a game); the
+//     mtime fallback ordering for non-standard Game-*.log names mixed with standard ones;
+//     the most recently written sessions kept when the clock was set back;
 //  3. TrimBootLog on a real temporary directory: under-threshold no-op, over-threshold
 //     atomic trim with clean line alignment and banner, no .trim.new leftover, single-line
-//     file without newlines, and invalid argument guards;
+//     file without newlines, invalid argument guards, and the temporary file fsync'ed
+//     before the rename;
 //  4. Assembled tree wiring in platform/ps5/crash_report.cpp and src/canary_game_main.cpp.
 
 #undef NDEBUG
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -205,6 +209,126 @@ void CheckPruning() {
   fs::remove_all(dir, ec);
 }
 
+std::string SessionName(const std::string& title_and_key, int day, int second, int serial) {
+  char name[160];
+  std::snprintf(name, sizeof(name), "Game-%s-202611%02d-1200%02d-UTC-%d.log",
+                title_and_key.c_str(), day, second, serial);
+  return name;
+}
+
+void SetAge(const fs::path& p, int hours_ago) {
+  std::error_code ec;
+  fs::last_write_time(p, fs::file_time_type::clock::now() - std::chrono::hours(hours_ago), ec);
+  assert(!ec);
+}
+
+void CheckLauncherSessions() {
+  const fs::path dir = MakeTempDir("launcher");
+  const std::string prefix = lr::LauncherSessionPrefix();
+  Expect(prefix.size() == std::strlen("Game-Launcher-") + 9 &&
+             prefix.rfind("Game-Launcher-", 0) == 0 && prefix.back() == '-',
+         "(e) Launcher prefix is Game-Launcher-<8 hex>-");
+  // "Launcher-XXXXXXXX": the title and key part of the Launcher's session names.
+  const std::string launcher_key = prefix.substr(5, prefix.size() - 6);
+
+  // Each play costs a game session plus a Launcher session: 25 plays = 50 sessions.
+  std::vector<fs::path> games, launchers;
+  for (int i = 1; i <= 25; ++i) {
+    const fs::path l = dir / SessionName(launcher_key, 1, i * 2, 0);
+    const fs::path g = dir / SessionName("Title-11223344", 1, i * 2 + 1, 0);
+    WriteText(l, std::string(100, 'L'));
+    WriteText(g, std::string(100, 'G'));
+    launchers.push_back(l);
+    games.push_back(g);
+  }
+  // A game titled "Launcher" (another path, so another hash) counts with the games.
+  const fs::path fake = dir / SessionName("Launcher-0BADF00D", 1, 0, 0);
+  WriteText(fake, "game");
+  Expect(!lr::IsLauncherSession(fake.stem().string()),
+         "(e) a game titled Launcher is not a Launcher session");
+  Expect(lr::IsLauncherSession(launchers[0].stem().string()),
+         "(e) the Launcher session is recognized");
+
+  const auto pruned = lr::PruneGameLogs(dir, 30, {}, 10, 0);
+  Expect(pruned.sessions_found == 51, "(e) found 25 Launcher + 26 game sessions");
+  Expect(pruned.launcher_sessions_found == 25, "(e) 25 Launcher sessions counted");
+  Expect(pruned.removed_sessions == 15 && pruned.sessions_kept == 36,
+         "(e) only the 15 oldest Launcher sessions removed (26 games + 10 Launcher kept)");
+  for (const auto& g : games) Expect(fs::exists(g), "(e) every game session kept");
+  Expect(fs::exists(fake), "(e) the game titled Launcher kept");
+  for (int i = 0; i < 25; ++i) {
+    Expect(fs::exists(launchers[i]) == (i >= 15), "(e) the newest 10 Launcher sessions kept");
+  }
+
+  // Over the game limit too: 40 newer game sessions; the Launcher ones stay at 10.
+  for (int i = 0; i < 40; ++i) {
+    WriteText(dir / SessionName("Other-55667788", 2, i, 0), "g");
+  }
+  const auto second = lr::PruneGameLogs(dir, 30, {}, 10, 0);
+  Expect(second.removed_sessions == 36, "(e) the 26 older and 10 oldest new game sessions removed");
+  for (int i = 15; i < 25; ++i) {
+    Expect(fs::exists(launchers[i]), "(e) Launcher sessions do not lose to newer games");
+  }
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+void CheckMtimeFallback() {
+  const fs::path dir = MakeTempDir("mtime");
+  // Non-standard names sort by mtime, and always as older than standard names.
+  WriteText(dir / "Game-Custom-A.log", "a");
+  WriteText(dir / "Game-Custom-B.log", "b");
+  WriteText(dir / "Game-Custom-C.log", "c");
+  WriteText(dir / "Game-Custom-C.part1.log", "c1");
+  SetAge(dir / "Game-Custom-A.log", 30);
+  SetAge(dir / "Game-Custom-B.log", 10);
+  SetAge(dir / "Game-Custom-C.log", 20);
+  SetAge(dir / "Game-Custom-C.part1.log", 20);
+  const fs::path s1 = dir / SessionName("Title-11223344", 1, 1, 0);
+  const fs::path s2 = dir / SessionName("Title-11223344", 1, 2, 0);
+  WriteText(s1, "s1");
+  WriteText(s2, "s2");
+  SetAge(s1, 50);
+  SetAge(s2, 40);
+  const auto pruned = lr::PruneGameLogs(dir, 3, {}, 10, 0);
+  Expect(pruned.removed_sessions == 2 && pruned.removed_files == 3,
+         "(f) the two oldest non-standard sessions (and C's part) removed");
+  Expect(fs::exists(s1) && fs::exists(s2), "(f) standard names outrank non-standard ones");
+  Expect(fs::exists(dir / "Game-Custom-B.log"), "(f) the newest non-standard session kept");
+  Expect(!fs::exists(dir / "Game-Custom-A.log") && !fs::exists(dir / "Game-Custom-C.log") &&
+             !fs::exists(dir / "Game-Custom-C.part1.log"),
+         "(f) older non-standard sessions removed by mtime");
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+void CheckClockSetBack() {
+  const fs::path dir = MakeTempDir("clock");
+  // Written before the clock was set back: names from day 20, old mtimes.
+  std::vector<fs::path> before;
+  for (int i = 0; i < 4; ++i) {
+    const fs::path p = dir / SessionName("Title-11223344", 20, i, 0);
+    WriteText(p, "old");
+    SetAge(p, 100 - i);
+    before.push_back(p);
+  }
+  // Written after: names from day 01, the newest mtimes.
+  const fs::path after1 = dir / SessionName("Title-11223344", 1, 1, 0);
+  const fs::path after2 = dir / SessionName("Title-11223344", 1, 2, 0);
+  WriteText(after1, "new");
+  WriteText(after2, "new");
+  SetAge(after1, 2);
+  SetAge(after2, 1);
+  const auto pruned = lr::PruneGameLogs(dir, 2, {}, 10, 2);
+  Expect(fs::exists(after1) && fs::exists(after2),
+         "(g) the two most recently written sessions kept despite their older names");
+  Expect(fs::exists(before[3]) && fs::exists(before[2]), "(g) the two newest names kept");
+  Expect(!fs::exists(before[0]) && !fs::exists(before[1]) && pruned.removed_sessions == 2,
+         "(g) the rest pruned");
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 void CheckBootLogTrim() {
   const fs::path dir = MakeTempDir("boot");
   const fs::path boot = dir / "boot.log";
@@ -278,6 +402,15 @@ void CheckBootLogTrim() {
 }
 
 void CheckAssembledTree() {
+  const std::string header = ReadText("include/xbox360ps5/log_rotation.hpp");
+  const size_t trim_fn = header.find("inline TrimResult TrimBootLog(");
+  const size_t durable = header.find("WriteFileDurably(tmp", trim_fn);
+  const size_t rename_pos = header.find("fs::rename(tmp, file", trim_fn);
+  const size_t fsync_pos = header.find("::fsync(fd)");
+  Expect(trim_fn != std::string::npos && durable != std::string::npos &&
+             rename_pos != std::string::npos && durable < rename_pos &&
+             fsync_pos != std::string::npos && fsync_pos < trim_fn,
+         "(d) TrimBootLog fsyncs boot.log.trim.new before renaming it");
   const std::string crash = ReadText("platform/ps5/crash_report.cpp");
   const std::string main_cc = ReadText("src/canary_game_main.cpp");
   if (crash.empty() || main_cc.empty()) {
@@ -307,6 +440,11 @@ void CheckAssembledTree() {
          "(d) canary_game_main.cpp prunes old Game-*.log sessions once at startup");
   Expect(main_cc.find("bug_report_state.logs", begin_pos) < prune_pos,
          "(d) startup prune protects pending bug_report_state.logs");
+  Expect(main_cc.find("Begin(candidate, \"Launcher\", \"\", \"library\"") != std::string::npos,
+         "(d) the Launcher session is named from \"library\", as LauncherSessionPrefix assumes");
+  const size_t launcher_keep = main_cc.find("kLauncherSessionsKept", prune_pos);
+  Expect(launcher_keep != std::string::npos && launcher_keep < loop_pos,
+         "(d) the startup prune keeps Launcher sessions apart");
 }
 
 }  // namespace
@@ -314,6 +452,9 @@ void CheckAssembledTree() {
 int main() {
   CheckParsing();
   CheckPruning();
+  CheckLauncherSessions();
+  CheckMtimeFallback();
+  CheckClockSetBack();
   CheckBootLogTrim();
   CheckAssembledTree();
   if (failures) {

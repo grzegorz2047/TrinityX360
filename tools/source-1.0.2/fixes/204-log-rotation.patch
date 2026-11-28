@@ -1,27 +1,38 @@
 diff --git a/include/xbox360ps5/log_rotation.hpp b/include/xbox360ps5/log_rotation.hpp
 new file mode 100644
-index 0000000..9f756d7
+index 0000000..8995d6e
 --- /dev/null
 +++ b/include/xbox360ps5/log_rotation.hpp
-@@ -0,0 +1,256 @@
+@@ -0,0 +1,327 @@
 +// SPDX-License-Identifier: MIT
 +// Fix 204 (issue #30): keep old Game-*.log sessions and boot.log from growing forever.
-+// 1. PruneGameLogs: keeps the newest kGameSessionsKept (30) Game-*.log sessions in the
-+//    logs folder, removing older sessions together with any rolling .part1/.part2/.part3
-+//    segments (session_log.hpp). Active/pending bug-report sessions and the current
-+//    session log are protected and never deleted. Non-Game files (boot.log, hang-watch-*,
-+//    recent-calls-*, BugReport-*.zip, hang-*.ucode, subfolders) are untouched.
++// 1. PruneGameLogs: keeps the newest kGameSessionsKept (30) game sessions and, counted
++//    apart, the newest kLauncherSessionsKept (10) Launcher sessions (every process start
++//    opens one, so they would otherwise use up half of the 30) in the logs folder, removing
++//    older sessions together with any rolling .part1/.part2/.part3 segments
++//    (session_log.hpp). Active/pending bug-report sessions, the current session log and
++//    the kRecentByMtimeKept (3) most recently written sessions (a console clock set back
++//    makes new names sort as old) are never deleted. Non-Game files (boot.log,
++//    hang-watch-*, recent-calls-*, BugReport-*.zip, hang-*.ucode, subfolders) are untouched.
 +// 2. TrimBootLog: when boot.log exceeds kBootLogMaxBytes (4 MiB), atomically keeps its
 +//    newest kBootLogKeepBytes (2 MiB) aligned on a whole line boundary with a trim banner,
-+//    via <file>.trim.new + rename. Hysteresis avoids rewriting boot.log on normal starts
++//    via <file>.trim.new (written and fsync'ed before the rename, so a power cut cannot
++//    leave an empty boot.log) + rename. Hysteresis avoids rewriting boot.log on normal starts
 +//    and preserves recent crash reports and bug_report's 4 MiB tail.
 +// Header-only, no Xenia headers: tools/check-log-rotation.cpp builds and runs it directly.
 +#pragma once
 +
 +#include <sys/stat.h>
++#if defined(_WIN32)
++#include <io.h>  // host checks on Windows only: _commit
++#else
++#include <fcntl.h>
++#include <unistd.h>
++#endif
 +
 +#include <algorithm>
 +#include <cctype>
++#include <cerrno>
 +#include <cstdint>
 +#include <cstdio>
 +#include <filesystem>
@@ -37,6 +48,8 @@ index 0000000..9f756d7
 +namespace fs = std::filesystem;
 +
 +inline constexpr size_t kGameSessionsKept = 30;
++inline constexpr size_t kLauncherSessionsKept = 10;
++inline constexpr size_t kRecentByMtimeKept = 3;
 +inline constexpr uintmax_t kBootLogMaxBytes = 4u << 20;   // 4 MiB threshold
 +inline constexpr uintmax_t kBootLogKeepBytes = 2u << 20;  // 2 MiB kept after trim
 +inline constexpr const char* kTrimBanner =
@@ -44,6 +57,7 @@ index 0000000..9f756d7
 +
 +struct PruneResult {
 +  size_t sessions_found = 0;
++  size_t launcher_sessions_found = 0;
 +  size_t sessions_kept = 0;
 +  size_t removed_sessions = 0;
 +  size_t removed_files = 0;
@@ -67,6 +81,21 @@ index 0000000..9f756d7
 +    if (!std::isdigit(static_cast<unsigned char>(s[pos + i]))) return false;
 +  }
 +  return true;
++}
++
++// The launcher's own session: SessionLog::Begin(root, "Launcher", "", "library", ...) in
++// canary_game_main.cpp names it "Game-Launcher-<FNV-1a of "library">-...". The hash keeps a
++// game that happens to be titled "Launcher" (another path) counted with the games.
++inline std::string LauncherSessionPrefix() {
++  uint32_t hash = 2166136261u;
++  for (unsigned char c : std::string("library")) { hash ^= c; hash *= 16777619u; }
++  char key[16];
++  std::snprintf(key, sizeof(key), "%08X", hash);
++  return std::string("Game-Launcher-") + key + "-";
++}
++
++inline bool IsLauncherSession(const std::string& session_stem) {
++  return session_stem.rfind(LauncherSessionPrefix(), 0) == 0;
 +}
 +
 +// Recognizes a SessionLog file:
@@ -113,7 +142,9 @@ index 0000000..9f756d7
 +
 +inline PruneResult PruneGameLogs(
 +    const fs::path& folder, size_t keep = kGameSessionsKept,
-+    const std::vector<fs::path>& protected_logs = {}) {
++    const std::vector<fs::path>& protected_logs = {},
++    size_t keep_launcher = kLauncherSessionsKept,
++    size_t keep_recent = kRecentByMtimeKept) {
 +  PruneResult result;
 +  if (folder.empty()) return result;
 +
@@ -131,6 +162,7 @@ index 0000000..9f756d7
 +    int64_t newest_mtime = -1;
 +    std::vector<fs::path> files;
 +    bool is_protected = false;
++    bool is_launcher = false;
 +  };
 +
 +  std::map<std::string, SessionGroup> groups;
@@ -148,6 +180,7 @@ index 0000000..9f756d7
 +      g.stem = stem;
 +      g.sort_key = key;
 +      g.is_protected = protected_stems.count(stem) != 0;
++      g.is_launcher = IsLauncherSession(stem);
 +    }
 +    const int64_t mtime = ModifiedAt(it->path());
 +    if (mtime > g.newest_mtime) g.newest_mtime = mtime;
@@ -156,6 +189,20 @@ index 0000000..9f756d7
 +
 +  result.sessions_found = groups.size();
 +  if (groups.empty()) return result;
++
++  // The most recently written sessions stay whatever their names say (clock set back).
++  if (keep_recent > 0) {
++    std::vector<SessionGroup*> by_mtime;
++    for (auto& kv : groups) by_mtime.push_back(&kv.second);
++    std::sort(by_mtime.begin(), by_mtime.end(),
++              [](const SessionGroup* a, const SessionGroup* b) {
++                return a->newest_mtime != b->newest_mtime ? a->newest_mtime > b->newest_mtime
++                                                          : a->stem > b->stem;
++              });
++    for (size_t i = 0; i < by_mtime.size() && i < keep_recent; ++i) {
++      by_mtime[i]->is_protected = true;
++    }
++  }
 +
 +  std::vector<SessionGroup*> ordered;
 +  ordered.reserve(groups.size());
@@ -178,9 +225,13 @@ index 0000000..9f756d7
 +              return a->sort_key > b->sort_key;
 +            });
 +
++  // Newest first within each kind: game sessions and Launcher sessions have their own limits.
++  size_t games_seen = 0, launchers_seen = 0;
 +  for (size_t i = 0; i < ordered.size(); ++i) {
 +    SessionGroup* g = ordered[i];
-+    if (i < keep || g->is_protected) {
++    const size_t rank = g->is_launcher ? launchers_seen++ : games_seen++;
++    if (g->is_launcher) ++result.launcher_sessions_found;
++    if (rank < (g->is_launcher ? keep_launcher : keep) || g->is_protected) {
 +      ++result.sessions_kept;
 +      continue;
 +    }
@@ -197,6 +248,33 @@ index 0000000..9f756d7
 +    if (removed_any) ++result.removed_sessions;
 +  }
 +  return result;
++}
++
++// Writes the whole file and flushes it to the disk before returning true.
++inline bool WriteFileDurably(const fs::path& path, const std::string& data) {
++#if defined(_WIN32)
++  FILE* file = std::fopen(path.string().c_str(), "wb");
++  if (!file) return false;
++  bool ok = std::fwrite(data.data(), 1, data.size(), file) == data.size();
++  ok = std::fflush(file) == 0 && ok;
++  ok = _commit(_fileno(file)) == 0 && ok;
++  return std::fclose(file) == 0 && ok;
++#else
++  const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
++  if (fd < 0) return false;
++  size_t done = 0;
++  while (done < data.size()) {
++    const ssize_t n = ::write(fd, data.data() + done, data.size() - done);
++    if (n < 0 && errno == EINTR) continue;
++    if (n <= 0) {
++      ::close(fd);
++      return false;
++    }
++    done += static_cast<size_t>(n);
++  }
++  bool ok = ::fsync(fd) == 0;
++  return ::close(fd) == 0 && ok;
++#endif
 +}
 +
 +inline TrimResult TrimBootLog(const fs::path& file,
@@ -234,17 +312,10 @@ index 0000000..9f756d7
 +
 +  const std::string out = std::string(kTrimBanner) + tail;
 +  const fs::path tmp = file.string() + ".trim.new";
-+  {
-+    std::ofstream output(tmp, std::ios::binary | std::ios::trunc);
-+    if (!output) return result;
-+    output.write(out.data(), static_cast<std::streamsize>(out.size()));
-+    output.flush();
-+    if (!output) {
-+      output.close();
-+      std::error_code rm_ec;
-+      fs::remove(tmp, rm_ec);
-+      return result;
-+    }
++  if (!WriteFileDurably(tmp, out)) {
++    std::error_code rm_ec;
++    fs::remove(tmp, rm_ec);
++    return result;
 +  }
 +
 +  fs::rename(tmp, file, ec);
@@ -296,7 +367,7 @@ index 010197c..2fa5297 100644
    {  // Fix 61: the system's thread stack size, the key that frees signal stacks, this thread's.
      pthread_attr_t attr;
 diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
-index 1475206..a969b2c 100644
+index 1475206..cde9988 100644
 --- a/src/canary_game_main.cpp
 +++ b/src/canary_game_main.cpp
 @@ -29,6 +29,7 @@ void LauncherSetRunningGame(const std::string& path, const std::string& name);
@@ -307,24 +378,26 @@ index 1475206..a969b2c 100644
  namespace xbox360ps5 {
  void LauncherShowBugReport(bug_report::Report report, std::function<void()> closed);  // launcher.cpp, fix 93
  bool TextureCaptureArmed();    // core vulkan_texture_cache.cc: texture-capture.txt in the title folder
-@@ -3023,7 +3024,21 @@ int main(int argc, char** argv) {
+@@ -3023,7 +3024,23 @@ int main(int argc, char** argv) {
    xe::AddLogSink(std::make_unique<ConsoleLogSink>());
    // Fix 186g: the elevation probe moved UP to the single-threaded window (see above); it no longer
    // runs here (after InitializeLogging), where the async logger thread made the helper reject us.
 -  if (log_ready) XELOGW("Logs: {}", game_log->session.Path().string());
 +  if (log_ready) {
 +    XELOGW("Logs: {}", game_log->session.Path().string());
-+    // Fix 204 (issue #30): keep the newest 30 Game-*.log sessions and spare any
-+    // pending bug-report session logs plus the session opened right above.
++    // Fix 204 (issue #30): keep the newest 30 game and 10 Launcher Game-*.log sessions
++    // and spare any pending bug-report session logs plus the session opened right above.
 +    std::vector<std::filesystem::path> protected_logs;
 +    protected_logs.push_back(game_log->session.Path());
 +    for (const auto& p : bug_report_state.logs) protected_logs.emplace_back(p);
 +    const auto pruned = xbox360ps5::log_rotation::PruneGameLogs(
-+        log_root, xbox360ps5::log_rotation::kGameSessionsKept, protected_logs);
++        log_root, xbox360ps5::log_rotation::kGameSessionsKept, protected_logs,
++        xbox360ps5::log_rotation::kLauncherSessionsKept);
 +    if (pruned.removed_files > 0) {
-+      XELOGW("Logs (fix 204): pruned {} old Game-*.log file(s) across {} session(s) ({} KiB freed; {} session(s) kept)",
++      XELOGW("Logs (fix 204): pruned {} old Game-*.log file(s) across {} session(s) ({} KiB freed; {} session(s) kept, {} of {} found were Launcher sessions)",
 +             pruned.removed_files, pruned.removed_sessions,
-+             (unsigned long long)(pruned.removed_bytes >> 10), pruned.sessions_kept);
++             (unsigned long long)(pruned.removed_bytes >> 10), pruned.sessions_kept,
++             pruned.launcher_sessions_found, pruned.sessions_found);
 +    }
 +  }
    if (imported.plan.decision != xbox360ps5::official_import::Decision::kAlreadyDone) {
