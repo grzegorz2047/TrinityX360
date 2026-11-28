@@ -436,6 +436,8 @@ Good spot = Bom lugar
 The camera sees you sideways: stand the phone upright = A câmera vê você de lado: coloque o celular em pé
 Download all saves (.zip) = Baixar todos os salvamentos (.zip)
 Download one game's saves (.zip) = Baixar os salvamentos de um jogo (.zip)
+Close the game first: saves can be backed up from the menu. = Feche o jogo primeiro: os salvamentos podem ser copiados a partir do menu.
+Left out of the backup (listed in skipped.txt in the archive) = Deixados de fora do backup (listados em skipped.txt no arquivo)
 
 [added pt]
 Console storage = Armazenamento da consola
@@ -684,6 +686,8 @@ Good spot = Bom local
 The camera sees you sideways: stand the phone upright = A câmara vê-o de lado: coloque o telemóvel na vertical
 Download all saves (.zip) = Transferir todos os jogos guardados (.zip)
 Download one game's saves (.zip) = Transferir os jogos guardados de um jogo (.zip)
+Close the game first: saves can be backed up from the menu. = Feche o jogo primeiro: os jogos guardados podem ser copiados a partir do menu.
+Left out of the backup (listed in skipped.txt in the archive) = Deixados de fora da cópia de segurança (listados em skipped.txt no arquivo)
 
 [added es]
 Console storage = Almacenamiento de la consola
@@ -932,6 +936,8 @@ Good spot = Buen sitio
 The camera sees you sideways: stand the phone upright = La cámara te ve de lado: pon el móvil en vertical
 Download all saves (.zip) = Descargar todas las partidas guardadas (.zip)
 Download one game's saves (.zip) = Descargar las partidas guardadas de un juego (.zip)
+Close the game first: saves can be backed up from the menu. = Cierra el juego primero: las partidas guardadas se pueden copiar desde el menú.
+Left out of the backup (listed in skipped.txt in the archive) = Excluidos de la copia (listados en skipped.txt dentro del archivo)
 
 [added es-419]
 Console storage = Almacenamiento de la consola
@@ -1180,6 +1186,8 @@ Good spot = Buen lugar
 The camera sees you sideways: stand the phone upright = La cámara te ve de lado: pon el celular en vertical
 Download all saves (.zip) = Descargar todas las partidas guardadas (.zip)
 Download one game's saves (.zip) = Descargar las partidas guardadas de un juego (.zip)
+Close the game first: saves can be backed up from the menu. = Cierra el juego primero: las partidas guardadas se pueden copiar desde el menú.
+Left out of the backup (listed in skipped.txt in the archive) = Excluidos de la copia (listados en skipped.txt dentro del archivo)
 
 [added de]
 Console storage = Konsolenspeicher
@@ -1428,6 +1436,8 @@ Good spot = Guter Platz
 The camera sees you sideways: stand the phone upright = Die Kamera sieht dich seitlich: Stell das Handy aufrecht
 Download all saves (.zip) = Alle Spielstände herunterladen (.zip)
 Download one game's saves (.zip) = Spielstände eines Spiels herunterladen (.zip)
+Close the game first: saves can be backed up from the menu. = Beende zuerst das Spiel: Spielstände lassen sich im Menü sichern.
+Left out of the backup (listed in skipped.txt in the archive) = Nicht in der Sicherung (aufgelistet in skipped.txt im Archiv)
 
 [added fr]
 Console storage = Stockage de la console
@@ -1676,6 +1686,8 @@ Good spot = Bonne place
 The camera sees you sideways: stand the phone upright = La caméra vous voit de côté : mettez le téléphone à la verticale
 Download all saves (.zip) = Télécharger toutes les sauvegardes (.zip)
 Download one game's saves (.zip) = Télécharger les sauvegardes d'un jeu (.zip)
+Close the game first: saves can be backed up from the menu. = Fermez d'abord le jeu : les sauvegardes peuvent être copiées depuis le menu.
+Left out of the backup (listed in skipped.txt in the archive) = Exclus de la sauvegarde (listés dans skipped.txt dans l'archive)
 
 [added it]
 Console storage = Memoria della console
@@ -1924,6 +1936,8 @@ Good spot = Posizione giusta
 The camera sees you sideways: stand the phone upright = La fotocamera ti vede di lato: metti il telefono in verticale
 Download all saves (.zip) = Scarica tutti i salvataggi (.zip)
 Download one game's saves (.zip) = Scarica i salvataggi di un gioco (.zip)
+Close the game first: saves can be backed up from the menu. = Chiudi prima il gioco: i salvataggi si possono copiare dal menu.
+Left out of the backup (listed in skipped.txt in the archive) = Esclusi dal backup (elencati in skipped.txt nell'archivio)
 
 [added ja]
 Console storage = 本体ストレージ
@@ -2172,6 +2186,8 @@ Good spot = 良い位置です
 The camera sees you sideways: stand the phone upright = カメラにあなたが横向きに映っています：スマートフォンを縦に立ててください
 Download all saves (.zip) = すべてのセーブデータをダウンロード (.zip)
 Download one game's saves (.zip) = 1つのゲームのセーブデータをダウンロード (.zip)
+Close the game first: saves can be backed up from the menu. = 先にゲームを終了してください：セーブデータはメニューからバックアップできます。
+Left out of the backup (listed in skipped.txt in the archive) = バックアップから除外 (アーカイブ内の skipped.txt に一覧)
 
 [added ko]
 Console storage = 본체 저장 공간
@@ -2420,6 +2436,8 @@ Good spot = 좋은 위치입니다
 The camera sees you sideways: stand the phone upright = 카메라에 플레이어가 옆으로 누워 보입니다: 휴대폰을 세로로 세우세요
 Download all saves (.zip) = 모든 저장 데이터 다운로드 (.zip)
 Download one game's saves (.zip) = 게임 하나의 저장 데이터 다운로드 (.zip)
+Close the game first: saves can be backed up from the menu. = 먼저 게임을 종료하세요: 저장 데이터는 메뉴에서 백업할 수 있습니다.
+Left out of the backup (listed in skipped.txt in the archive) = 백업에서 제외됨 (압축 파일 안의 skipped.txt에 목록)
 
 [added nl]
 Console storage = Consoleopslag
@@ -2668,6 +2686,8 @@ Good spot = Goede plek
 The camera sees you sideways: stand the phone upright = De camera ziet je zijdelings: zet de telefoon rechtop
 Download all saves (.zip) = Alle opgeslagen gegevens downloaden (.zip)
 Download one game's saves (.zip) = Opgeslagen gegevens van één spel downloaden (.zip)
+Close the game first: saves can be backed up from the menu. = Sluit eerst het spel: opgeslagen gegevens kun je vanuit het menu back-uppen.
+Left out of the backup (listed in skipped.txt in the archive) = Niet in de back-up (vermeld in skipped.txt in het archief)
 
 [added pl]
 Console storage = Pamięć konsoli
@@ -2916,6 +2936,8 @@ Good spot = Dobre miejsce
 The camera sees you sideways: stand the phone upright = Kamera widzi cię bokiem: postaw telefon pionowo
 Download all saves (.zip) = Pobierz wszystkie zapisy (.zip)
 Download one game's saves (.zip) = Pobierz zapisy jednej gry (.zip)
+Close the game first: saves can be backed up from the menu. = Najpierw zamknij grę: kopię zapisów można zrobić z menu.
+Left out of the backup (listed in skipped.txt in the archive) = Pominięte w kopii (lista w pliku skipped.txt w archiwum)
 
 [added ru]
 Console storage = Память консоли
@@ -3164,6 +3186,8 @@ Good spot = Хорошее место
 The camera sees you sideways: stand the phone upright = Камера видит вас боком: поставьте телефон вертикально
 Download all saves (.zip) = Скачать все сохранения (.zip)
 Download one game's saves (.zip) = Скачать сохранения одной игры (.zip)
+Close the game first: saves can be backed up from the menu. = Сначала закройте игру: резервную копию сохранений можно сделать из меню.
+Left out of the backup (listed in skipped.txt in the archive) = Не вошли в копию (список в skipped.txt в архиве)
 
 [added tr]
 Console storage = Konsol depolama alanı
@@ -3412,6 +3436,8 @@ Good spot = İyi konum
 The camera sees you sideways: stand the phone upright = Kamera sizi yan görüyor: telefonu dik konuma getirin
 Download all saves (.zip) = Tüm kayıtları indir (.zip)
 Download one game's saves (.zip) = Tek bir oyunun kayıtlarını indir (.zip)
+Close the game first: saves can be backed up from the menu. = Önce oyunu kapatın: kayıtların yedeği menüden alınabilir.
+Left out of the backup (listed in skipped.txt in the archive) = Yedeğe alınmadı (arşivdeki skipped.txt dosyasında listelenir)
 
 [added zh-Hans]
 Console storage = 主机存储空间
@@ -3660,6 +3686,8 @@ Good spot = 位置合适
 The camera sees you sideways: stand the phone upright = 摄像头看到你是横着的：请把手机竖直放置
 Download all saves (.zip) = 下载全部存档 (.zip)
 Download one game's saves (.zip) = 下载单个游戏的存档 (.zip)
+Close the game first: saves can be backed up from the menu. = 请先关闭游戏：存档可以在菜单中备份。
+Left out of the backup (listed in skipped.txt in the archive) = 未包含在备份中（列在压缩包内的 skipped.txt 中）
 
 [added zh-Hant]
 Console storage = 主機儲存空間
@@ -3908,3 +3936,5 @@ Good spot = 位置合適
 The camera sees you sideways: stand the phone upright = 攝影機看到你是橫著的：請把手機直立擺放
 Download all saves (.zip) = 下載全部存檔 (.zip)
 Download one game's saves (.zip) = 下載單個遊戲的存檔 (.zip)
+Close the game first: saves can be backed up from the menu. = 請先關閉遊戲：存檔可以在選單中備份。
+Left out of the backup (listed in skipped.txt in the archive) = 未包含在備份中（列在壓縮檔內的 skipped.txt 中）

@@ -1,20 +1,29 @@
 diff --git a/include/xbox360ps5/saves_zip.hpp b/include/xbox360ps5/saves_zip.hpp
 new file mode 100644
-index 0000000..31d2094
+index 0000000..fd494f3
 --- /dev/null
 +++ b/include/xbox360ps5/saves_zip.hpp
-@@ -0,0 +1,301 @@
+@@ -0,0 +1,511 @@
 +// SPDX-License-Identifier: MIT
-+// Fix 205 (issue #31): download game saves as a .zip from the Web UI settings page,
-+// for all games or for one Title ID, using log_zip::Writer (one file in memory at a time).
++// Fix 205 (issue #31): download game saves as a .zip from the web settings page, for all
++// games or for one Title ID, from every save device: the internal folder and each drive that
++// storage::Scan offers (fix 27/50: <drive>/PS5X360Reloaded/saves). Each device gets its own
++// top-level folder in the archive ("internal/", "usb0/", "ext1/"), so a restore can tell them
++// apart.
 +//
-+// Layout under save_root (e.g. /data/homebrew/PPSA83600/saves):
-+//   <16-hex XUID>/<8-hex TitleID>/00000001/...  (saved games)
-+//   <16-hex XUID>/FFFE07D1/00010000/...         (profile / achievements)
-+//   local-players.txt                           (profile list metadata)
-+// Multi-GB non-save Xbox 360 content folders (00000002 DLC, 000B0000 Title Updates,
-+// 00007000 GOD, 000D0000 XBLA, etc.) and symlinks are explicitly excluded so a saves
-+// backup stays small, fast, and within the non-ZIP64 4 GiB limit.
++// Layout under each device's saves root:
++//   <16-hex XUID>/<8-hex TitleID>/00000001/...          saved games
++//   <16-hex XUID>/<8-hex TitleID>/00060000/...          original Xbox saved games
++//   <16-hex XUID>/FFFE07D1/00010000/...                 profiles (and achievements)
++//   <16-hex XUID>/<8-hex TitleID>/Headers/<type>/...    the headers of the above
++//   local-players.txt                                   the profile list
++// Only these content types are taken (an allow-list): DLC, title updates, installed and
++// on-demand games, arcade and XNA packages, themes, videos and the rest stay out.
++//
++// The archive is streamed with stored (uncompressed) entries: each file is read twice in
++// 64 KiB pieces (its CRC first, then its bytes), so memory stays bounded whatever its size.
++// What is left out (a file over the size limit, past the file or archive limit, unreadable,
++// or changed while it was read) is listed in skipped.txt at the archive's top.
 +// Header-only, no Xenia headers: tools/check-saves-zip.cpp builds and runs it directly.
 +#pragma once
 +
@@ -23,6 +32,7 @@ index 0000000..31d2094
 +#include <sys/stat.h>
 +
 +#include <algorithm>
++#include <array>
 +#include <cctype>
 +#include <cstdint>
 +#include <cstdio>
@@ -30,26 +40,54 @@ index 0000000..31d2094
 +#include <filesystem>
 +#include <fstream>
 +#include <functional>
-+#include <iterator>
 +#include <map>
 +#include <string>
 +#include <system_error>
++#include <utility>
 +#include <vector>
 +
 +namespace xbox360ps5::saves_zip {
 +
 +namespace fs = std::filesystem;
 +
-+inline constexpr uintmax_t kMaxSingleSaveBytes = 128u << 20;  // 128 MiB per file
-+inline constexpr uint64_t kMaxArchiveBytes = 0xE0000000ull;   // non-ZIP64 bound
-+inline constexpr size_t kMaxArchiveFiles = 60000;
++inline constexpr uintmax_t kMaxSingleSaveBytes = 512u << 20;  // 512 MiB per file
++inline constexpr uint64_t kMaxArchiveBytes = 0xE0000000ull;   // non-ZIP64 bound (3.5 GiB)
++inline constexpr size_t kMaxArchiveFiles = 60000;             // below the 65535 entries of EOCD
++inline constexpr size_t kChunkBytes = 64u << 10;
++inline constexpr size_t kMaxSkippedLines = 5000;
 +inline constexpr const char* kDashboardTitleId = "FFFE07D1";
++inline constexpr const char* kSkippedName = "skipped.txt";
++
++struct Limits {
++  uintmax_t max_file = kMaxSingleSaveBytes;
++  uint64_t max_archive = kMaxArchiveBytes;
++  size_t max_files = kMaxArchiveFiles;
++};
++
++// One save device: `folder` is its top-level folder in the archive (DeviceFolder), `root`
++// the folder its saves are in.
++struct Source {
++  std::string folder;
++  fs::path root;
++};
 +
 +struct SaveFile {
 +  fs::path host_path;
 +  std::string archive_path;  // Forward-slash relative path inside the ZIP.
++  std::string title_id;      // Uppercase 8-hex Title ID; empty for local-players.txt.
 +  uintmax_t size = 0;
 +  int64_t mtime = 0;
++};
++
++struct SkippedFile {
++  std::string archive_path;
++  uintmax_t size = 0;
++  std::string why;
++};
++
++struct Collection {
++  std::vector<SaveFile> files;
++  std::vector<SkippedFile> skipped;
 +};
 +
 +struct GameSaves {
@@ -65,6 +103,15 @@ index 0000000..31d2094
 +  uintmax_t total_bytes = 0;
 +  size_t profile_files = 0;
 +  uintmax_t profile_bytes = 0;
++  size_t skipped_files = 0;
++  uintmax_t skipped_bytes = 0;
++  size_t devices = 0;  // devices with at least one file in the backup
++};
++
++struct StreamResult {
++  size_t entries = 0;  // save files in the archive (skipped.txt not counted)
++  size_t skipped = 0;  // lines of skipped.txt
++  bool aborted = false;
 +};
 +
 +inline bool IsHexId(const std::string& s, size_t len) {
@@ -91,19 +138,25 @@ index 0000000..31d2094
 +  return ::stat(path.string().c_str(), &info) == 0 ? int64_t(info.st_mtime) : 0;
 +}
 +
-+// Excludes multi-GB non-save Xbox 360 content type directories under <XUID>/<TitleID>/.
-+inline bool IsExcludedContentType(const std::string& name) {
++// storage::Device::name: empty for the internal folder, else its mount ("usb0", "ext1").
++inline std::string DeviceFolder(const std::string& device_name) {
++  if (device_name.empty()) return "internal";
++  std::string out;
++  for (unsigned char c : device_name) out += std::isalnum(c) ? char(c) : '_';
++  return out;
++}
++
++// The content types a saves backup takes, directly inside <XUID>/<TitleID>/ (and inside its
++// Headers folder).
++inline bool IsSaveContentType(const std::string& name) {
 +  const std::string up = UpperHex(name);
-+  return up == "00000002" ||  // Marketplace / Installed DLC (e.g. GTA V Disc 1)
-+         up == "000B0000" ||  // Title Updates
-+         up == "00007000" ||  // Games on Demand
-+         up == "000D0000" ||  // XBLA / Arcade packages
-+         up == "00004000" ||  // Installed game
-+         up == "00005000" ||  // Xbox Original
-+         up == "00080000" ||  // Demo
-+         up == "00090000" ||  // Video
-+         up == "000A0000" ||  // Music
-+         up == "000C0000";    // Theme / Media
++  return up == "00000001" ||  // SavedGame
++         up == "00060000" ||  // XboxSavedGame (original Xbox titles)
++         up == "00010000";    // Profile (FFFE07D1/00010000)
++}
++
++inline bool IsHeadersFolder(const std::string& name) {
++  return UpperHex(name) == "HEADERS";
 +}
 +
 +inline bool SafeRelativeSegment(const std::string& seg) {
@@ -114,212 +167,380 @@ index 0000000..31d2094
 +  return true;
 +}
 +
++inline std::string MiB(uint64_t bytes) {
++  char text[32];
++  if (bytes < (1u << 20)) {
++    std::snprintf(text, sizeof(text), "%llu bytes", (unsigned long long)bytes);
++  } else {
++    std::snprintf(text, sizeof(text), "%llu MiB", (unsigned long long)(bytes >> 20));
++  }
++  return text;
++}
++
 +namespace detail {
 +
-+inline void CollectUnderTitle(const fs::path& dir, const std::string& rel_prefix,
-+                              int depth, std::vector<SaveFile>& out) {
-+  if (depth > 16 || out.size() >= kMaxArchiveFiles) return;
++inline void Walk(const fs::path& dir, const std::string& rel, const std::string& title,
++                 int depth, bool in_headers, const Limits& limits, Collection& out) {
++  if (depth > 16) return;
 +  std::error_code ec;
-+  for (fs::directory_iterator it(dir, ec), end; !ec && it != end;
-+       it.increment(ec)) {
++  for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
 +    std::error_code entry_ec;
-+    if (it->is_symlink(entry_ec) || entry_ec) continue;
++    if (it->is_symlink(entry_ec) || entry_ec) continue;  // never followed
 +    const std::string name = it->path().filename().string();
 +    if (!SafeRelativeSegment(name)) continue;
-+
++    const std::string path = rel + "/" + name;
 +    if (it->is_directory(entry_ec) && !entry_ec) {
-+      // At depth 0 (directly inside <XUID>/<TitleID>/), skip non-save content types.
-+      if (depth == 0 && IsExcludedContentType(name)) continue;
-+      CollectUnderTitle(it->path(), rel_prefix + "/" + name, depth + 1, out);
++      const bool type_level = depth == 0 || (depth == 1 && in_headers);
++      if (depth == 0 && IsHeadersFolder(name)) {
++        Walk(it->path(), path, title, depth + 1, true, limits, out);
++      } else if (!type_level || IsSaveContentType(name)) {
++        Walk(it->path(), path, title, depth + 1, in_headers, limits, out);
++      }
 +    } else if (it->is_regular_file(entry_ec) && !entry_ec) {
 +      std::error_code sz_ec;
 +      const uintmax_t sz = it->file_size(sz_ec);
-+      if (sz_ec || sz > kMaxSingleSaveBytes) continue;
-+      out.push_back(
-+          SaveFile{it->path(), rel_prefix + "/" + name, sz, ModifiedAt(it->path())});
++      if (sz_ec) {
++        out.skipped.push_back({path, 0, "its size could not be read"});
++      } else if (sz > limits.max_file) {
++        out.skipped.push_back({path, sz, "larger than " + MiB(limits.max_file)});
++      } else {
++        out.files.push_back(SaveFile{it->path(), path, title, sz, ModifiedAt(it->path())});
++      }
 +    }
 +  }
++}
++
++// The space an entry takes in the archive: local header, data, central directory record.
++inline uint64_t EntryCost(const std::string& name, uintmax_t size) {
++  return 30 + 46 + 2 * uint64_t(name.size()) + uint64_t(size);
 +}
 +
 +}  // namespace detail
 +
-+inline Inventory Scan(const fs::path& save_root) {
++// The files of a backup ("all" or one Title ID) from every source, in archive order, and
++// what is left out of it and why. The file and archive limits are applied here, in that
++// order, so the page's totals (Scan) and the archive agree.
++inline Collection Collect(const std::vector<Source>& sources, const std::string& scope,
++                          const Limits& limits = {}) {
++  Collection found;
++  if (!ValidScope(scope)) return found;
++  const bool all = scope == "all";
++  const std::string wanted = all ? std::string() : UpperHex(scope);
++  for (const Source& source : sources) {
++    std::error_code ec;
++    if (source.root.empty() || source.folder.empty() || !fs::is_directory(source.root, ec) || ec) {
++      continue;
++    }
++    const std::string prefix = source.folder;
++    if (all) {
++      std::error_code p_ec;
++      const fs::path players = source.root / "local-players.txt";
++      if (!fs::is_symlink(players, p_ec) && fs::is_regular_file(players, p_ec) && !p_ec) {
++        const uintmax_t sz = fs::file_size(players, p_ec);
++        if (!p_ec && sz <= limits.max_file) {
++          found.files.push_back(SaveFile{players, prefix + "/local-players.txt", std::string(), sz,
++                                         ModifiedAt(players)});
++        }
++      }
++    }
++    for (fs::directory_iterator profiles(source.root, ec), end; !ec && profiles != end;
++         profiles.increment(ec)) {
++      std::error_code p_ec;
++      if (profiles->is_symlink(p_ec) || !profiles->is_directory(p_ec) || p_ec) continue;
++      const std::string xuid = profiles->path().filename().string();
++      if (!IsHexId(xuid, 16)) continue;
++      for (fs::directory_iterator titles(profiles->path(), p_ec), tend; !p_ec && titles != tend;
++           titles.increment(p_ec)) {
++        std::error_code t_ec;
++        if (titles->is_symlink(t_ec) || !titles->is_directory(t_ec) || t_ec) continue;
++        const std::string raw_id = titles->path().filename().string();
++        if (!IsHexId(raw_id, 8)) continue;
++        const std::string id = UpperHex(raw_id);
++        if (!all && id != wanted) continue;
++        detail::Walk(titles->path(), prefix + "/" + xuid + "/" + raw_id, id, 0, false, limits,
++                     found);
++      }
++    }
++  }
++  std::sort(found.files.begin(), found.files.end(), [](const SaveFile& a, const SaveFile& b) {
++    return a.archive_path < b.archive_path;
++  });
++  std::vector<SaveFile> kept;
++  kept.reserve(found.files.size());
++  uint64_t used = 0;
++  for (auto& f : found.files) {
++    const uint64_t cost = detail::EntryCost(f.archive_path, f.size);
++    if (kept.size() >= limits.max_files) {
++      found.skipped.push_back({f.archive_path, f.size,
++                               "past the archive's limit of " + std::to_string(limits.max_files) +
++                                   " files"});
++    } else if (used + cost > limits.max_archive) {
++      found.skipped.push_back(
++          {f.archive_path, f.size, "past the archive's limit of " + MiB(limits.max_archive)});
++    } else {
++      used += cost;
++      kept.push_back(std::move(f));
++    }
++  }
++  found.files = std::move(kept);
++  std::sort(found.skipped.begin(), found.skipped.end(),
++            [](const SkippedFile& a, const SkippedFile& b) { return a.archive_path < b.archive_path; });
++  return found;
++}
++
++// What the page lists: the "all" backup's files per game, the profiles, what it leaves out.
++inline Inventory Scan(const std::vector<Source>& sources, const Limits& limits = {}) {
 +  Inventory inv;
-+  if (save_root.empty()) return inv;
-+  std::error_code ec;
-+  if (!fs::is_directory(save_root, ec) || ec) return inv;
-+
-+  // Root-level profile registry file.
-+  {
-+    std::error_code p_ec;
-+    const fs::path players = save_root / "local-players.txt";
-+    if (!fs::is_symlink(players, p_ec) && fs::is_regular_file(players, p_ec) && !p_ec) {
-+      const uintmax_t sz = fs::file_size(players, p_ec);
-+      if (!p_ec && sz <= kMaxSingleSaveBytes) {
-+        inv.profile_files += 1;
-+        inv.profile_bytes += sz;
-+        inv.total_files += 1;
-+        inv.total_bytes += sz;
-+      }
-+    }
-+  }
-+
++  const Collection all = Collect(sources, "all", limits);
 +  std::map<std::string, GameSaves> by_title;
-+  for (fs::directory_iterator profiles(save_root, ec), end; !ec && profiles != end;
-+       profiles.increment(ec)) {
-+    std::error_code p_ec;
-+    if (profiles->is_symlink(p_ec) || !profiles->is_directory(p_ec) || p_ec) continue;
-+    const std::string xuid = profiles->path().filename().string();
-+    if (!IsHexId(xuid, 16)) continue;
-+
-+    for (fs::directory_iterator titles(profiles->path(), p_ec), tend;
-+         !p_ec && titles != tend; titles.increment(p_ec)) {
-+      std::error_code t_ec;
-+      if (titles->is_symlink(t_ec) || !titles->is_directory(t_ec) || t_ec) continue;
-+      const std::string raw_id = titles->path().filename().string();
-+      if (!IsHexId(raw_id, 8)) continue;
-+      const std::string id = UpperHex(raw_id);
-+
-+      std::vector<SaveFile> found;
-+      detail::CollectUnderTitle(titles->path(), xuid + "/" + raw_id, 0, found);
-+      if (found.empty()) continue;
-+
-+      uintmax_t title_bytes = 0;
-+      int64_t newest = 0;
-+      for (const auto& f : found) {
-+        title_bytes += f.size;
-+        if (f.mtime > newest) newest = f.mtime;
-+      }
-+      inv.total_files += found.size();
-+      inv.total_bytes += title_bytes;
-+
-+      if (id == kDashboardTitleId) {
-+        inv.profile_files += found.size();
-+        inv.profile_bytes += title_bytes;
-+      } else {
-+        auto& g = by_title[id];
-+        g.title_id = id;
-+        g.files += found.size();
-+        g.bytes += title_bytes;
-+        if (newest > g.newest_mtime) g.newest_mtime = newest;
-+      }
++  std::vector<std::string> devices;
++  for (const auto& f : all.files) {
++    inv.total_files += 1;
++    inv.total_bytes += f.size;
++    const std::string device = f.archive_path.substr(0, f.archive_path.find('/'));
++    if (std::find(devices.begin(), devices.end(), device) == devices.end()) devices.push_back(device);
++    if (f.title_id.empty() || f.title_id == kDashboardTitleId) {
++      inv.profile_files += 1;
++      inv.profile_bytes += f.size;
++      continue;
 +    }
++    auto& g = by_title[f.title_id];
++    g.title_id = f.title_id;
++    g.files += 1;
++    g.bytes += f.size;
++    if (f.mtime > g.newest_mtime) g.newest_mtime = f.mtime;
 +  }
-+
++  inv.devices = devices.size();
++  for (const auto& s : all.skipped) {
++    inv.skipped_files += 1;
++    inv.skipped_bytes += s.size;
++  }
 +  inv.games.reserve(by_title.size());
 +  for (auto& kv : by_title) inv.games.push_back(std::move(kv.second));
-+  std::sort(inv.games.begin(), inv.games.end(),
-+            [](const GameSaves& a, const GameSaves& b) {
-+              if (a.newest_mtime != b.newest_mtime) {
-+                return a.newest_mtime > b.newest_mtime;
-+              }
-+              return a.title_id < b.title_id;
-+            });
++  std::sort(inv.games.begin(), inv.games.end(), [](const GameSaves& a, const GameSaves& b) {
++    if (a.newest_mtime != b.newest_mtime) return a.newest_mtime > b.newest_mtime;
++    return a.title_id < b.title_id;
++  });
 +  return inv;
 +}
 +
-+inline std::vector<SaveFile> CollectFiles(const fs::path& save_root,
-+                                          const std::string& scope) {
-+  std::vector<SaveFile> files;
-+  if (save_root.empty() || !ValidScope(scope)) return files;
-+  std::error_code ec;
-+  if (!fs::is_directory(save_root, ec) || ec) return files;
-+
-+  const bool all = scope == "all";
-+  const std::string wanted = all ? std::string() : UpperHex(scope);
-+
-+  if (all) {
-+    std::error_code p_ec;
-+    const fs::path players = save_root / "local-players.txt";
-+    if (!fs::is_symlink(players, p_ec) && fs::is_regular_file(players, p_ec) && !p_ec) {
-+      const uintmax_t sz = fs::file_size(players, p_ec);
-+      if (!p_ec && sz <= kMaxSingleSaveBytes) {
-+        files.push_back(SaveFile{players, "local-players.txt", sz, ModifiedAt(players)});
-+      }
-+    }
-+  }
-+
-+  for (fs::directory_iterator profiles(save_root, ec), end; !ec && profiles != end;
-+       profiles.increment(ec)) {
-+    std::error_code p_ec;
-+    if (profiles->is_symlink(p_ec) || !profiles->is_directory(p_ec) || p_ec) continue;
-+    const std::string xuid = profiles->path().filename().string();
-+    if (!IsHexId(xuid, 16)) continue;
-+
-+    for (fs::directory_iterator titles(profiles->path(), p_ec), tend;
-+         !p_ec && titles != tend; titles.increment(p_ec)) {
-+      std::error_code t_ec;
-+      if (titles->is_symlink(t_ec) || !titles->is_directory(t_ec) || t_ec) continue;
-+      const std::string raw_id = titles->path().filename().string();
-+      if (!IsHexId(raw_id, 8)) continue;
-+      if (!all && UpperHex(raw_id) != wanted) continue;
-+      detail::CollectUnderTitle(titles->path(), xuid + "/" + raw_id, 0, files);
-+    }
-+  }
-+
-+  std::sort(files.begin(), files.end(), [](const SaveFile& a, const SaveFile& b) {
-+    return a.archive_path < b.archive_path;
-+  });
-+  return files;
-+}
-+
-+inline std::string ArchiveFilename(const std::string& product,
-+                                   const std::string& scope, std::time_t now) {
++inline std::string ArchiveFilename(const std::string& product, const std::string& scope,
++                                   std::time_t now) {
 +  std::tm utc{};
 +  char stamp[32] = "00000000-000000";
 +  if (log_zip::UtcTime(now, &utc)) {
-+    std::snprintf(stamp, sizeof(stamp), "%04d%02d%02d-%02d%02d%02d",
-+                  utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday, utc.tm_hour,
-+                  utc.tm_min, utc.tm_sec);
++    std::snprintf(stamp, sizeof(stamp), "%04d%02d%02d-%02d%02d%02d", utc.tm_year + 1900,
++                  utc.tm_mon + 1, utc.tm_mday, utc.tm_hour, utc.tm_min, utc.tm_sec);
 +  }
 +  const std::string tag = scope == "all" ? "all" : UpperHex(scope);
 +  return product + "-saves-" + tag + "-" + stamp + ".zip";
 +}
 +
-+inline bool StreamZip(const fs::path& save_root, const std::string& scope,
-+                      std::function<bool(const std::string&)> sink,
-+                      size_t* out_count = nullptr) {
-+  const auto files = CollectFiles(save_root, scope);
-+  if (out_count) *out_count = 0;
-+  if (files.empty()) return false;
++inline uint32_t CrcUpdate(uint32_t crc, const char* data, size_t size) {
++  static const std::array<uint32_t, 256> table = [] {
++    std::array<uint32_t, 256> made{};
++    for (uint32_t n = 0; n < 256; ++n) {
++      uint32_t c = n;
++      for (int bit = 0; bit < 8; ++bit) c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
++      made[n] = c;
++    }
++    return made;
++  }();
++  for (size_t i = 0; i < size; ++i) {
++    crc = table[(crc ^ static_cast<unsigned char>(data[i])) & 0xFF] ^ (crc >> 8);
++  }
++  return crc;
++}
 +
-+  log_zip::Writer zip(std::move(sink));
-+  uint64_t total_raw = 0;
-+  for (const auto& f : files) {
-+    if (f.size > kMaxSingleSaveBytes || total_raw + f.size > kMaxArchiveBytes) {
++// A ZIP archive of stored entries (no 64-bit extension) given to `sink` piece by piece;
++// an entry's data goes out as it is read. Every call returns false once the sink refused.
++class StoredWriter {
++ public:
++  explicit StoredWriter(std::function<bool(const std::string&)> sink) : sink_(std::move(sink)) {}
++  bool Begin(const std::string& name, uint32_t crc, uint32_t size, std::time_t modified) {
++    if (!ok_) return false;
++    Entry entry{name, crc, size, uint32_t(offset_), 0, 0x21};
++    std::tm changed{};
++    if (modified > 0 && log_zip::UtcTime(modified, &changed) && changed.tm_year >= 80) {
++      entry.time = uint16_t(changed.tm_hour << 11 | changed.tm_min << 5 | changed.tm_sec / 2);
++      entry.date = uint16_t((changed.tm_year - 80) << 9 | (changed.tm_mon + 1) << 5 | changed.tm_mday);
++    }
++    std::string local;
++    Le(local, 0x04034B50, 4); Le(local, 10, 2); Le(local, 0x0800, 2); Le(local, 0, 2);
++    Le(local, entry.time, 2); Le(local, entry.date, 2); Le(local, crc, 4); Le(local, size, 4);
++    Le(local, size, 4); Le(local, uint32_t(name.size()), 2); Le(local, 0, 2);
++    local += name;
++    entries_.push_back(std::move(entry));
++    return Put(local);
++  }
++  bool Data(const std::string& piece) { return Put(piece); }
++  bool AddText(const std::string& name, const std::string& text, std::time_t modified) {
++    return Begin(name, ~CrcUpdate(0xFFFFFFFFu, text.data(), text.size()), uint32_t(text.size()),
++                 modified) &&
++           Data(text);
++  }
++  // The central directory and its end.
++  bool Finish() {
++    if (!ok_) return false;
++    std::string directory;
++    for (const Entry& entry : entries_) {
++      Le(directory, 0x02014B50, 4); Le(directory, 10, 2); Le(directory, 10, 2); Le(directory, 0x0800, 2);
++      Le(directory, 0, 2); Le(directory, entry.time, 2); Le(directory, entry.date, 2); Le(directory, entry.crc, 4);
++      Le(directory, entry.size, 4); Le(directory, entry.size, 4); Le(directory, uint32_t(entry.name.size()), 2);
++      Le(directory, 0, 2); Le(directory, 0, 2); Le(directory, 0, 2); Le(directory, 0, 2); Le(directory, 0, 4);
++      Le(directory, entry.offset, 4);
++      directory += entry.name;
++    }
++    const uint32_t directory_size = uint32_t(directory.size());
++    Le(directory, 0x06054B50, 4); Le(directory, 0, 2); Le(directory, 0, 2); Le(directory, uint32_t(entries_.size()), 2);
++    Le(directory, uint32_t(entries_.size()), 2); Le(directory, directory_size, 4); Le(directory, uint32_t(offset_), 4); Le(directory, 0, 2);
++    return Put(directory);
++  }
++  uint64_t Offset() const { return offset_; }
++  size_t Count() const { return entries_.size(); }
++
++ private:
++  struct Entry { std::string name; uint32_t crc, size, offset; uint16_t time, date; };
++  static void Le(std::string& out, uint32_t value, int bytes) { for (int n = 0; n < bytes; ++n) out += char(value >> (8 * n)); }
++  bool Put(const std::string& piece) {
++    if (!ok_) return false;
++    ok_ = sink_(piece);
++    offset_ += piece.size();
++    return ok_;
++  }
++  std::function<bool(const std::string&)> sink_;
++  std::vector<Entry> entries_;
++  uint64_t offset_ = 0;
++  bool ok_ = true;
++};
++
++// A file's CRC and size, read in pieces. False when it cannot be read.
++inline bool FileCrc(const fs::path& path, uint32_t* crc, uintmax_t* size) {
++  std::ifstream in(path, std::ios::binary);
++  if (!in) return false;
++  std::string buffer(kChunkBytes, '\0');
++  uint32_t c = 0xFFFFFFFFu;
++  uintmax_t total = 0;
++  while (in) {
++    in.read(buffer.data(), std::streamsize(buffer.size()));
++    const std::streamsize got = in.gcount();
++    if (got <= 0) break;
++    c = CrcUpdate(c, buffer.data(), size_t(got));
++    total += uintmax_t(got);
++  }
++  if (in.bad()) return false;
++  *crc = ~c;
++  *size = total;
++  return true;
++}
++
++inline std::string SkippedText(const std::vector<SkippedFile>& skipped) {
++  std::string text =
++      "These files were left out of this saves backup (path, size in bytes, why):\n";
++  size_t lines = 0;
++  for (const auto& s : skipped) {
++    if (lines++ == kMaxSkippedLines) {
++      text += "... and " + std::to_string(skipped.size() - kMaxSkippedLines) + " more\n";
++      break;
++    }
++    text += s.archive_path + "\t" + std::to_string(s.size) + "\t" + s.why + "\n";
++  }
++  return text;
++}
++
++// Streams the backup to `sink`. `keep_going` is asked before each file (the web server stops
++// when a game starts); false from it ends the archive early (aborted). Returns true when an
++// archive with at least one save file was finished.
++inline bool StreamZip(const std::vector<Source>& sources, const std::string& scope,
++                      std::function<bool(const std::string&)> sink, StreamResult* result = nullptr,
++                      const Limits& limits = {}, std::function<bool()> keep_going = {}) {
++  StreamResult local;
++  StreamResult& r = result ? *result : local;
++  r = StreamResult{};
++  Collection c = Collect(sources, scope, limits);
++  if (c.files.empty()) return false;
++  StoredWriter zip(std::move(sink));
++  std::string buffer(kChunkBytes, '\0');
++  for (const auto& f : c.files) {
++    if (keep_going && !keep_going()) {
++      r.aborted = true;
++      return false;
++    }
++    uint32_t crc = 0;
++    uintmax_t size = 0;
++    if (!FileCrc(f.host_path, &crc, &size)) {
++      c.skipped.push_back({f.archive_path, f.size, "it could not be read"});
++      continue;
++    }
++    if (size > limits.max_file) {
++      c.skipped.push_back({f.archive_path, size, "larger than " + MiB(limits.max_file)});
++      continue;
++    }
++    if (zip.Offset() + detail::EntryCost(f.archive_path, size) > limits.max_archive) {
++      c.skipped.push_back(
++          {f.archive_path, size, "past the archive's limit of " + MiB(limits.max_archive)});
 +      continue;
 +    }
 +    std::ifstream in(f.host_path, std::ios::binary);
-+    if (!in) continue;
-+    std::string data((std::istreambuf_iterator<char>(in)),
-+                     std::istreambuf_iterator<char>());
-+    if (data.size() > kMaxSingleSaveBytes) continue;
-+    total_raw += data.size();
-+    if (!zip.Add(f.archive_path, std::move(data), std::time_t(f.mtime))) {
-+      return false;
++    if (!in) {
++      c.skipped.push_back({f.archive_path, size, "it could not be read"});
++      continue;
++    }
++    if (!zip.Begin(f.archive_path, crc, uint32_t(size), std::time_t(f.mtime))) return false;
++    uint32_t again = 0xFFFFFFFFu;
++    uintmax_t sent = 0;
++    while (sent < size) {
++      const size_t want = size_t(std::min<uintmax_t>(buffer.size(), size - sent));
++      in.read(buffer.data(), std::streamsize(want));
++      size_t got = in ? want : size_t(std::max<std::streamsize>(in.gcount(), 0));
++      if (got < want) std::fill(buffer.begin() + std::ptrdiff_t(got), buffer.begin() + std::ptrdiff_t(want), '\0');
++      again = CrcUpdate(again, buffer.data(), want);
++      if (!zip.Data(want == buffer.size() ? buffer : buffer.substr(0, want))) return false;
++      sent += want;
++      if (got < want) in.clear();
++    }
++    ++r.entries;
++    if (~again != crc) {
++      c.skipped.push_back({f.archive_path, size,
++                           "it changed while it was read: its copy in this archive is damaged"});
 +    }
 +  }
-+  if (!zip.Finish()) return false;
-+  if (out_count) *out_count = zip.Count();
-+  return zip.Count() > 0;
++  if (r.entries == 0) return false;
++  r.skipped = c.skipped.size();
++  if (!c.skipped.empty() &&
++      !zip.AddText(kSkippedName, SkippedText(c.skipped), std::time(nullptr))) {
++    return false;
++  }
++  return zip.Finish();
 +}
 +
 +}  // namespace xbox360ps5::saves_zip
 diff --git a/include/xbox360ps5/web_settings.hpp b/include/xbox360ps5/web_settings.hpp
-index bcfaae7..e35b534 100644
+index bcfaae7..d8671ac 100644
 --- a/include/xbox360ps5/web_settings.hpp
 +++ b/include/xbox360ps5/web_settings.hpp
-@@ -21,6 +21,8 @@ struct WebChange {
+@@ -9,6 +9,8 @@
+ // carry the key shown on the television (it is in the QR code's address), so
+ // another device on the network cannot change options or read logs unasked.
+ #pragma once
++#include <functional>  // fix 205
++#include <utility>  // fix 205
+ #include <filesystem>
+ #include <string>
+ #include <vector>
+@@ -21,6 +23,10 @@ struct WebChange {
  // Starts the server on the first free port from 8360 on. `logs`: the folder
  // whose .log and .txt files the page lists and serves.
  bool StartWebSettings(const std::filesystem::path& logs);
-+// Fix 205 (issue #31): sets the active saves root served by /api/saves and /saves.zip.
-+void SetWebSaveRoot(const std::filesystem::path& saves);
++// Fix 205 (issue #31): the save devices /api/saves and /saves.zip back up, asked for at each
++// request: (storage::Device::name, its saves root) pairs, "" naming the internal folder.
++void SetWebSaveDevices(
++    std::function<std::vector<std::pair<std::string, std::filesystem::path>>()> devices);
  // "http://<this console>:<port>/?k=<key>", or empty when it is not running.
  std::string WebSettingsAddress();
  // The same without the key, and the key by itself, for showing on screen.
 diff --git a/platform/ps5/web_settings.cpp b/platform/ps5/web_settings.cpp
-index 1bc61cb..86d9022 100644
+index 1bc61cb..327afe7 100644
 --- a/platform/ps5/web_settings.cpp
 +++ b/platform/ps5/web_settings.cpp
 @@ -3,6 +3,7 @@
@@ -330,15 +551,16 @@ index 1bc61cb..86d9022 100644
  #include "xbox360ps5/bug_report.hpp"  // fix 93: the newest bug report archive
  #include "phone_camera.hpp"
  #include "phone_camera_console.hpp"
-@@ -34,6 +35,7 @@ std::mutex mutex;
+@@ -34,6 +35,8 @@ std::mutex mutex;
  std::string state = "{}";
  std::vector<WebChange> changes;
  fs::path log_folder;
-+fs::path save_folder;  // fix 205: active saves root (protected by mutex)
++// Fix 205: lists the save devices (main's storage::Scan); empty until main sets it.
++std::function<std::vector<std::pair<std::string, fs::path>>()> save_devices;
  std::string key, address;
  // Fix 46: the official PS5X360's key, which its Kinect tracker sends (web_key.hpp); read once.
  std::string official_key;
-@@ -91,10 +93,11 @@ function render(){
+@@ -91,10 +94,11 @@ function render(){
    $('scope').innerHTML='<option value="">'+t.all+'</option>'+games.map(g=>'<option value="'+g.id+'">'+esc(g.name)+' ['+g.id+']</option>').join('');
    $('scope').value=scope;
    const cameraPT=(navigator.language||'en').toLowerCase().startsWith('pt');
@@ -352,91 +574,137 @@ index 1bc61cb..86d9022 100644
      $('list').innerHTML='<div class="option"><b>'+(cameraPT?'Câmera do celular':'Phone camera')+'</b><p>'+(cameraPT?'Use a câmera deste celular como sensor Kinect, direto pelo PS5. Na primeira vez, o celular instala o certificado do PS5.':'Use this phone\'s camera as the Kinect sensor, straight from the PS5. The first time, the phone installs the PS5 certificate.')+'</p><p><a id="cameraLink" style="color:#35d07f"></a></p></div>';
      const link=$('cameraLink');link.textContent=cameraPT?'Usar câmera do celular':'Use phone camera';link.href='/camera?k='+encodeURIComponent(key);return;
    }
-@@ -115,6 +118,15 @@ async function logs(){
+@@ -115,6 +119,17 @@ async function logs(){
      r.games.map(g=>zip(g.id,'',g.name,g.count,g.size)).join('')+'</div><h3>'+esc(t.files)+'</h3><div class="logs">'+
      r.files.map(l=>'<a href="/logs/'+encodeURIComponent(l.name)+'?k='+key+'" download>'+esc(l.name)+'<span>'+size(l.size)+'</span></a>').join('')+'</div>';
  }
 +async function saves(){
 +  const t=state.text,r=await api('/api/saves'),size=b=>b>=1048576?(b/1048576).toFixed(1)+' MB':Math.ceil(b/1024)+' KB';
++  if(r.busy){$('list').innerHTML='<div class="option"><p>'+esc(t.savesBusy||'Close the game first: saves can be backed up from the menu.')+'</p></div>';return;}
 +  if(!r.count){$('list').innerHTML='<div class="option"><p>'+esc(t.noSaves||'No game data found.')+'</p></div>';return;}
 +  const known=new Map((state.games||[]).map(g=>[String(g.id).toUpperCase(),g.name]));
 +  const zip=(game,cls,name,count,bytes)=>'<a class="'+cls+'" href="/saves.zip?k='+key+'&game='+game+'" download>'+esc(name)+'<span>'+count+' · '+size(bytes)+'</span></a>';
 +  const rows=(r.games||[]).map(g=>{const id=String(g.id).toUpperCase();const label=known.has(id)?known.get(id)+' ['+id+']':id;return zip(id,'',label,g.count,g.size);}).join('');
 +  $('list').innerHTML='<div class="zip">'+zip('all','all',t.savesZipAll||'Download all saves (.zip)',r.count,r.size)+
++    (r.skipped?'<p>'+esc(t.savesSkipped||'Left out of the backup (listed in skipped.txt in the archive)')+': '+r.skipped+' · '+size(r.skippedSize||0)+'</p>':'')+
 +    (rows?'<h3>'+esc(t.savesZipGame||'Download one game\'s saves (.zip)')+'</h3>'+rows:'')+'</div>';
 +}
  function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
  $('tabs').onclick=e=>{if(e.target.dataset.tab!==undefined){tab=+e.target.dataset.tab;render();}};
  $('scope').onchange=e=>{scope=e.target.value;render();};
-@@ -296,6 +308,27 @@ void SendBugReport(int client) {
+@@ -296,6 +311,52 @@ void SendBugReport(int client) {
    const std::string disposition = "Content-Disposition: attachment; filename=\"" + report.filename().string() + "\"\r\n";
    Send(client, "200 OK", "application/zip", data, disposition.c_str());
  }
-+// Fix 205 (issue #31): streams a ZIP backup of all saves or one game's saves (saves_zip.hpp).
-+fs::path ActiveSaveFolder() {
-+  std::lock_guard<std::mutex> lock(mutex);
-+  if (!save_folder.empty()) return save_folder;
-+  return log_folder.empty() ? fs::path{} : log_folder.parent_path() / "saves";
++// Fix 205 (issue #31): streams a ZIP backup of all saves or one game's saves (saves_zip.hpp)
++// from every save device, each in its own folder of the archive. The page server has one
++// thread, so a backup is refused while a game runs (the Kinect tracker's /api/motion requests
++// must not wait behind it, and a game may be writing its saves) and stops when one starts.
++// False (and nothing served) until main has set the devices.
++bool SaveSources(std::vector<saves_zip::Source>* sources) {
++  decltype(save_devices) list;
++  {
++    std::lock_guard<std::mutex> lock(mutex);
++    list = save_devices;
++  }
++  if (!list) return false;
++  try {
++    for (const auto& [name, root] : list()) {
++      sources->push_back({saves_zip::DeviceFolder(name), root});
++    }
++  } catch (...) {
++    sources->clear();
++  }
++  return true;
 +}
 +void SendSavesZip(int client, const std::string& game) {
-+  const fs::path root = ActiveSaveFolder();
-+  const auto files = saves_zip::CollectFiles(root, game);
-+  if (files.empty()) {
-+    Send(client, "404 Not Found", "text/plain", "no saves found");
++  std::vector<saves_zip::Source> sources;
++  if (!SaveSources(&sources)) {
++    Send(client, "503 Service Unavailable", "text/plain", "starting");
 +    return;
 +  }
-+  timeval limit{30, 0};
-+  setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof(limit));
-+  const std::string filename = saves_zip::ArchiveFilename(XBOX360PS5_PRODUCT_NAME, game, std::time(nullptr));
-+  const std::string head = "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Disposition: attachment; filename=\"" +
-+      filename + "\"\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
-+  if (!SendAll(client, head)) return;
-+  saves_zip::StreamZip(root, game, [client](const std::string& piece) { return SendAll(client, piece); });
++  try {
++    const auto found = saves_zip::Collect(sources, game);
++    if (found.files.empty()) {
++      Send(client, "404 Not Found", "text/plain", "no saves found");
++      return;
++    }
++    timeval limit{30, 0};
++    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof(limit));
++    const std::string filename = saves_zip::ArchiveFilename(XBOX360PS5_PRODUCT_NAME, game, std::time(nullptr));
++    const std::string head = "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Disposition: attachment; filename=\"" +
++        filename + "\"\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n";
++    if (!SendAll(client, head)) return;
++    saves_zip::StreamResult result;
++    saves_zip::StreamZip(sources, game, [client](const std::string& piece) { return SendAll(client, piece); },
++                         &result, saves_zip::Limits{}, [] { return !motion::game_running.load(); });
++  } catch (...) {
++    // Out of memory or a filesystem error: the connection closes and the archive is cut short.
++  }
 +}
  // Fix 147c: the page that takes the Harmonix music keys (harmonix_keys.hpp). Only keys whose
  // SHA-256 matches a built-in fingerprint are kept; the texts come translated in __KEYS_BOOT__.
  const char kKeysPage[] = R"HTML(<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-@@ -508,6 +541,24 @@ void Answer(int client) {
+@@ -508,6 +569,43 @@ void Answer(int client) {
      SendLogsZip(client, game);
    } else if (target == "/bug-report.zip" && method == "GET") {
      SendBugReport(client);  // fix 93
 +  } else if (target == "/api/saves" && method == "GET") {
 +    // Fix 205 (issue #31): list per-game save counts and sizes for the settings page.
-+    const auto inv = saves_zip::Scan(ActiveSaveFolder());
-+    std::string json = "{\"count\":" + std::to_string(inv.total_files) + ",\"size\":" + std::to_string(inv.total_bytes) +
-+                       ",\"profileCount\":" + std::to_string(inv.profile_files) +
-+                       ",\"profileSize\":" + std::to_string(inv.profile_bytes) + ",\"games\":[";
-+    for (size_t n = 0; n < inv.games.size() && n < 400; ++n) {
-+      json += std::string(n ? "," : "") + "{\"id\":\"" + inv.games[n].title_id + "\",\"count\":" +
-+              std::to_string(inv.games[n].files) + ",\"size\":" + std::to_string(inv.games[n].bytes) + "}";
++    std::vector<saves_zip::Source> sources;
++    if (motion::game_running.load()) {
++      Send(client, "200 OK", "application/json; charset=utf-8", "{\"busy\":true}");
++    } else if (!SaveSources(&sources)) {
++      Send(client, "503 Service Unavailable", "application/json; charset=utf-8", "{\"starting\":true}");
++    } else {
++      saves_zip::Inventory inv;
++      try {
++        inv = saves_zip::Scan(sources);
++      } catch (...) {
++        inv = saves_zip::Inventory{};
++      }
++      std::string json = "{\"count\":" + std::to_string(inv.total_files) + ",\"size\":" + std::to_string(inv.total_bytes) +
++                         ",\"profileCount\":" + std::to_string(inv.profile_files) +
++                         ",\"profileSize\":" + std::to_string(inv.profile_bytes) +
++                         ",\"skipped\":" + std::to_string(inv.skipped_files) +
++                         ",\"skippedSize\":" + std::to_string(inv.skipped_bytes) +
++                         ",\"devices\":" + std::to_string(inv.devices) + ",\"games\":[";
++      for (size_t n = 0; n < inv.games.size() && n < 400; ++n) {
++        json += std::string(n ? "," : "") + "{\"id\":\"" + inv.games[n].title_id + "\",\"count\":" +
++                std::to_string(inv.games[n].files) + ",\"size\":" + std::to_string(inv.games[n].bytes) + "}";
++      }
++      Send(client, "200 OK", "application/json; charset=utf-8", json + "]}");
 +    }
-+    Send(client, "200 OK", "application/json; charset=utf-8", json + "]}");
 +  } else if (target == "/saves.zip" && method == "GET") {
 +    const std::string game = Parameter(query, "game");
 +    if (!saves_zip::ValidScope(game)) {
 +      Send(client, "400 Bad Request", "text/plain", "which game");
 +      return;
 +    }
++    if (motion::game_running.load()) {
++      Send(client, "409 Conflict", "text/plain", "close the game first: saves can be backed up from the menu");
++      return;
++    }
 +    SendSavesZip(client, game);
    } else if (!target.compare(0, 6, "/logs/") && method == "GET") {
      const std::string name = Unescaped(target.substr(6));
      std::ifstream file(log_folder / name, std::ios::binary);
-@@ -617,6 +668,10 @@ std::string WebSettingsAddress() {
+@@ -617,6 +715,10 @@ std::string WebSettingsAddress() {
    return plain.empty() ? plain : plain + "?k=" + key;
  }
  std::string WebSettingsKey() { return listener < 0 ? std::string() : key; }
-+void SetWebSaveRoot(const fs::path& saves) {
++void SetWebSaveDevices(std::function<std::vector<std::pair<std::string, fs::path>>()> devices) {
 +  std::lock_guard<std::mutex> lock(mutex);
-+  save_folder = saves;
++  save_devices = std::move(devices);
 +}
  void PublishWebState(std::string json) {
    std::lock_guard<std::mutex> lock(mutex);
    state = std::move(json);
 diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
-index 1475206..97ef4bc 100644
+index 1475206..043e819 100644
 --- a/src/canary_game_main.cpp
 +++ b/src/canary_game_main.cpp
-@@ -1500,6 +1500,10 @@ std::string WebState(const xbox360ps5::Settings& global, std::vector<std::pair<s
+@@ -1500,6 +1500,12 @@ std::string WebState(const xbox360ps5::Settings& global, std::vector<std::pair<s
            ",\"zipAll\":" + JsonText(Tr("Download every log (.zip)")) +
            ",\"report\":" + JsonText(Tr("Bug report files (.zip)")) +  // fix 93
            ",\"zipGame\":" + JsonText(Tr("Download one game's logs (.zip)")) +
@@ -444,14 +712,28 @@ index 1475206..97ef4bc 100644
 +          ",\"noSaves\":" + JsonText(Tr("No game data found.")) +
 +          ",\"savesZipAll\":" + JsonText(Tr("Download all saves (.zip)")) +
 +          ",\"savesZipGame\":" + JsonText(Tr("Download one game's saves (.zip)")) +
++          ",\"savesBusy\":" + JsonText(Tr("Close the game first: saves can be backed up from the menu.")) +
++          ",\"savesSkipped\":" + JsonText(Tr("Left out of the backup (listed in skipped.txt in the archive)")) +
            ",\"files\":" + JsonText(Tr("Latest files, one by one")) +
            ",\"none\":" + JsonText(Tr("No option on this page can be set for one game.")) + ",\"live\":" + JsonText(Tr("applies at once")) +
            ",\"launch\":" + JsonText(Tr("applies when a game starts")) + ",\"start\":" + JsonText(Tr("applies after the emulator restarts")) + "}}";
-@@ -3255,6 +3259,7 @@ int main(int argc, char** argv) {
+@@ -3255,6 +3261,19 @@ int main(int argc, char** argv) {
      XELOGW("Saves: {}; {}", saves.root.string(), saves.notice);
      BootTiming("saves ready");  // fix 93f
      launcher.SetSaveRoot(saves.root);
-+    xbox360ps5::SetWebSaveRoot(saves.root);  // fix 205: /api/saves and /saves.zip
++    // Fix 205: /api/saves and /saves.zip back up every save device, as DlcRoots (fix 109) lists them.
++    xbox360ps5::SetWebSaveDevices([internal = saves.root] {
++      std::vector<std::pair<std::string, std::filesystem::path>> devices;
++      try {
++        xe::kernel::xam::storage::PosixFs posix;
++        for (const auto& device : xe::kernel::xam::storage::Scan(posix, internal, "/mnt"))
++          devices.emplace_back(device.name, device.root);
++      } catch (...) {
++        devices.clear();
++      }
++      if (devices.empty()) devices.emplace_back(std::string(), internal);
++      return devices;
++    });
      auto core_cache = bulk / (bulk == storage ? "cache" : "core");
      if (started.renderer == int(xbox360ps5::Renderer::kOpenGL))
        core_cache /= "opengl";
