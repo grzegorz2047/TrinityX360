@@ -253,6 +253,7 @@ checks=(
   check-reader-wait.cpp            # fix 157
   check-readback-deliver-preset.cpp  # fix 184
   check-jit-thunk-align.cpp        # fix 200
+  check-saves-zip.cpp              # fix 205
   check-web-upload.cpp             # fix 212
 )
 declare -A arguments=(
@@ -294,6 +295,7 @@ declare -A arguments=(
   [check-dlc-remove.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-kinect-camera-picture.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-avatar-skeleton.cpp]="$repo/tools/source-1.0.2/english/lang"
+  [check-saves-zip.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-web-upload.cpp]="$repo/tools/source-1.0.2/english/lang"
 )
 # The fix each of these checks belongs to: when a test build leaves that fix out
@@ -476,6 +478,7 @@ declare -A fix_of=(
   [check-reader-wait.cpp]=157
   [check-readback-deliver-preset.cpp]=184
   [check-jit-thunk-align.cpp]=200
+  [check-saves-zip.cpp]=205
   [check-web-upload.cpp]=212
 )
 skipped_fixes=$("$python" -I -c 'import json, sys, os
