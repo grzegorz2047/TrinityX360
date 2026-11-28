@@ -1,0 +1,415 @@
+diff --git a/include/xbox360ps5/favorites.hpp b/include/xbox360ps5/favorites.hpp
+new file mode 100644
+index 0000000..2f7fe5a
+--- /dev/null
++++ b/include/xbox360ps5/favorites.hpp
+@@ -0,0 +1,219 @@
++// SPDX-License-Identifier: MIT
++// Fix 207 (tools/source-1.0.2/fixes/207-launcher-favorites.patch, GitHub issue #27):
++// Launcher Favorites list (<data>/favorites.txt, beside recent.txt in user_storage::Root()).
++//
++// Each line stores either:
++//   - "id:<8-HEX-UPPER>" when a game's Title ID is known (so multi-disc sets and copies on
++//     different drives share one favorite entry), or
++//   - "path:<game path>" when a game has not been identified yet.
++// Bare 8-hex Title IDs and bare paths are also accepted on load for hand-edited files.
++// Atomic saves write favorites.txt.new then rename over favorites.txt.
++// Header-only and self-contained so tools/check-favorites.cpp exercises it directly.
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <filesystem>
++#include <fstream>
++#include <set>
++#include <string>
++#include <string_view>
++#include <system_error>
++#include <vector>
++
++namespace xbox360ps5::favorites {
++namespace fs = std::filesystem;
++
++inline constexpr size_t kMaxBytes = 64 * 1024;
++inline constexpr size_t kMaxLine = 4096;
++inline constexpr size_t kMaxEntries = 2048;
++
++struct Loaded {
++  std::set<std::string> keys;
++  bool usable = true;
++  std::string why;
++};
++
++inline std::string NormalizeTitleId(std::string_view id) {
++  if (id.size() != 8) return {};
++  std::string out(8, '0');
++  bool all_zero = true;
++  for (size_t i = 0; i < 8; ++i) {
++    const unsigned char c = static_cast<unsigned char>(id[i]);
++    if (c >= '0' && c <= '9') {
++      out[i] = static_cast<char>(c);
++      if (c != '0') all_zero = false;
++    } else if (c >= 'a' && c <= 'f') {
++      out[i] = static_cast<char>(c - 'a' + 'A');
++      all_zero = false;
++    } else if (c >= 'A' && c <= 'F') {
++      out[i] = static_cast<char>(c);
++      all_zero = false;
++    } else {
++      return {};
++    }
++  }
++  return all_zero ? std::string() : out;
++}
++
++inline std::string IdKey(std::string_view title_id) {
++  const std::string norm = NormalizeTitleId(title_id);
++  return norm.empty() ? std::string() : ("id:" + norm);
++}
++
++inline std::string PathKey(std::string_view path) {
++  return path.empty() ? std::string() : ("path:" + std::string(path));
++}
++
++// Canonical storage key for a game: Title ID when known, otherwise its path.
++inline std::string KeyFor(std::string_view title_id, std::string_view path) {
++  const std::string by_id = IdKey(title_id);
++  return !by_id.empty() ? by_id : PathKey(path);
++}
++
++inline bool Contains(const std::set<std::string>& keys,
++                     std::string_view title_id,
++                     std::string_view path,
++                     const std::vector<std::string>& extra_paths = {}) {
++  if (const std::string k = IdKey(title_id); !k.empty() && keys.count(k)) return true;
++  if (const std::string k = PathKey(path); !k.empty() && keys.count(k)) return true;
++  for (const auto& p : extra_paths) {
++    if (const std::string k = PathKey(p); !k.empty() && keys.count(k)) return true;
++  }
++  return false;
++}
++
++// Toggles favorite status for a game. Returns the new favorite state (true = now favorite).
++inline bool Toggle(std::set<std::string>& keys,
++                   std::string_view title_id,
++                   std::string_view path,
++                   const std::vector<std::string>& extra_paths = {}) {
++  if (Contains(keys, title_id, path, extra_paths)) {
++    if (const std::string k = IdKey(title_id); !k.empty()) keys.erase(k);
++    if (const std::string k = PathKey(path); !k.empty()) keys.erase(k);
++    for (const auto& p : extra_paths) {
++      if (const std::string k = PathKey(p); !k.empty()) keys.erase(k);
++    }
++    return false;
++  }
++  const std::string k = KeyFor(title_id, path);
++  if (k.empty()) return false;
++  if (keys.size() < kMaxEntries) keys.insert(k);
++  return true;
++}
++
++inline Loaded Parse(const std::string& text) {
++  Loaded loaded;
++  if (text.size() > kMaxBytes) {
++    loaded.usable = false;
++    loaded.why = "favorites.txt is " + std::to_string(text.size()) + " bytes";
++    return loaded;
++  }
++  size_t start = 0;
++  size_t line_no = 0;
++  while (start < text.size()) {
++    size_t end = text.find('\n', start);
++    if (end == std::string::npos) end = text.size();
++    std::string line = text.substr(start, end - start);
++    start = end + 1;
++    ++line_no;
++    if (!line.empty() && line.back() == '\r') line.pop_back();
++    if (line.empty() || line.front() == '#') continue;
++    if (line.size() > kMaxLine) {
++      loaded = Loaded();
++      loaded.usable = false;
++      loaded.why = "favorites.txt line " + std::to_string(line_no) + " is too long";
++      return loaded;
++    }
++    for (unsigned char c : line) {
++      if (c < 0x20 || c == 0x7F) {
++        loaded = Loaded();
++        loaded.usable = false;
++        loaded.why = "favorites.txt line " + std::to_string(line_no) + " holds a control character";
++        return loaded;
++      }
++    }
++    if (loaded.keys.size() >= kMaxEntries) continue;
++    if (line.rfind("id:", 0) == 0) {
++      const std::string k = IdKey(std::string_view(line).substr(3));
++      if (!k.empty()) loaded.keys.insert(k);
++    } else if (line.rfind("path:", 0) == 0) {
++      if (line.size() > 5) loaded.keys.insert(line);
++    } else if (const std::string k = IdKey(line); !k.empty()) {
++      loaded.keys.insert(k);
++    } else {
++      loaded.keys.insert("path:" + line);
++    }
++  }
++  return loaded;
++}
++
++inline Loaded Load(const fs::path& file) {
++  std::error_code ec;
++  if (!fs::exists(file, ec)) {
++    Loaded empty;
++    if (ec) {
++      empty.usable = false;
++      empty.why = "favorites.txt could not be checked: " + ec.message();
++    }
++    return empty;
++  }
++  const auto sz = fs::file_size(file, ec);
++  if (!ec && sz > kMaxBytes) {
++    Loaded big;
++    big.usable = false;
++    big.why = "favorites.txt is " + std::to_string(sz) + " bytes";
++    return big;
++  }
++  std::ifstream in(file, std::ios::binary);
++  if (!in) {
++    Loaded unread;
++    unread.usable = false;
++    unread.why = "favorites.txt could not be opened";
++    return unread;
++  }
++  std::string text;
++  char buf[4096];
++  while (in.read(buf, sizeof(buf)) || in.gcount() > 0) {
++    text.append(buf, static_cast<size_t>(in.gcount()));
++    if (text.size() > kMaxBytes) break;
++  }
++  return Parse(text);
++}
++
++inline std::string Format(const std::set<std::string>& keys) {
++  std::string out;
++  for (const auto& k : keys) {
++    if (k.empty()) continue;
++    out += k;
++    out += '\n';
++  }
++  return out;
++}
++
++inline bool Save(const fs::path& file, const std::set<std::string>& keys) {
++  std::error_code ec;
++  if (file.has_parent_path()) fs::create_directories(file.parent_path(), ec);
++  const fs::path tmp = file.string() + ".new";
++  {
++    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
++    if (!out) return false;
++    const std::string data = Format(keys);
++    out.write(data.data(), static_cast<std::streamsize>(data.size()));
++    out.close();
++    if (!out) {
++      std::error_code ignored;
++      fs::remove(tmp, ignored);
++      return false;
++    }
++  }
++  fs::rename(tmp, file, ec);
++  if (ec) {
++    std::error_code ignored;
++    fs::remove(tmp, ignored);
++    return false;
++  }
++  return true;
++}
++
++}  // namespace xbox360ps5::favorites
+diff --git a/src/launcher.cpp b/src/launcher.cpp
+index 70400a6..4a16c0c 100644
+--- a/src/launcher.cpp
++++ b/src/launcher.cpp
+@@ -44,6 +44,7 @@
+ #include "xbox360ps5/write_bench.hpp"  // fix 148i
+ #include "xbox360ps5/user_storage.hpp"  // fix 165
+ #include "xbox360ps5/recent_list.hpp"  // fix 181
++#include "xbox360ps5/favorites.hpp"  // fix 207
+ #include <thread>  // fix 148i
+ #include <chrono>
+ #include <functional>
+@@ -51,6 +52,55 @@
+ #include <iterator>
+ #include <set>
+ #include <map>
++namespace xbox360ps5 {
++namespace {
++// Fix 207 (issue #27): Favorites (<data>/favorites.txt) and cached Kinect-required paths.
++std::set<std::string>& FavoritesSet() {
++  static std::set<std::string> keys;
++  return keys;
++}
++std::set<std::string>& KinectPaths() {
++  static std::set<std::string> paths;
++  return paths;
++}
++std::vector<std::string> GameExtraPaths(const GameEntry& game) {
++  std::vector<std::string> extra;
++  for (const auto& d : game.discs) extra.push_back(d.path.string());
++  for (const auto& c : game.copies) extra.push_back(c.string());
++  return extra;
++}
++bool GameIsFavorite(const GameEntry& game) {
++  return favorites::Contains(FavoritesSet(), game.title_id, game.path.string(), GameExtraPaths(game));
++}
++bool GameIsKinect(const GameEntry& game) {
++  const auto& k = KinectPaths();
++  if (k.count(game.path.string())) return true;
++  for (const auto& d : game.discs)
++    if (k.count(d.path.string())) return true;
++  return false;
++}
++// Crisp 5-point gold star on a subtle dark circular badge so it reads cleanly on any cover.
++void DrawFavoriteStar(ImDrawList* list, ImVec2 center, float radius, float alpha) {
++  if (!list || radius < 2.0f || alpha <= 0.01f) return;
++  const int a_bg = int(std::clamp(alpha * 195.0f, 0.0f, 255.0f));
++  const int a_fg = int(std::clamp(alpha * 255.0f, 0.0f, 255.0f));
++  list->AddCircleFilled(center, radius * 1.32f, IM_COL32(16, 20, 26, a_bg), 20);
++  list->AddCircle(center, radius * 1.32f, IM_COL32(255, 213, 79, a_bg), 20, std::max(1.0f, radius * 0.12f));
++  const float inner = radius * 0.42f;
++  const float kPi = 3.14159265f;
++  ImVec2 pts[10];
++  for (int i = 0; i < 10; ++i) {
++    const float angle = -kPi * 0.5f + float(i) * kPi * 0.2f;
++    const float r = (i % 2 == 0) ? radius : inner;
++    pts[i] = ImVec2(center.x + std::cos(angle) * r, center.y + std::sin(angle) * r);
++  }
++  const ImU32 gold = IM_COL32(255, 213, 79, a_fg);
++  for (int i = 0; i < 10; ++i) {
++    list->AddTriangleFilled(center, pts[i], pts[(i + 1) % 10], gold);
++  }
++}
++}  // namespace
++}  // namespace xbox360ps5
+ #define STB_IMAGE_IMPLEMENTATION
+ #define STB_IMAGE_STATIC
+ #define STBI_ONLY_PNG
+@@ -222,7 +272,7 @@ const char kNameKeys[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+ // Fix 114: whether a letter key types a capital in the new profile's name: the first letter
+ // always, the others while capitals are on (R1).
+ static bool NameKeyCapital(const std::string& name, bool caps) { return name.empty() || caps; }
+-const char* const kFilters[] = {"All", "Recent", "Folders", "ISO images", "Arcade & GOD"};
++const char* const kFilters[] = {"All", "Favorites", "Recent", "Requires Kinect", "Folders", "ISO images", "Arcade & GOD"};
+ // The game left running behind the library (opened from the guide): its case says
+ // "Continue", and choosing another game asks first whether to close it.
+ std::string g_running_path, g_running_name;
+@@ -1444,6 +1494,19 @@ void Launcher::Scan() {
+     }
+     games_ = std::move(kept);
+   }
++  // Fix 207 (issue #27): load Favorites and cache Requires-Kinect once per Scan so ApplyFilter does no disk I/O.
++  {
++    const auto loaded = favorites::Load(UserData() / "favorites.txt");
++    if (loaded.usable) FavoritesSet() = loaded.keys;
++    else XELOGW("Favorites: {}; starting with an empty list", loaded.why);
++    auto& kinect = KinectPaths();
++    kinect.clear();
++    for (const auto& game : games_) {
++      if (GameRequiresKinect(game.path)) kinect.insert(game.path.string());
++      for (const auto& d : game.discs)
++        if (GameRequiresKinect(d.path)) kinect.insert(d.path.string());
++    }
++  }
+   // Recently played first, in that order; the rest by name. A set: its most recent disc.
+   const auto recency = [&](const GameEntry& game) {
+     size_t best = recents_.size();
+@@ -1658,8 +1721,9 @@ void Launcher::ApplyFilter() {
+     if (!flat && size_t(n) < g_groups.shown_in.size() && g_groups.shown_in[size_t(n)] != g_group) continue;
+     bool recent = false;  // fix 89: a set when any of its discs was played
+     for (const auto& path : recents_) recent = recent || HasDiscPath(game, path);
+-    const bool shown = filter_ == 0 || (filter_ == 1 && recent) || (filter_ == 2 && game.kind == "XEX") ||
+-                       (filter_ == 3 && game.kind == "ISO") || (filter_ == 4 && game.kind == "GOD/STFS");
++    const bool shown = filter_ == 0 || (filter_ == 1 && GameIsFavorite(game)) || (filter_ == 2 && recent) ||
++                       (filter_ == 3 && GameIsKinect(game)) || (filter_ == 4 && game.kind == "XEX") ||
++                       (filter_ == 5 && game.kind == "ISO") || (filter_ == 6 && game.kind == "GOD/STFS");
+     if (shown && SearchMatches(game)) view_.push_back(n);
+   }
+   if (!flat) {
+@@ -2351,7 +2415,12 @@ void Launcher::Press(Key key) {
+     }
+     case Mode::game: {
+       // Closing goes back to where the sheet was opened from.
+-      const auto close = [this] { mode_ = game_return_; game_return_ = Mode::shelf; if (mode_ == Mode::settings) RefreshPerGame(); };
++      const auto close = [this] {
++        mode_ = game_return_;
++        game_return_ = Mode::shelf;
++        if (mode_ == Mode::settings) RefreshPerGame();
++        else if (filter_ == 1) ApplyFilter();  // fix 207: refresh Favorites filter after toggling on sheet
++      };
+       // Fix 109d: the pad of the tab bar the in-game guide shares (tab_bar::Press, fix 115c). L1/R1
+       // always switch tabs (each opens with the bar focused); on the bar left/right switch tabs and
+       // Down or X enter the list at its first row; in a list Up on the first row goes back to the
+@@ -2422,6 +2491,11 @@ void Launcher::Press(Key key) {
+         }
+         if ((key == Key::up || key == Key::down) && Selected() && Selected()->discs.size() > 1)
+           StepDisc(key == Key::down ? 1 : -1);  // fix 89: the disc to start
++        if (key == Key::square && Selected()) {  // fix 207: toggle favorite on Play tab
++          favorites::Toggle(FavoritesSet(), Selected()->title_id, Selected()->path.string(), GameExtraPaths(*Selected()));
++          if (!favorites::Save(UserData() / "favorites.txt", FavoritesSet()))
++            XELOGW("Favorites: could not write {}", (UserData() / "favorites.txt").string());
++        }
+         if (key == Key::circle || key == Key::triangle) close();
+         break;
+       }
+@@ -4031,6 +4105,9 @@ void Launcher::DrawShelf(Canvas& c) {
+           const size_t g = size_t(-1 - view_[size_t(n)]);
+           DrawGroupFolder(c, textures_, arts_, g_group_covers[g], g_groups.groups[g].games.size(), entry.name, box,
+                           1.0f - NxeSlotAt(d).shade * 0.5f, true);
++        } else if (GameIsFavorite(entry)) {  // fix 207: star badge on favorite tile (NXE)
++          const NxeQuad t = NxeQuadOf(c, NxeSlotAt(d));
++          DrawFavoriteStar(c.list, t.At(0.47f, 0.15f), 14.0f * c.scale * (NxeSlotAt(d).w / 640.0f), c.alpha);
+         }
+         c.alpha = alpha;
+       }
+@@ -4088,13 +4165,13 @@ void Launcher::DrawShelf(Canvas& c) {
+   // Top bar: the name, the filters and what is connected.
+   c.Text(XBOX360PS5_PRODUCT_NAME, 96, 54, 28, kText);
+   c.Fill(96, 96, 44, 4, kAccent, 1.0f, 2);
+-  float tab = 420;
++  float tab = 340;
+   for (int n = 0; n < int(std::size(kFilters)); ++n) {
+     const bool active = n == filter_;
+     const float width = c.Width(Tr(kFilters[n]), 24);
+     c.Text(Tr(kFilters[n]), tab, 58, 24, active ? kText : kFaint);
+     if (active) c.Fill(tab, 96, width, 4, kAccent, 1.0f, 2);
+-    tab += width + 48;
++    tab += width + 32;
+   }
+   char games[48];
+   std::snprintf(games, sizeof(games), "%d %s", int(games_.size()), games_.size() == 1 ? Tr("game") : Tr("games"));
+@@ -4183,6 +4260,12 @@ void Launcher::DrawShelf(Canvas& c) {
+         DrawCase(c, textures_, arts_, Tile(n), q,
+                  1.0f - 0.5f * std::min(1.0f, std::fabs(distance)), true,box.spine,
+                  Projected(c,box.side),Projected(c,box.top));
++        if (GameIsFavorite(Tile(n))) {  // fix 207: star badge on favorite cover
++          const ImVec2 star_pos(q.tr.x - (q.tr.x - q.tl.x) * 0.14f,
++                                q.tr.y + (q.br.y - q.tr.y) * 0.10f);
++          const float r = std::clamp((q.tr.x - q.tl.x) * 0.06f, 6.0f * c.scale, 16.0f * c.scale);
++          DrawFavoriteStar(c.list, star_pos, r, c.alpha);
++        }
+       }
+       // Layered strokes make a feathered glow without a translucent green panel.
+       const float pulse = chosen ? 0.94f + 0.06f * std::sin(time_ * 2.0f) : 1.0f;
+@@ -4309,6 +4392,7 @@ void Launcher::DrawGameSheet(Canvas& c) {
+   c.Fill(x, 0, 860, 1080, kSheet, 0.98f);
+   c.Fill(x, 0, 3, 1080, kAccent, 0.9f);
+   DrawCover(c, textures_, arts_, game, x + 56, 64, 176, 8);
++  if (GameIsFavorite(game)) DrawFavoriteStar(c.list, c.At(x + 208, 90), 14.0f * c.scale, c.alpha);  // fix 207
+   c.Text(game.name, x + 260, 70, 36, kText, 1.0f, 0, 540);
+   c.Text(Tr("Format  ") + game.kind + (game.size.empty() ? "" : Tr("     Size  ") + game.size), x + 260, 128, 20, kMuted, 1.0f, 0, 540);
+   c.Text(Tr("Title ID  ") + (game.title_id.empty() ? std::string(Tr("not identified yet")) : game.title_id), x + 260, 160, 20, kMuted, 1.0f, 0, 540);
+@@ -4823,6 +4907,7 @@ void Launcher::DrawGamePlay(Canvas& c, float x) {
+          patch_summary_.empty() ? kFaint : kAccent, 1.0f, 0, 750);
+   c.Text(Tr("L1 / R1 show this game's patches and settings."), x + 56, 922, 20, kMuted, 1.0f, 0, 750);
+   float hint = c.Hint('x', running ? Tr("Continue") : Tr("Play"), x + 56, 1004);
++  hint = c.Hint('s', GameIsFavorite(game) ? Tr("Remove from favorites") : Tr("Add to favorites"), hint, 1004);  // fix 207
+   if (discs) hint = c.Hint('v', Tr("Choose the disc"), hint, 1004);  // fix 89
+   c.Hint('o', game_return_ == Mode::settings ? Tr("Back") : Tr("Close"), hint, 1004);
+ }
