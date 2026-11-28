@@ -1,4 +1,46 @@
-diff --git a/include/xbox360ps5/stick_tuning.hpp b/include/xbox360ps5/stick_tuning.hpp
+diff --git a/include/xbox360ps5/launcher.hpp b/include/xbox360ps5/launcher.hpp
+index 5c784b3..8df25bf 100644
+--- a/include/xbox360ps5/launcher.hpp
++++ b/include/xbox360ps5/launcher.hpp
+@@ -121,6 +121,11 @@ struct Settings {
+   // Controller.
+   int vibration = 1;
+   int deadzone_left = 0, deadzone_right = 0;  // In steps of 5%.
++  // Fix 208 (issue #42): per-game DualSense aiming & trigger tuning (stick_tuning.hpp).
++  int right_anti_deadzone = 0;    // 0..5 -> 0%..25% in steps of 5%.
++  int right_response_curve = 0;   // 0 Default (1.0), 1 Precise (1.3), 2 Extra precise (1.6).
++  int swap_bumpers_triggers = 0;  // Swap L1/R1 (LB/RB) and L2/R2 (LT/RT).
++  int hair_triggers = 0;          // Reach full L2/R2 trigger at ~20% press.
+   // System.
+   int achievement_toasts = 1;
+   int web_page = 1;             // The settings page for a phone on the same network.
+diff --git a/include/xbox360ps5/option_groups.hpp b/include/xbox360ps5/option_groups.hpp
+index 8d17df8..4c2fd47 100644
+--- a/include/xbox360ps5/option_groups.hpp
++++ b/include/xbox360ps5/option_groups.hpp
+@@ -114,6 +114,10 @@ inline constexpr Entry kEntries[] = {
+     {"vibration", Group::other, nullptr, nullptr},
+     {"deadzone_left", Group::other, nullptr, nullptr},
+     {"deadzone_right", Group::other, nullptr, nullptr},
++    {"right_anti_deadzone", Group::other, nullptr, nullptr},    // fix 208
++    {"right_response_curve", Group::other, nullptr, nullptr},   // fix 208
++    {"swap_bumpers_triggers", Group::other, nullptr, nullptr},  // fix 208
++    {"hair_triggers", Group::other, nullptr, nullptr},          // fix 208
+     {"motion_phone", Group::other, nullptr, nullptr},
+     {"motion_panel", Group::other, nullptr, nullptr},
+     {"motion_map", Group::other, nullptr, nullptr},  // fix 194
+@@ -294,6 +298,10 @@ inline constexpr Brief kBriefs[] = {
+     {"vibration", "Sends the game's vibration to the controller."},
+     {"deadzone_left", "Ignores small movements of the left stick."},
+     {"deadzone_right", "Ignores small movements of the right stick."},
++    {"right_anti_deadzone", "Lifts small right-stick tilts past a game's built-in dead zone."},        // fix 208
++    {"right_response_curve", "Softens small right-stick tilts for finer aiming."},                    // fix 208
++    {"swap_bumpers_triggers", "Swaps L1/R1 bumpers with L2/R2 triggers."},                            // fix 208
++    {"hair_triggers", "Triggers reach full L2/R2 press after a short pull."},                           // fix 208
+     {"motion_phone", "A phone as a motion camera (research). It shows diagnostics."},
+     {"motion_panel", "Where the motion panel is drawn over the game."},
+     {"motion_map", "Shows from above where the game sees you, and where to step."},  // fix 194
+diff --git a/b/include/xbox360ps5/stick_tuning.hpp b/include/xbox360ps5/stick_tuning.hpp
 new file mode 100644
 index 0000000..7ca4631
 --- /dev/null
@@ -172,48 +214,38 @@ index 0000000..7ca4631
 +}
 +
 +}  // namespace xbox360ps5::stick_tuning
-diff --git a/include/xbox360ps5/launcher.hpp b/include/xbox360ps5/launcher.hpp
-index 5c784b3..8df25bf 100644
---- a/include/xbox360ps5/launcher.hpp
-+++ b/include/xbox360ps5/launcher.hpp
-@@ -121,6 +121,11 @@ struct Settings {
-   // Controller.
-   int vibration = 1;
-   int deadzone_left = 0, deadzone_right = 0;  // In steps of 5%.
-+  // Fix 208 (issue #42): per-game DualSense aiming & trigger tuning (stick_tuning.hpp).
-+  int right_anti_deadzone = 0;    // 0..5 -> 0%..25% in steps of 5%.
-+  int right_response_curve = 0;   // 0 Default (1.0), 1 Precise (1.3), 2 Extra precise (1.6).
-+  int swap_bumpers_triggers = 0;  // Swap L1/R1 (LB/RB) and L2/R2 (LT/RT).
-+  int hair_triggers = 0;          // Reach full L2/R2 trigger at ~20% press.
-   // System.
-   int achievement_toasts = 1;
-   int web_page = 1;             // The settings page for a phone on the same network.
-diff --git a/include/xbox360ps5/option_groups.hpp b/include/xbox360ps5/option_groups.hpp
-index 8d17df8..4c2fd47 100644
---- a/include/xbox360ps5/option_groups.hpp
-+++ b/include/xbox360ps5/option_groups.hpp
-@@ -114,6 +114,10 @@ inline constexpr Entry kEntries[] = {
-     {"vibration", Group::other, nullptr, nullptr},
-     {"deadzone_left", Group::other, nullptr, nullptr},
-     {"deadzone_right", Group::other, nullptr, nullptr},
-+    {"right_anti_deadzone", Group::other, nullptr, nullptr},    // fix 208
-+    {"right_response_curve", Group::other, nullptr, nullptr},   // fix 208
-+    {"swap_bumpers_triggers", Group::other, nullptr, nullptr},  // fix 208
-+    {"hair_triggers", Group::other, nullptr, nullptr},          // fix 208
-     {"motion_phone", Group::other, nullptr, nullptr},
-     {"motion_panel", Group::other, nullptr, nullptr},
-     {"motion_map", Group::other, nullptr, nullptr},  // fix 194
-@@ -294,6 +298,10 @@ inline constexpr Brief kBriefs[] = {
-     {"vibration", "Sends the game's vibration to the controller."},
-     {"deadzone_left", "Ignores small movements of the left stick."},
-     {"deadzone_right", "Ignores small movements of the right stick."},
-+    {"right_anti_deadzone", "Lifts small right-stick tilts past a game's built-in dead zone."},        // fix 208
-+    {"right_response_curve", "Softens small right-stick tilts for finer aiming."},                    // fix 208
-+    {"swap_bumpers_triggers", "Swaps L1/R1 bumpers with L2/R2 triggers."},                            // fix 208
-+    {"hair_triggers", "Triggers reach full L2/R2 press after a short pull."},                           // fix 208
-     {"motion_phone", "A phone as a motion camera (research). It shows diagnostics."},
-     {"motion_panel", "Where the motion panel is drawn over the game."},
-     {"motion_map", "Shows from above where the game sees you, and where to step."},  // fix 194
+diff --git a/platform/ps5/dualsense_input.cpp b/platform/ps5/dualsense_input.cpp
+index 268baea..ebf3b03 100644
+--- a/platform/ps5/dualsense_input.cpp
++++ b/platform/ps5/dualsense_input.cpp
+@@ -2,6 +2,7 @@
+ #include "xbox360ps5/dualsense_input.hpp"
+ #include "xbox360ps5/motion_emergency.hpp"  // fix 107: L3 + R3 held
+ #include "xbox360ps5/emergency_pad_source.hpp"  // fix 196: player 1's pad only
++#include "xbox360ps5/stick_tuning.hpp"  // fix 208: per-game DualSense aiming & trigger tuning
+ #include "xenia/ui/virtual_key.h"
+ #if XBOX360PS5_CANARY
+ #include "xenia/ui/controller_keyboard.h"
+@@ -69,6 +70,19 @@ void DualSenseInput::Submit(const PadSample& sample) {
+     next.left_trigger = sample.l2; next.right_trigger = sample.r2;
+     next.thumb_lx = Axis(sample.lx); next.thumb_ly = Axis(sample.ly, true);
+     next.thumb_rx = Axis(sample.rx); next.thumb_ry = Axis(sample.ry, true);
++    // Fix 208 (issue #42): scaled radial deadzone, right-stick curve/anti-deadzone,
++    // hair triggers and L1/R1 <-> L2/R2 swap (no-op when all options are at default).
++    uint16_t buttons = next.buttons;
++    uint8_t lt = next.left_trigger, rt = next.right_trigger;
++    int16_t lx = next.thumb_lx, ly = next.thumb_ly, rx = next.thumb_rx, ry = next.thumb_ry;
++    stick_tuning::Transform(buttons, lt, rt, lx, ly, rx, ry, stick_tuning::Current());
++    next.buttons = buttons;
++    next.left_trigger = lt;
++    next.right_trigger = rt;
++    next.thumb_lx = lx;
++    next.thumb_ly = ly;
++    next.thumb_rx = rx;
++    next.thumb_ry = ry;
+   }
+   if (connected_ != sample.connected || std::memcmp(&next, &state_.gamepad, sizeof(next)))
+     state_.packet_number = uint32_t(state_.packet_number) + 1;
 diff --git a/src/launcher.cpp b/src/launcher.cpp
 index 70400a6..2f46090 100644
 --- a/src/launcher.cpp
@@ -259,27 +291,3 @@ index 70400a6..2f46090 100644
    gpu_diag::unwatched_pages = dynamic_buffers != 0;
    static constexpr uint32_t kWindows[] = {0x4000, 0x10000, 0};
    gpu_diag::invalidation_window = kWindows[memory_window % 3];
-diff --git a/platform/ps5/dualsense_input.cpp b/platform/ps5/dualsense_input.cpp
-index 268baea..f604926 100644
---- a/platform/ps5/dualsense_input.cpp
-+++ b/platform/ps5/dualsense_input.cpp
-@@ -2,6 +2,7 @@
- #include "xbox360ps5/dualsense_input.hpp"
- #include "xbox360ps5/motion_emergency.hpp"  // fix 107: L3 + R3 held
- #include "xbox360ps5/emergency_pad_source.hpp"  // fix 196: player 1's pad only
-+#include "xbox360ps5/stick_tuning.hpp"  // fix 208: per-game DualSense aiming & trigger tuning
- #include "xenia/ui/virtual_key.h"
- #if XBOX360PS5_CANARY
- #include "xenia/ui/controller_keyboard.h"
-@@ -69,6 +70,11 @@ void DualSenseInput::Submit(const PadSample& sample) {
-     next.left_trigger = sample.l2; next.right_trigger = sample.r2;
-     next.thumb_lx = Axis(sample.lx); next.thumb_ly = Axis(sample.ly, true);
-     next.thumb_rx = Axis(sample.rx); next.thumb_ry = Axis(sample.ry, true);
-+    // Fix 208 (issue #42): scaled radial deadzone, right-stick curve/anti-deadzone,
-+    // hair triggers and L1/R1 <-> L2/R2 swap (no-op when all options are at default).
-+    stick_tuning::Transform(next.buttons, next.left_trigger, next.right_trigger,
-+                            next.thumb_lx, next.thumb_ly, next.thumb_rx, next.thumb_ry,
-+                            stick_tuning::Current());
-   }
-   if (connected_ != sample.connected || std::memcmp(&next, &state_.gamepad, sizeof(next)))
-     state_.packet_number = uint32_t(state_.packet_number) + 1;
