@@ -9,13 +9,8 @@
 // platform/ps5/crash_report.cpp wire it: the poll's hook, the events looked up and never imported,
 // the heartbeat, the probe on a thread of its own with a 500 ms fence wait, the exit steps on the
 // ways out and in the LoadExec wrapper, the signal line, the retention, the dump names, and fsync.
-#if !__has_include("xbox360ps5/rest_diag.hpp")
-#include <cstdio>
-int main() {
-  std::puts("skip check-rest-resume-diag.cpp (fix 203 left out of this tree)");
-  return 0;
-}
-#else
+// No __has_include fallback: a tree without the header fails to build this check, and a build that
+// leaves fix 203 out skips it in run-fix-checks.sh (fix_of).
 #include "xbox360ps5/rest_diag.hpp"
 #include "xbox360ps5/frame_cost.hpp"
 
@@ -42,14 +37,34 @@ void Expect(bool ok, const char* what) {
 bool Contains(const std::string& text, const char* part) { return text.find(part) != std::string::npos; }
 
 void CheckSwitch() {
-  Expect(rd::kOnByDefault, "the test patch is on by default");
-  Expect(rd::On(), "and on at the start");
-  Expect(!rd::ParseSwitch("off"), "\"off\" turns it off");
-  Expect(!rd::ParseSwitch("  OFF \r\n"), "in any case, with spaces and a line end");
-  Expect(!rd::ParseSwitch("0\n"), "\"0\" turns it off");
-  Expect(rd::ParseSwitch("on"), "\"on\" leaves it on");
-  Expect(rd::ParseSwitch(""), "an empty line leaves it as the default");
-  Expect(rd::ParseSwitch("offf"), "a longer word is not \"off\"");
+  using M = rd::Mode;
+  Expect(rd::kDefaultMode == M::kProbe, "the test patch is on by default, with the probe");
+  Expect(rd::On() && rd::ProbeOn(), "and on at the start");
+  Expect(rd::ParseSwitch("off") == M::kOff, "\"off\" turns it off");
+  Expect(rd::ParseSwitch("  OFF \r\n") == M::kOff, "in any case, with spaces and a line end");
+  Expect(rd::ParseSwitch("0\n") == M::kOff, "\"0\" turns it off");
+  Expect(rd::ParseSwitch("trail\n") == M::kTrail && rd::ParseSwitch(" Trail\r\n") == M::kTrail,
+         "\"trail\": the trail without the probes (the A/B run)");
+  Expect(rd::ParseSwitch("probe") == M::kProbe && rd::ParseSwitch("PROBE \n") == M::kProbe, "\"probe\": all of it");
+  Expect(rd::ParseSwitch("on") == rd::kDefaultMode, "\"on\" leaves the default");
+  Expect(rd::ParseSwitch("") == rd::kDefaultMode, "an empty line leaves it as the default");
+  Expect(rd::ParseSwitch("offf") == rd::kDefaultMode, "a longer word is not \"off\"");
+  Expect(rd::ParseSwitch("trails") == rd::kDefaultMode, "nor \"trail\"");
+  // The modes as the app reads them.
+  rd::mode.store(int(M::kTrail));
+  Expect(rd::On() && !rd::ProbeOn(), "trail: on, no probe");
+  Expect(!rd::QuietProbes(), "trail before any rest: the hang watch probes and dumps as usual");
+  rd::rested.store(true);
+  Expect(rd::QuietProbes(), "trail after a rest: no thread probes or shader dumps");
+  rd::mode.store(int(M::kProbe));
+  Expect(!rd::QuietProbes(), "probe mode after a rest: all of it");
+  rd::mode.store(int(M::kOff));
+  Expect(!rd::On() && !rd::ProbeOn() && !rd::QuietProbes(), "off: nothing (the hang watch as without the patch)");
+  rd::rested.store(false);
+  rd::mode.store(int(rd::kDefaultMode));
+  Expect(!rd::QuietAfterRest(M::kTrail, false) && rd::QuietAfterRest(M::kTrail, true) &&
+             !rd::QuietAfterRest(M::kProbe, true) && !rd::QuietAfterRest(M::kOff, true),
+         "QuietAfterRest: trail mode after a rest only");
 }
 
 void CheckResumeRule() {
@@ -122,12 +137,85 @@ void CheckResumeRule() {
     Expect(d.Beat(2 * rd::kResumeGapMs + 1) == rd::kResumeGapMs + 1, "over 5 s is a rest");
   }
   {
+    // A beat that lands between the poll's clock read and its call (the poll's status call and
+    // focus lines come first): a 41 s load with the heartbeat running is still no rest.
+    rd::ResumeDetector d;
+    d.Beat(0);
+    d.Poll(10);
+    for (uint64_t t = 1000; t <= 41000; t += 1000) d.Beat(t);
+    Expect(d.Poll(40999) == 0, "a beat newer than the poll is recent: no rest");
+    Expect(d.resumes() == 0, "nothing counted");
+    // And a real rest after it is still seen.
+    Expect(d.Beat(41000 + 600000) == 600000, "a rest after that is reported");
+  }
+  {
+    // The heartbeat's own work after a beat (lines fsync'd, the probe's 2 s wait): Rebase.
+    rd::ResumeDetector d;
+    for (uint64_t t = 600000; t <= 610000; t += 1000) d.Beat(t);
+    rd::ResumeDetector without = d;
+    Expect(without.Beat(615200) == 5200, "(without Rebase, 4.2 s of its own work and a 1 s sleep read as a rest)");
+    d.Rebase(614200);
+    Expect(d.Beat(615200) == 0, "a beat delayed by its own probe and lines is no rest");
+    Expect(d.Poll(615300) == 0, "nor the poll after it");
+    Expect(d.resumes() == 0, "nothing counted");
+    Expect(d.Beat(616200 + 90000) == 91000, "a real rest after it is still reported");
+    rd::ResumeDetector fresh;
+    fresh.Rebase(5000);
+    Expect(fresh.Beat(9000000) == 0, "Rebase before the first beat starts nothing");
+  }
+  {
     // Without a heartbeat (it could not start) the poll's rule stands alone.
     rd::ResumeDetector d;
     d.Poll(0);
     Expect(d.Poll(3000) == 0, "3 s between polls is no rest");
     Expect(d.Poll(9500) == 6500, "6.5 s between polls is, without a heartbeat");
   }
+}
+
+void CheckCounterWatch() {
+  using S = rd::CounterWatch::Step;
+  rd::CounterWatch w;
+  Expect(w.Check(0, 5, 0) == S::kIdle, "idle until a rest");
+  // The incident: armed right after the wake, nothing completes until the game draws ~37 s later.
+  w.Arm(1000, 9000000, 0);
+  Expect(w.Check(1000, 9000000, 0) == S::kWait && w.Check(30000, 9000000, 0) == S::kWait, "no new end: waits");
+  Expect(w.Check(38000, 1200, 1) == S::kChanged, "the first new end after the rest (it went back) is logged");
+  Expect(w.Check(39000, 1300, 1) == S::kIdle, "once");
+  w.Arm(1000, 9000000, 0);
+  Expect(w.Check(2000, 9000000, 1) == S::kChanged, "a grown went-back count alone counts");
+  w.Arm(1000, 9000000, 0);
+  Expect(w.Check(1000 + rd::kCounterWatchMs - 1, 9000000, 0) == S::kWait, "waits up to the cap");
+  Expect(w.Check(1000 + rd::kCounterWatchMs, 9000000, 0) == S::kTimedOut, "then one line says nothing changed");
+  Expect(w.Check(1000 + rd::kCounterWatchMs + 5000, 9000000, 0) == S::kIdle, "once");
+  rd::Held before;
+  before.gpu_end_tick = 9000000;
+  before.timestamps = true;
+  Expect(Contains(rd::CounterTimeoutLine(before, 9000000, 0), "unchanged 120 s after the rest"), "the timeout line");
+  Expect(Contains(rd::CounterLine(before, true, 1200, 1, "at its first change after it"),
+                  "before the rest 9000000, at its first change after it 1200: went back"),
+         "the change line names its moment");
+}
+
+void CheckProbeGate() {
+  using S = rd::ProbeGate::Step;
+  rd::ProbeGate g;
+  Expect(g.Check(0, true, true, 1) == S::kIdle, "idle until a rest in probe mode");
+  // The incident: the wake at 0, the shell in front (app in the background), no swaps until 37 s.
+  g.Arm(1000, 500);
+  Expect(g.Check(1000, true, false, 500) == S::kWait, "not at the first beat after the wake");
+  Expect(g.Check(5000, true, false, 501) == S::kWait, "not while the system is on top, though the game swapped");
+  Expect(g.Check(30000, true, true, 500) == S::kWait, "not on top without a new swap");
+  Expect(g.Check(37000, true, true, 502) == S::kRun, "on top and swapping again: the probe runs");
+  Expect(g.Check(38000, true, true, 503) == S::kIdle, "once");
+  // No focus reading (the status call failed or is missing): the swaps alone decide.
+  g.Arm(0, 10);
+  Expect(g.Check(1000, false, false, 10) == S::kWait && g.Check(2000, false, false, 11) == S::kRun,
+         "without a focus reading the game's swaps decide");
+  // Never back on top within the cap: dropped, not run.
+  g.Arm(0, 10);
+  Expect(g.Check(rd::kProbeWaitCapMs - 1, true, false, 99) == S::kWait, "waits up to the cap");
+  Expect(g.Check(rd::kProbeWaitCapMs, true, false, 99) == S::kDrop, "then the probe is dropped");
+  Expect(!g.armed(), "and the gate is idle");
 }
 
 void CheckEventCount() {
@@ -380,7 +468,38 @@ void CheckTreeWiring() {
          "before the pad (which looks the event call up only while it is on)");
   Expect(has("std::thread(Heartbeat).detach();") && has("detector.Beat(now)"), "the heartbeat thread");
   Expect(has("log_root / \"rest-trail.txt\"") && has("xbox360ps5::SetTrailFile(fd);"), "the trail file");
-  Expect(has("std::atexit(AtExit);") && has("std::at_quick_exit(AtQuickExit);"), "exit() and quick_exit()");
+  Expect(has("rd::mode.store(int(mode));") && has("rd::ModeName(rd::CurrentMode())"), "the mode is set and logged");
+  // exit()/quick_exit(): through the handlers fix 47 registers at a game's start, none of its own
+  // (no new at_quick_exit call in the launcher: the firmware 5.50 lead).
+  const std::string start = Between(main_cpp, "void Start(const std::filesystem::path& log_root", "bool HasHangReport(");
+  Expect(!start.empty() && !Contains(start, "std::atexit(") && !Contains(start, "std::at_quick_exit("),
+         "Start registers no exit handler");
+  Expect(!has("void AtExit()") && !has("void AtQuickExit()"), "and fix 203 has no handler of its own");
+  Expect(Contains(Between(main_cpp, "void HangWatchAtExit() {", "void HangWatchAtQuickExit()"),
+                  "rest203::ExitStep(\"exit() runs its atexit handlers\");"),
+         "exit() leaves an exit step in fix 47's handler");
+  Expect(Contains(Between(main_cpp, "void HangWatchAtQuickExit() {", "int LoadExecLogged("),
+                  "rest203::ExitStep(\"quick_exit() runs its handlers\");"),
+         "and quick_exit()");
+  // The heartbeat's state outlives static destruction, and Holding sets and clears under its lock.
+  Expect(has("static auto* const mutex = new std::mutex;") && !has("std::mutex mutex;  // everything below"),
+         "the heartbeat's mutex is never destroyed");
+  const std::string holding = Between(main_cpp, "struct Holding {", "// Under Mutex():");
+  size_t locks = 0;
+  for (size_t at = holding.find("std::lock_guard<std::mutex> lock(Mutex());"); at != std::string::npos;
+       at = holding.find("std::lock_guard<std::mutex> lock(Mutex());", at + 1))
+    ++locks;
+  Expect(locks == 2, "Holding sets and clears the pointers under the heartbeat's lock");
+  // A rest's lines are written after the unlock.
+  const std::string polled = Between(main_cpp, "bool Polled(uint64_t now_ms", "struct ProbeState {");
+  Expect(Contains(polled, "lines = Resumed(gap, \"focus poll\", last_held);") &&
+             polled.rfind("Lines(lines);") != std::string::npos &&
+             polled.rfind("Lines(lines);") > polled.find("detector.Poll(now_ms);"),
+         "the poll writes the rest's lines after the unlock");
+  const std::string resumed = Between(main_cpp, "std::vector<std::string> Resumed(", "rd::FocusTrail focus_trail;");
+  Expect(Contains(resumed, "rd::rested.store(true);") && Contains(resumed, "if (!rd::ProbeOn())"),
+         "a rest marks the process, and the GPU probe is for probe mode only");
+  Expect(!Contains(resumed, "  Line(") && !Contains(resumed, "Lines("), "Resumed writes nothing under the lock");
 
   // The focus poll: fix 190's pace kept, the trail and the poll's gap, the events.
   const std::string poll = Between(main_cpp, "void PollFocus(", "static ReceiveCall FindReceiveCall()");
@@ -405,9 +524,29 @@ void CheckTreeWiring() {
          "a fence wait capped at 500 ms");
   Expect(Contains(probe, "NowMs() < until"), "the heartbeat waits for the answer a bounded time");
   Expect(Contains(probe, "rd::CounterLine(before,"), "the GPU counter before the rest against now");
-  Expect(main_cpp.find("RunProbe(before)") != std::string::npos &&
-             Between(main_cpp, "void Heartbeat()", "void AtExit()").find("RunProbe(before)") != std::string::npos,
-         "the probe is run by the heartbeat, not by the game's threads");
+  const std::string beat = Between(main_cpp, "void Heartbeat()", "void Start(const std::filesystem::path& log_root");
+  Expect(Contains(beat, "if (probe) RunProbe(before);"), "the probe is run by the heartbeat, not by the game's threads");
+  Expect(Contains(beat, "probe_gate.Arm(now, held.swaps);") &&
+             Contains(beat, "probe_gate.Check(now, focus_known, app_on_top, held.swaps)"),
+         "the probe waits for the app on top and a new swap");
+  Expect(Contains(beat, "counter_watch.Arm(now, held.gpu_end_tick, held.gpu_went_back);") &&
+             Contains(beat, "counter_watch.Check(now, held.gpu_end_tick, held.gpu_went_back)") &&
+             Contains(beat, "rd::CounterTimeoutLine("),
+         "the counter is logged right after the rest and once more when it changes");
+  Expect(Contains(beat, "\"right after it\"") && Contains(beat, "\"at its first change after it\""),
+         "both counter lines name their moment");
+  const size_t rebase = beat.find("detector.Rebase(NowMs());");
+  Expect(rebase != std::string::npos && rebase > beat.find("if (probe) RunProbe(before);"),
+         "the beat's own work is rebased after the probe");
+  // Trail mode after a rest: no thread probes and no shader dumps.
+  const std::string run = Between(main_cpp, "  bool quiet_said_ = false;", "  void GpuState() {");
+  Expect(Contains(run, "const bool quiet = xbox360ps5::rest_diag::QuietProbes();") && Contains(run, "if (quiet) break;") &&
+             Contains(run, "if (!quiet)") && Contains(run, "trail mode after a rest"),
+         "the hang watch makes no thread probes or dumps when quiet, and says so once");
+  const std::string stall = Between(main_cpp, "void ReportStall(xe::Emulator& emulator, int pass) {", "namespace rest203 {");
+  const size_t quiet_at = stall.find("if (xbox360ps5::rest_diag::QuietProbes())");
+  Expect(quiet_at != std::string::npos && quiet_at < stall.find("xbox360ps5::ProbeThread(thread->thread()"),
+         "the stall report makes no thread probes when quiet");
 
   // The exit trail.
   const std::string load_exec = Between(main_cpp, "int LoadExecLogged(", "#define sceSystemServiceLoadExec");
@@ -459,6 +598,8 @@ void CheckTreeWiring() {
 int main() {
   CheckSwitch();
   CheckResumeRule();
+  CheckCounterWatch();
+  CheckProbeGate();
   CheckEventCount();
   CheckFocusTrail();
   CheckRetention();
@@ -473,4 +614,3 @@ int main() {
   std::puts("check-rest-resume-diag: all passed");
   return 0;
 }
-#endif
