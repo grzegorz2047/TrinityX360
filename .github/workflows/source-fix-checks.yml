@@ -237,6 +237,7 @@ on:
       - 'tools/check-disc-swap-content.cpp'
       - 'tools/check-elevate-probe.cpp'
       - 'tools/check-unlimited-write.cpp'
+      - 'tools/check-root-elevate-retry.cpp'
       - 'tools/check-xna-usermode.cpp'
       - 'tools/check-reserved-store.cpp'
       - 'tools/check-nike-core-config.cpp'

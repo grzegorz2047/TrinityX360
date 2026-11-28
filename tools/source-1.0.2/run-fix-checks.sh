@@ -239,6 +239,7 @@ checks=(
   check-camera-figure.cpp          # fix 185
   check-elevate-probe.cpp          # fix 186
   check-unlimited-write.cpp        # fix 186
+  check-root-elevate-retry.cpp     # fix 210
   check-hp-voice-skip.cpp          # fix 187 (assets/patches)
   check-title-memory-stats.cpp     # fix 188
   check-focus-gate.cpp             # fix 190
@@ -253,7 +254,6 @@ checks=(
   check-reader-wait.cpp            # fix 157
   check-readback-deliver-preset.cpp  # fix 184
   check-jit-thunk-align.cpp        # fix 200
-  check-root-elevate-retry.cpp     # fix 210
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -463,6 +463,7 @@ declare -A fix_of=(
   [check-camera-figure.cpp]=185
   [check-elevate-probe.cpp]=186
   [check-unlimited-write.cpp]=186
+  [check-root-elevate-retry.cpp]=210
   [check-title-memory-stats.cpp]=188
   [check-focus-gate.cpp]=190
   [check-xna-usermode.cpp]=191
@@ -475,7 +476,6 @@ declare -A fix_of=(
   [check-reader-wait.cpp]=157
   [check-readback-deliver-preset.cpp]=184
   [check-jit-thunk-align.cpp]=200
-  [check-root-elevate-retry.cpp]=210
 )
 skipped_fixes=$("$python" -I -c 'import json, sys, os
 report = json.load(open(sys.argv[1], encoding="utf-8"))
