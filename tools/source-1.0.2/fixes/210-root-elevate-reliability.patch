@@ -1,0 +1,269 @@
+diff --git a/include/xbox360ps5/elevate_probe.hpp b/include/xbox360ps5/elevate_probe.hpp
+index 5591c5e..01fb8ea 100644
+--- a/include/xbox360ps5/elevate_probe.hpp
++++ b/include/xbox360ps5/elevate_probe.hpp
+@@ -53,9 +53,19 @@ constexpr int kMaxAttemptsCeiling = 8;
+ constexpr int kTimeoutMsDefault = 8000;
+ constexpr int kTimeoutMsCeiling = 20000;
+ constexpr int kPollStepMs = 100;
++// Fix 210 (#94): retry transient helper busy errors (target_preflight EBUSY on quick restarts),
++// cap post-success settle polling, and probe a resident Lapy daemon only when elfldr:9021 is absent.
++constexpr int kTransientMaxTries = 4;
++constexpr int kSettleTimeoutCapMs = 2000;
++constexpr int kResidentPollStepMs = 50;
++constexpr int kResidentProbeMs = 350;
++constexpr int kResidentAckMs = 600;
++constexpr const char* kResidentDir = "/download0";
++constexpr const char* kResidentRequestPath = "/download0/elevate_proc";
++constexpr const char* kResidentResultPath = "/download0/lapy_owned_result";
+ 
+ enum class Outcome { kOff, kCapped, kNotElevated, kElevated };
+-enum class Backend { kNone, kLapyElfldr, kAlready };
++enum class Backend { kNone, kLapyElfldr, kLapyResident, kAlready };
+ 
+ inline const char* OutcomeName(Outcome o) {
+   switch (o) {
+@@ -70,11 +80,36 @@ inline const char* BackendName(Backend b) {
+   switch (b) {
+     case Backend::kNone: return "none";
+     case Backend::kLapyElfldr: return "lapy-elfldr-9021";
++    case Backend::kLapyResident: return "lapy-resident";
+     case Backend::kAlready: return "already-root";
+   }
+   return "?";
+ }
+ 
++inline bool IsTransientError(int err) {
++  return err == EBUSY || err == EAGAIN || err == EACCES || err == ECONNRESET ||
++         err == ETIMEDOUT || err == EPIPE || err == EINTR;
++}
++inline bool ShouldTryResidentFallback(int err) {
++  return err == ECONNREFUSED || err == ENOENT;
++}
++inline int RetryDelayMs(int failed_try) {
++  static constexpr int kDelays[] = {150, 300, 500};
++  if (failed_try <= 1) return kDelays[0];
++  if (failed_try == 2) return kDelays[1];
++  return kDelays[2];
++}
++inline int SettleLimitMs(bool helper_ok, int timeout_ms) {
++  if (!helper_ok || timeout_ms <= 0) return 0;
++  return timeout_ms < kSettleTimeoutCapMs ? timeout_ms : kSettleTimeoutCapMs;
++}
++inline std::string ResidentRequestPayload(long pid) {
++  return "{\"PID\":" + std::to_string(pid) + "}\n";
++}
++inline std::string ResidentResultPayload(bool data_ok) {
++  return data_ok ? "DATA_OK=1 OPEN_ERRNO=0\n" : "DATA_OK=0 OPEN_ERRNO=13\n";
++}
++
+ struct Config {
+   bool on = false;
+   int max_attempts = kMaxAttemptsDefault;
+@@ -145,6 +180,7 @@ struct Result {
+   bool helper_completed = false;  // the ELV1 client returned success
+   int helper_errno = 0;
+   int attempts = 0;
++  int tries = 0;
+   int waited_ms = 0, settled_ms = 0;
+ 
+   std::string Line() const {
+@@ -207,6 +243,63 @@ Result Run(Ops& ops, const std::string& data_root, long pid) {
+   return r;
+ }
+ 
++// Fix 210 (#94): host-testable reliable orchestration with transient retry, zero settle stall on
++// failure, and resident Lapy daemon fallback when elfldr:9021 is unreachable.
++template <class Ops>
++Result RunReliable(Ops& ops, const std::string& data_root, long pid) {
++  Result r;
++  r.pid = pid;
++  r.config = Parse(ops.read_text(SwitchFile(data_root)));
++  if (!r.config.on) { r.outcome = Outcome::kOff; return r; }
++  r.attempts = AttemptCounter().fetch_add(1) + 1;
++  if (r.attempts > r.config.max_attempts) { r.outcome = Outcome::kCapped; return r; }
++  r.uid_before = ops.getuid();
++  r.euid_before = ops.geteuid();
++  r.elevated_before = r.euid_before == 0;
++  r.data_before = ops.data_write(DataProbeFile(data_root, pid));
++  if (r.elevated_before) {
++    r.backend = Backend::kAlready;
++    r.uid_after = r.uid_before;
++    r.euid_after = r.euid_before;
++    r.elevated_after = true;
++    r.data_after = ops.data_write(DataProbeFile(data_root, pid));
++    r.outcome = Outcome::kElevated;
++    return r;
++  }
++  for (int attempt = 1; attempt <= kTransientMaxTries; ++attempt) {
++    r.tries = attempt;
++    const ElevateResult e = ops.elevate_request(pid);
++    r.helper_completed = e.ok;
++    r.helper_errno = e.ok ? 0 : e.err;
++    if (e.ok) break;
++    if (!IsTransientError(e.err) || attempt >= kTransientMaxTries) break;
++    ops.sleep_ms(RetryDelayMs(attempt));
++  }
++  int waited = 0;
++  const int settle_limit = SettleLimitMs(r.helper_completed, r.config.timeout_ms);
++  while (ops.geteuid() != 0 && waited < settle_limit) {
++    ops.sleep_ms(kPollStepMs);
++    waited += kPollStepMs;
++  }
++  r.waited_ms = waited;
++  r.uid_after = ops.getuid();
++  r.euid_after = ops.geteuid();
++  r.elevated_after = r.euid_after == 0;
++  if (r.elevated_after) {
++    r.backend = Backend::kLapyElfldr;
++  } else if (ShouldTryResidentFallback(r.helper_errno)) {
++    if (ops.resident_request(pid, r.config.timeout_ms, r.waited_ms) && ops.geteuid() == 0) {
++      r.uid_after = ops.getuid();
++      r.euid_after = ops.geteuid();
++      r.elevated_after = true;
++      r.backend = Backend::kLapyResident;
++    }
++  }
++  r.data_after = ops.data_write(DataProbeFile(data_root, pid));
++  r.outcome = r.elevated_after ? Outcome::kElevated : Outcome::kNotElevated;
++  return r;
++}
++
+ #ifndef XBOX360PS5_ELEVATE_PROBE_NO_SYSTEM
+ // The one log sink the caller sets: boot.log (and the game log once it is up). AttemptEarly runs at
+ // the earliest single-threaded point, so this is the only channel for its one outcome line. 186f:
+@@ -245,6 +338,43 @@ inline bool DataWrite(const std::string& path) {
+ // or without a jailbreak backend sees nothing. On any failure it logs one calm line and carries on
+ // at UID 1 -- the app is never closed. The actual elevation is the isolated LGPL ELV1/elfldr client,
+ // called with no progress callback so it stays silent in release.
++// Fix 210 (#94): fallback probe for a resident PS5-Lapy-JB-Daemon watching /download0/elevate_proc.
++// Uses std::ofstream and std::filesystem only (fix 186f: zero raw POSIX file syscalls). Bounded to
++// kResidentProbeMs when no resident daemon picks up the request, and always cleans up its files.
++inline bool TryResidentLapy(long pid, const std::string& data_root, int& waited_ms) {
++  std::error_code ec;
++  if (!std::filesystem::is_directory(kResidentDir, ec)) return false;
++  std::filesystem::remove(kResidentResultPath, ec);
++  {
++    std::ofstream req(kResidentRequestPath, std::ios::binary | std::ios::trunc);
++    if (!req.is_open()) return false;
++    req << ResidentRequestPayload(pid);
++    req.flush();
++    if (!req.good()) {
++      std::filesystem::remove(kResidentRequestPath, ec);
++      return false;
++    }
++  }
++  int waited = 0;
++  bool acknowledged = false;
++  while ((unsigned)::geteuid() != 0) {
++    if (!acknowledged && !std::filesystem::exists(kResidentRequestPath, ec)) acknowledged = true;
++    const int cap = acknowledged ? (kResidentProbeMs + kResidentAckMs) : kResidentProbeMs;
++    if (waited >= cap) break;
++    std::this_thread::sleep_for(std::chrono::milliseconds(kResidentPollStepMs));
++    waited += kResidentPollStepMs;
++  }
++  waited_ms += waited;
++  if ((unsigned)::geteuid() == 0) {
++    const bool ok = DataWrite(DataProbeFile(data_root, pid));
++    std::ofstream res(kResidentResultPath, std::ios::binary | std::ios::trunc);
++    if (res.is_open()) { res << ResidentResultPayload(ok); res.flush(); }
++    return true;
++  }
++  std::filesystem::remove(kResidentRequestPath, ec);
++  return false;
++}
++
+ inline Result AttemptEarly(const std::string& data_root, void (*log)(const char*) = nullptr) {
+   LogCb() = log;
+   Result r;
+@@ -274,18 +404,25 @@ inline Result AttemptEarly(const std::string& data_root, void (*log)(const char*
+     r.uid_after = r.euid_after = r.euid_before;
+     r.elevated_after = true;
+     r.outcome = Outcome::kElevated;
+-    Log("Unlimited write speed (fix 186): already running as root (euid 0).");
++    Log("Unlimited write speed (fix 186): already running as root (euid 0, backend=already-root).");
+     return r;
+   }
+ 
+   r.data_before = DataWrite(DataProbeFile(data_root, pid));
+-  errno = 0;
+-  const int rc = lapy_elevation_request((int32_t)pid, kHelperPath, nullptr);  // silent client
+-  r.helper_completed = rc == 0;
+-  r.helper_errno = rc == 0 ? 0 : (errno ? errno : EIO);
++  for (int attempt = 1; attempt <= kTransientMaxTries; ++attempt) {
++    r.tries = attempt;
++    errno = 0;
++    const int rc = lapy_elevation_request((int32_t)pid, kHelperPath, nullptr);  // silent client
++    r.helper_completed = rc == 0;
++    r.helper_errno = rc == 0 ? 0 : (errno ? errno : EIO);
++    if (r.helper_completed) break;
++    if (!IsTransientError(r.helper_errno) || attempt >= kTransientMaxTries) break;
++    std::this_thread::sleep_for(std::chrono::milliseconds(RetryDelayMs(attempt)));
++  }
+ 
+   int waited = 0;
+-  while ((unsigned)::geteuid() != 0 && waited < r.config.timeout_ms) {
++  const int settle_limit = SettleLimitMs(r.helper_completed, r.config.timeout_ms);
++  while ((unsigned)::geteuid() != 0 && waited < settle_limit) {
+     std::this_thread::sleep_for(std::chrono::milliseconds(kPollStepMs));
+     waited += kPollStepMs;
+   }
+@@ -293,20 +430,37 @@ inline Result AttemptEarly(const std::string& data_root, void (*log)(const char*
+   r.euid_after = (unsigned)::geteuid();
+   r.uid_after = r.euid_after;
+   r.elevated_after = r.euid_after == 0;
++  bool tried_resident = false;
++  if (r.elevated_after) {
++    r.backend = Backend::kLapyElfldr;
++  } else if (ShouldTryResidentFallback(r.helper_errno)) {
++    tried_resident = true;
++    if (TryResidentLapy(pid, data_root, r.waited_ms) && (unsigned)::geteuid() == 0) {
++      r.euid_after = (unsigned)::geteuid();
++      r.uid_after = r.euid_after;
++      r.elevated_after = true;
++      r.backend = Backend::kLapyResident;
++    }
++  }
+   r.data_after = DataWrite(DataProbeFile(data_root, pid));
+-  r.backend = r.elevated_after ? Backend::kLapyElfldr : Backend::kNone;
+   r.outcome = r.elevated_after ? Outcome::kElevated : Outcome::kNotElevated;
+   if (r.elevated_after) {
+-    Log("Unlimited write speed (fix 186): root granted (euid 0); the per-app write limit is lifted.");
++    char msg[224];
++    std::snprintf(msg, sizeof(msg),
++                  "Unlimited write speed (fix 186): root granted (euid 0, backend=%s, tries=%d, "
++                  "waited=%dms); the per-app write limit is lifted.",
++                  BackendName(r.backend), r.tries, r.waited_ms);
++    Log(msg);
+   } else {
+-    // One concise, diagnosable line: the client's errno tells the stage -- a connect refusal
+-    // (ECONNREFUSED) means no root backend is listening on 127.0.0.1:9021, EACCES/EPROTO mean the
+-    // handshake was reached but rejected. Still no scary multi-line trace for ordinary users.
+-    char msg[192];
++    // One concise, diagnosable line: ECONNREFUSED means no elfldr on 127.0.0.1:9021, EBUSY/EACCES
++    // mean the helper rejected preflight/apply. Returned without the old 8 s stall.
++    char msg[256];
+     std::snprintf(msg, sizeof(msg),
+-                  "Unlimited write speed (fix 186): could not elevate (client errno=%d; a connect "
+-                  "refusal = no root backend on 127.0.0.1:9021); running normally at UID 1.",
+-                  r.helper_errno);
++                  "Unlimited write speed (fix 186): could not elevate (tried=%s, tries=%d, "
++                  "client errno=%d, waited=%dms; a connect refusal = no root backend on "
++                  "127.0.0.1:9021); running normally at UID 1.",
++                  tried_resident ? "lapy-elfldr-9021,lapy-resident" : "lapy-elfldr-9021",
++                  r.tries, r.helper_errno, r.waited_ms);
+     Log(msg);
+   }
+   return r;
+diff --git a/port/vendor/lapy/lapy_elevation_client.c b/port/vendor/lapy/lapy_elevation_client.c
+index af722a3..6a30042 100644
+--- a/port/vendor/lapy/lapy_elevation_client.c
++++ b/port/vendor/lapy/lapy_elevation_client.c
+@@ -69,6 +69,7 @@ static int status_errno(uint32_t status) {
+     case LAPY_ELEVATION_TARGET_MISMATCH: return ESRCH;
+     case LAPY_ELEVATION_UNAVAILABLE: return ENOENT;
+     case LAPY_ELEVATION_PREPARE_FAILED: return EPERM;
++    case LAPY_ELEVATION_APPLY_FAILED: return EBUSY;
+     case LAPY_ELEVATION_TRANSPORT_ERROR: return ETIMEDOUT;
+     case LAPY_ELEVATION_OK: return 0;
+     default: return EACCES;
