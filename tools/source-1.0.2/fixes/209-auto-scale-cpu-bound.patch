@@ -1,0 +1,239 @@
+diff --git a/include/xbox360ps5/auto_scale.hpp b/include/xbox360ps5/auto_scale.hpp
+--- a/include/xbox360ps5/auto_scale.hpp
++++ b/include/xbox360ps5/auto_scale.hpp
+@@ -12,6 +12,27 @@
+ // and the verdict (game-settings/<TITLE ID>.scale.txt) holds 1x from the next start. Resetting the
+ // game's own settings removes it. An explicit 1x or 2x (the general setting or the game's own)
+ // is used as it is; fix 150g's 1x for Kinect Sports comes after.
++// Fix 209: the speed rule says 1x only when the host GPU is the limit at 2x. The Sims 3 (454108E2)
++// got "1x speed: median 27.9" although 1x was no faster there: at 2x the host GPU was busy about 45%
++// of the time and the GPU command thread's own CPU work set the frame (25-28 ms a frame at either
++// scale), so 1x only halved GPU time that was not the limit. Every second the watch also gets the
++// share of it the host GPU was busy (fix 49's GPU busy), the share the GPU command thread waited for
++// the GPU (fix 49's "waiting for the GPU": every cause but pipelines) and the part of that spent on
++// readbacks and queries (fix 49's synchronisation: memexport and resolve readbacks, queries; the GPU
++// work is waited for, so 1x shortens the frame although the GPU is not busy most of the time). Under
++// kMinSwaps the verdict needs, over the same windows, a median busy share of kGpuLimitBusy or more,
++// a median wait share of kGpuLimitWaits or more, or a median readback and query share of
++// kGpuLimitSync or more. Otherwise the game keeps 2x, the log says why once a session, and the watch
++// goes on (a later GPU-bound stretch still decides). A window is measured when more than half of its
++// seconds had GPU timestamps; with more than half of the windows measured the rule applies, else it
++// is fix 163's rule. The memory verdicts are unchanged. A speed verdict saved by fix 163's rule
++// before this fix (no "; the GPU is the limit (" or "; GPU busy not measured" in it) is no verdict:
++// the game tries 2x again and the watch decides anew. The busy threshold, from the console logs'
++// 30 s windows at 2x under 28 game swaps a second: The Sims 3 41-46% busy (no GPU waits with fix
++// 184), Red Dead Redemption 36-42% (its GPU command thread's own work too), Halo: Reach 36-40%
++// (readback waits), Battlefield 3 up to 47%; Grand Theft Auto IV, the GPU-heaviest game at 2x,
++// 73-85% (fix 49 reads 85% as GPU-bound). The waits: fix 49's GPU-bound reading of 400 ms/s for
++// frames in flight and its synchronisation reading of 250 ms/s for readbacks and queries.
+ #pragma once
+ #include <algorithm>
+ #include <cstdint>
+@@ -29,6 +50,10 @@ inline constexpr double kPlaying = 1.0;       // a window under it is not play (
+ inline constexpr int kWarmupSeconds = 60;     // the first minute (loading, menus) does not count
+ inline constexpr int kWindowSeconds = 30;
+ inline constexpr size_t kWindows = 6;         // three minutes of play
++#define XBOX360PS5_AUTO_SCALE_GPU_LIMIT 1  // fix 209 (the host checks look for it)
++inline constexpr double kGpuLimitBusy = 0.70;   // fix 209: the host GPU busy this share of the time
++inline constexpr double kGpuLimitWaits = 0.40;  // fix 209: or the GPU thread waiting for the GPU
++inline constexpr double kGpuLimitSync = 0.25;   // fix 209: or waiting for readbacks and queries
+ 
+ // The choice a game runs with (0 1x, 1 2x) and why, for the start line.
+ struct Start {
+@@ -59,7 +84,12 @@ inline const char* TriggerName(Trigger t) {
+ inline std::string VerdictText(Trigger trigger, const std::string& numbers) {
+   return std::string("1x ") + TriggerName(trigger) + ": " + numbers;
+ }
+-inline bool SaysOneX(const std::string& text) { return text.rfind("1x ", 0) == 0; }
++// Fix 209: a speed verdict saved by fix 163's rule before fix 209, without the GPU: no verdict.
++inline bool OldSpeedVerdict(const std::string& text) {
++  return text.rfind("1x speed: ", 0) == 0 && text.find("; the GPU is the limit (") == std::string::npos &&
++         text.find("; GPU busy not measured") == std::string::npos;
++}
++inline bool SaysOneX(const std::string& text) { return text.rfind("1x ", 0) == 0 && !OldSpeedVerdict(text); }
+ 
+ inline double Median(std::vector<double> values) {
+   if (values.empty()) return 0;
+@@ -80,9 +110,33 @@ class Watch {
+   Trigger trigger() const { return trigger_; }
+   const std::string& numbers() const { return numbers_; }
+   const std::vector<double>& windows() const { return windows_; }
++  // Fix 209: each window's GPU busy share, GPU wait share and readback and query share (-1: not
++  // measured).
++  const std::vector<double>& gpu_busy() const { return gpu_busy_; }
++  const std::vector<double>& gpu_waits() const { return gpu_waits_; }
++  const std::vector<double>& gpu_sync() const { return gpu_sync_; }
++
++  // Fix 209: the GPU over the second the next Second() reports: whether it was measured (GPU
++  // timestamps), the share of the second the host GPU was busy, the share the GPU command thread
++  // waited for the GPU (every cause but pipelines) and the part of it for readbacks and queries.
++  void Gpu(bool measured, double busy, double waits, double sync = 0) {
++    gpu_measured_ = measured;
++    gpu_second_busy_ = busy;
++    gpu_second_waits_ = waits;
++    gpu_second_sync_ = sync;
++  }
++  // Fix 209: why the speed rule kept 2x, the first time it did ("" otherwise, and after that).
++  std::string TakeHeld() {
++    if (!held_new_) return "";
++    held_new_ = false;
++    return held_;
++  }
++  const std::string& held() const { return held_; }
+ 
+   // `seconds` since the game started; `swaps` its swaps a second over the last second.
+   Trigger Second(double seconds, double swaps) {
++    const bool gpu_measured = gpu_measured_;  // fix 209: Gpu() covers one second only
++    gpu_measured_ = false;
+     if (!active_ || decided() || seconds < kWarmupSeconds) return Trigger::none;
+     const long window = long((seconds - kWarmupSeconds) / kWindowSeconds);
+     if (window != window_) {
+@@ -91,6 +145,12 @@ class Watch {
+     }
+     sum_ += swaps;
+     ++count_;
++    if (gpu_measured) {
++      gpu_busy_sum_ += gpu_second_busy_;
++      gpu_waits_sum_ += gpu_second_waits_;
++      gpu_sync_sum_ += gpu_second_sync_;
++      ++gpu_count_;
++    }
+     return trigger_;
+   }
+   // `floor_hit`: fix 117b's or 117d's floor; `detail` goes into the verdict.
+@@ -107,23 +167,63 @@ class Watch {
+       const double mean = sum_ / count_;
+       if (mean >= kPlaying) {
+         windows_.push_back(mean);
+-        if (windows_.size() > kWindows) windows_.erase(windows_.begin());
++        // Fix 209: the window's GPU, when more than half of its seconds measured it.
++        const bool measured = gpu_count_ * 2 > count_;
++        gpu_busy_.push_back(measured ? gpu_busy_sum_ / gpu_count_ : -1);
++        gpu_waits_.push_back(measured ? gpu_waits_sum_ / gpu_count_ : -1);
++        gpu_sync_.push_back(measured ? gpu_sync_sum_ / gpu_count_ : -1);
++        if (windows_.size() > kWindows) {
++          windows_.erase(windows_.begin());
++          gpu_busy_.erase(gpu_busy_.begin());
++          gpu_waits_.erase(gpu_waits_.begin());
++          gpu_sync_.erase(gpu_sync_.begin());
++        }
+         if (windows_.size() == kWindows && Median(windows_) < kMinSwaps) {
+-          trigger_ = Trigger::speed;
+           char text[160];
+           std::snprintf(text, sizeof(text), "median %.1f game swaps/s over %zu windows of %d s (", Median(windows_),
+                         windows_.size(), kWindowSeconds);
+-          numbers_ = text;
++          std::string numbers = text;
+           for (size_t i = 0; i < windows_.size(); ++i) {
+             std::snprintf(text, sizeof(text), "%s%.1f", i ? " " : "", windows_[i]);
+-            numbers_ += text;
++            numbers += text;
++          }
++          numbers += "), under " + std::to_string(int(kMinSwaps));
++          // Fix 209: 1x only when the host GPU is the limit (or it was not measured: fix 163's rule).
++          std::vector<double> busy, waits, sync;
++          for (size_t i = 0; i < windows_.size(); ++i) {
++            if (gpu_busy_[i] < 0) continue;
++            busy.push_back(gpu_busy_[i]);
++            waits.push_back(gpu_waits_[i]);
++            sync.push_back(gpu_sync_[i]);
++          }
++          const bool gpu_known = busy.size() * 2 > windows_.size();
++          const double busy_share = Median(busy), waits_share = Median(waits), sync_share = Median(sync);
++          if (gpu_known) {
++            std::snprintf(text, sizeof(text), "busy %.0f%%, waiting for the GPU %.0f%%, for readbacks and queries %.0f%%",
++                          busy_share * 100, waits_share * 100, sync_share * 100);
++          } else {
++            std::snprintf(text, sizeof(text), "GPU busy not measured");
++          }
++          if (gpu_known && busy_share < kGpuLimitBusy && waits_share < kGpuLimitWaits && sync_share < kGpuLimitSync) {
++            if (held_.empty()) held_new_ = true;
++            char limits[96];
++            std::snprintf(limits, sizeof(limits), "; under %.0f%%, %.0f%% and %.0f%%); ", kGpuLimitBusy * 100,
++                          kGpuLimitWaits * 100, kGpuLimitSync * 100);
++            held_ = std::string("the GPU is not the limit (") + text + limits + numbers;
++          } else {
++            trigger_ = Trigger::speed;
++            numbers_ = numbers + (gpu_known ? std::string("; the GPU is the limit (") + text + ")"
++                                            : std::string("; ") + text);
+           }
+-          numbers_ += "), under " + std::to_string(int(kMinSwaps));
+         }
+       }
+     }
+     sum_ = 0;
+     count_ = 0;
++    gpu_busy_sum_ = 0;
++    gpu_waits_sum_ = 0;
++    gpu_sync_sum_ = 0;
++    gpu_count_ = 0;
+   }
+   bool active_ = false;
+   Trigger trigger_ = Trigger::none;
+@@ -132,6 +232,14 @@ class Watch {
+   long window_ = -1;
+   double sum_ = 0;
+   int count_ = 0;
++  // Fix 209: the GPU of this window's seconds, of the last kWindows windows, and of the next second.
++  std::vector<double> gpu_busy_, gpu_waits_, gpu_sync_;
++  double gpu_busy_sum_ = 0, gpu_waits_sum_ = 0, gpu_sync_sum_ = 0;
++  int gpu_count_ = 0;
++  bool gpu_measured_ = false;
++  double gpu_second_busy_ = 0, gpu_second_waits_ = 0, gpu_second_sync_ = 0;
++  std::string held_;
++  bool held_new_ = false;
+ };
+ 
+ // The running game's watch, its title and whether the player was told (once a session).
+diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
+--- a/src/canary_game_main.cpp
++++ b/src/canary_game_main.cpp
+@@ -4084,7 +4084,9 @@ int main(int argc, char** argv) {
+           XELOGW("Resolution scale (fix 163): {} runs at {}x: {} ({}){}{}",
+                  settings_title.empty() ? std::string("no identified title") : settings_title, running, start.why,
+                  own_draw != overrides.end() ? "the game's own setting" : "the general setting",
+-                 verdict.empty() ? std::string() : "; verdict: " + verdict,
++                 verdict.empty() ? std::string()
++                                 : "; verdict: " + verdict +
++                                       (as::OldSpeedVerdict(verdict) ? " (fix 163's rule before fix 209: not used)" : ""),
+                  start.choice == 1 && running == 1 ? "; fix 150g keeps it at 1x" : "");
+           as::session().Begin(settings_title,
+                               chosen_scale == as::kAutomatic && running == 2 && !settings_title.empty());
+@@ -4593,9 +4595,37 @@ int main(int argc, char** argv) {
+             fps = float(frames - sampled_frames) / elapsed;
+             const float swaps_this_second = float(swaps - sampled_swaps) / elapsed;
+             swaps_sum += swaps_this_second;
++            // Fix 209: the host GPU over this second for Automatic's speed rule: the share of it the GPU
++            // was busy (fix 49's timestamps), the share the GPU thread waited for the GPU (fix 49's
++            // "waiting for the GPU": every cause but pipelines) and the part for readbacks and queries.
++            {
++              namespace fc = xbox360ps5::frame_cost;
++              static uint64_t gpu_busy_seen = 0, gpu_samples_seen = 0, gpu_wait_seen = 0, gpu_sync_seen = 0;
++              const uint64_t gpu_busy_now = fc::totals.gpu_busy_ns.load(std::memory_order_relaxed);
++              const uint64_t gpu_samples_now = fc::totals.gpu_samples.load(std::memory_order_relaxed);
++              const uint64_t gpu_sync_now = fc::totals.wait_ns[fc::kMemexport].load(std::memory_order_relaxed) +
++                                            fc::totals.wait_ns[fc::kResolve].load(std::memory_order_relaxed) +
++                                            fc::totals.wait_ns[fc::kQuery].load(std::memory_order_relaxed);
++              const uint64_t gpu_wait_now = gpu_sync_now +
++                                            fc::totals.wait_ns[fc::kOther].load(std::memory_order_relaxed) +
++                                            fc::totals.wait_ns[fc::kThrottle].load(std::memory_order_relaxed);
++              const double second_ns = std::max(double(elapsed), 0.001) * 1e9;
++              xbox360ps5::auto_scale::session().watch.Gpu(fc::timestamps.load() && gpu_samples_now != gpu_samples_seen,
++                                                          double(gpu_busy_now - gpu_busy_seen) / second_ns,
++                                                          double(gpu_wait_now - gpu_wait_seen) / second_ns,
++                                                          double(gpu_sync_now - gpu_sync_seen) / second_ns);
++              gpu_busy_seen = gpu_busy_now;
++              gpu_samples_seen = gpu_samples_now;
++              gpu_wait_seen = gpu_wait_now;
++              gpu_sync_seen = gpu_sync_now;
++            }
+             // Fix 163: Automatic at 2x: the frame rate in play.
+             NoteAutoScaleVerdict(xbox360ps5::auto_scale::session().watch.Second(
+                 std::chrono::duration<double>(at - watch_started).count(), swaps_this_second));
++            // Fix 209: under 28 at 2x while the host GPU is not the limit: 2x stays; the log says why, once.
++            if (const std::string held = xbox360ps5::auto_scale::session().watch.TakeHeld(); !held.empty())
++              XELOGW("Resolution scale (fix 209): {} stays at 2x, no speed verdict: {}",
++                     xbox360ps5::auto_scale::session().title, held);
+             sampled_swaps = swaps;
+             sample_at = at; sampled_frames = frames;
+             const double watch_seconds=std::chrono::duration<double>(at-watch_started).count();
