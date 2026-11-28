@@ -1,5 +1,5 @@
 diff --git a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc
-index b73c5f9..8481ea0 100644
+index b73c5f9..48f5c89 100644
 --- a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc
 +++ b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc
 @@ -40,6 +40,7 @@
@@ -23,18 +23,14 @@ index b73c5f9..8481ea0 100644
      } else if (report.jumps != logged_jumps) {
        logged_jumps = report.jumps;
        XELOGW("Virtual Kinect: the phone's distance jumped from {:.2f} to {:.2f} m between two frames "
-@@ -1302,8 +1305,15 @@ X_HRESULT SkeletonGetNextFrame(KernelState* kernel_state, uint32_t wait_ms,
-   }
-   // 1.0.5: the phone's pose as it came and the title's hands, kept for motion-*.xmr
+@@ -1304,6 +1307,12 @@ X_HRESULT SkeletonGetNextFrame(KernelState* kernel_state, uint32_t wait_ms,
    // (motion_record.hpp; saved when the guide opens).
--  xbox360ps5::motion::motion_recorder.Add(xbox360ps5::motion::Snapshot(),
-+  const auto raw_phone_pose = xbox360ps5::motion::Snapshot();
-+  xbox360ps5::motion::motion_recorder.Add(raw_phone_pose,
+   xbox360ps5::motion::motion_recorder.Add(xbox360ps5::motion::Snapshot(),
                                            xbox360ps5::motion::SnapshotGameHands(), clock::now());
 +  {
 +    // Fix 211 (#95): log sideways hip x and depth every ~5 s for every Kinect title.
 +    static xbox360ps5::motion::SidewaysPlaceTracker place_log;
-+    place_log.Observe(raw_phone_pose, pose);
++    place_log.Observe(xbox360ps5::motion::Snapshot(), pose);
 +    if (const auto line = place_log.TakeLineIfDue()) XELOGW("{}", *line);
 +  }
    const uint32_t tracking_id =
