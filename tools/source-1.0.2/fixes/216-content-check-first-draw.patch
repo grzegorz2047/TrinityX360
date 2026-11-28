@@ -1,0 +1,448 @@
+diff --git a/.deps/xenia-canary/src/xenia/gpu/command_processor.h b/.deps/xenia-canary/src/xenia/gpu/command_processor.h
+--- a/.deps/xenia-canary/src/xenia/gpu/command_processor.h
++++ b/.deps/xenia-canary/src/xenia/gpu/command_processor.h
+@@ -323,8 +323,9 @@ class CommandProcessor {
+   virtual void PollCompletedSubmission() {}
+ 
+   // Fix 125: at the start of each part of the ring, the shared memory's units
+-  // checked by content (the Vulkan command processor's shared memory).
+-  virtual void CheckContentUnits() {}
++  // checked by content (the Vulkan command processor's shared memory). Fix
++  // 216: the check is due from here until the part's first reader.
++  virtual void BeginContentCheckPart() {}
+ 
+   // Used by strict ZPD to distinguish normal in flight latency from a
+   // genuinely stuck report.
+diff --git a/.deps/xenia-canary/src/xenia/gpu/content_check_placement.h b/.deps/xenia-canary/src/xenia/gpu/content_check_placement.h
+new file mode 100644
+--- /dev/null
++++ b/.deps/xenia-canary/src/xenia/gpu/content_check_placement.h
+@@ -0,0 +1,162 @@
++/**
++ ******************************************************************************
++ * Xbox360PS5: fix 216, fix 125's content check runs at the first reader of   *
++ * each part of the ring instead of at its start.                             *
++ ******************************************************************************
++ * Fix 125 hashes every unit checked by content at the start of each part of
++ * the ring (fix 87's epoch, one ExecutePrimaryBuffer). The Sims 3 in live mode
++ * publishes 6-7 parts a frame, so each of its ~1,400-1,700 checked units was
++ * hashed ~6 times a frame (about 10,000 hashes, 39 MiB) while only ~37-59
++ * changed: 4.4-5.1 ms a frame of the GPU command thread
++ * (research/sims3-perf-108).
++ *
++ * Fix 87's rule is what a part of the ring reads was written before the part
++ * was published. A check protects the reads that follow it, so it only has to
++ * come before the part's first read of the GPU copy of guest memory, not at
++ * the part's start. The readers on the GPU command thread are:
++ *  - a draw (IssueDraw): vertex and index data, textures (also cached ones,
++ *    which trust their watches), memory export ranges and their readback;
++ *  - a resolve (IssueCopy, also reached from a draw in copy mode): its
++ *    RequestRange of the destination keeps the bytes a partial copy leaves;
++ *  - the swap (IssueSwap): the front buffer texture;
++ *  - any other RequestRange (none today; there as a safety net).
++ * Each runs the part's check first, once per part. A part that reaches none of
++ * them is not hashed at all; its writes are found by the next part's check,
++ * which still comes before that part's first read. Checking later never
++ * misses a change an earlier check would have found: the hash is compared
++ * with the bytes of the unit's last upload, and only uploads (readers) change
++ * it.
++ *  - Indirect buffers run inside their part (no new epoch): their draws are
++ *    the part's readers like any other.
++ *  - Parts do not nest: ExecutePrimaryBuffer runs only from the GPU command
++ *    thread's loop. A part left without a reader keeps its check due, and the
++ *    next part's start counts it as skipped and makes the check due again.
++ *  - "Parts skipped" counts parts whose list of checked units was not empty.
++ *    The list drops units no longer checked (aged, forgotten, GPU-written)
++ *    only when a check runs, so after every listed unit stopped being checked
++ *    the parts up to the next reader still count, though nothing would have
++ *    been hashed in them. The count is an upper bound of the parts saved.
++ *  - The swap is a reader: it checks before the front buffer is taken, and
++ *    before fix 125's 120-frame report ages the units.
++ *
++ * content-checked.txt in the title folder can bring back fix 125's placement
++ * for a comparison: a line "at part start" (or "at-part-start"); "at first
++ * reader" is the default. Read again at most once a second at the swap, while
++ * fix 125's checks are on.
++ ******************************************************************************
++ */
++
++#ifndef XENIA_GPU_CONTENT_CHECK_PLACEMENT_H_
++#define XENIA_GPU_CONTENT_CHECK_PLACEMENT_H_
++
++#include <cstdint>
++#include <string>
++#include <string_view>
++
++namespace xe {
++namespace gpu {
++namespace content_check {
++
++enum class Placement : uint8_t {
++  kFirstReader,  // fix 216 (default)
++  kPartStart,    // fix 125's placement
++};
++
++// What reads the GPU copy of guest memory first in a part.
++enum Reader : uint8_t {
++  kReaderDraw,
++  kReaderCopy,
++  kReaderSwap,
++  kReaderRequest,
++  kReaderCount,
++};
++
++// The lines of content-checked.txt: "#" starts a comment, case, blanks,
++// hyphens and underscores do not matter. Returns the lines not understood; the
++// last line understood decides.
++inline int ParseSwitchFile(std::string_view text, Placement& placement) {
++  int not_understood = 0;
++  size_t begin = 0;
++  while (begin <= text.size()) {
++    size_t end = text.find('\n', begin);
++    if (end == std::string_view::npos) end = text.size();
++    std::string_view line = text.substr(begin, end - begin);
++    const size_t hash = line.find('#');
++    if (hash != std::string_view::npos) line = line.substr(0, hash);
++    std::string words;
++    for (const char raw : line) {
++      char c = raw;
++      if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
++      if (c == ' ' || c == '\t' || c == '\r' || c == '-' || c == '_') continue;
++      words += c;
++    }
++    if (words == "atpartstart") {
++      placement = Placement::kPartStart;
++    } else if (words == "atfirstreader" || words == "atfirstdraw") {
++      placement = Placement::kFirstReader;
++    } else if (!words.empty()) {
++      ++not_understood;
++    }
++    begin = end + 1;
++  }
++  return not_understood;
++}
++
++// GPU command thread only: whether the current part's check is still due.
++class PartGate {
++ public:
++  // At the start of a part of the ring; true when the check runs now (fix
++  // 125's placement). has_units: there are units to check.
++  bool BeginPart(Placement placement, bool has_units) {
++    if (due_ && due_has_units_) {
++      ++skipped_;  // The last part reached no reader.
++    }
++    if (placement == Placement::kPartStart) {
++      due_ = false;
++      return true;
++    }
++    due_ = true;
++    due_has_units_ = has_units;
++    return false;
++  }
++  // Before a reader of the GPU copy; true at the part's first reader only.
++  bool BeforeReader(Reader reader) {
++    if (!due_) {
++      return false;
++    }
++    due_ = false;
++    if (due_has_units_ && reader < kReaderCount) {
++      ++first_readers_[reader];
++    }
++    return true;
++  }
++  bool due() const { return due_; }
++  // Parts with units to check that reached no reader, and which reader came
++  // first in the others, since the last call; then zero.
++  uint64_t TakeSkipped() {
++    const uint64_t value = skipped_;
++    skipped_ = 0;
++    return value;
++  }
++  uint64_t TakeFirstReaders(Reader reader) {
++    const uint64_t value = first_readers_[reader];
++    first_readers_[reader] = 0;
++    return value;
++  }
++
++ private:
++  bool due_ = false, due_has_units_ = false;
++  uint64_t skipped_ = 0;
++  uint64_t first_readers_[kReaderCount] = {};
++};
++
++inline const char* PlacementName(Placement placement) {
++  return placement == Placement::kPartStart ? "at part start"
++                                            : "at the first reader";
++}
++
++}  // namespace content_check
++}  // namespace gpu
++}  // namespace xe
++
++#endif  // XENIA_GPU_CONTENT_CHECK_PLACEMENT_H_
+diff --git a/.deps/xenia-canary/src/xenia/gpu/pm4_command_processor_implement.h b/.deps/xenia-canary/src/xenia/gpu/pm4_command_processor_implement.h
+--- a/.deps/xenia-canary/src/xenia/gpu/pm4_command_processor_implement.h
++++ b/.deps/xenia-canary/src/xenia/gpu/pm4_command_processor_implement.h
+@@ -1534,7 +1534,9 @@ uint32_t COMMAND_PROCESSOR::ExecutePrimaryBuffer(uint32_t read_index,
+ #endif
+ #if XE_PLATFORM_PS5
+   // Fix 125: memory checked by content, before this part's draws read it.
+-  CheckContentUnits();
++  // Fix 216: due from here, hashed at the part's first draw, resolve or swap
++  // (content_check_placement.h); here with fix 125's placement.
++  BeginContentCheckPart();
+ #endif
+ 
+   // Execute commands!
+diff --git a/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc b/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc
+@@ -474,8 +474,25 @@ void SharedMemory::AgeUnwatchedPages() {
+   }
+ }
+ 
+-// Fix 125: see content_check_policy.h. GPU command thread, at the start of
+-// each part of the ring.
++// Fix 216 (content_check_placement.h): GPU command thread, at the start of
++// each part of the ring (ExecutePrimaryBuffer, after fix 87's epoch). With fix
++// 125's placement the check runs here; otherwise it is due until the part's
++// first reader of the GPU copy (CheckContentUnitsBeforeRead), and a part that
++// reaches none is not hashed. has_units only feeds the skipped-parts counter:
++// checked_list_ keeps units no longer checked until the next check drops them,
++// so the counter is an upper bound (content_check_placement.h).
++void SharedMemory::BeginContentCheckPart() {
++  const bool has_units =
++      !checked_list_.empty() ||
++      checked_new_count_.load(std::memory_order_relaxed) != 0;
++  if (content_part_.BeginPart(content_placement_, has_units)) {
++    CheckContentUnits();
++  }
++}
++
++// Fix 125: see content_check_policy.h. GPU command thread, before the first
++// read of the GPU copy in each part of the ring (fix 216), or at the part's
++// start with fix 125's placement.
+ void SharedMemory::CheckContentUnits() {
+   if (checked_new_count_.load(std::memory_order_acquire)) {
+     auto global_lock = global_critical_region_.Acquire();
+@@ -1047,13 +1064,26 @@ void SharedMemory::ReportRequestCacheStats() {
+   for (const uint64_t word : checked_bits_) {
+     checked_now += xe::bit_count(word);
+   }
++  // Fix 216: where the check ran, the parts with units to check that reached
++  // no reader (not hashed), and the first reader of the parts checked.
++  namespace ccp = content_check;
++  const uint64_t parts_skipped = content_part_.TakeSkipped();
++  const uint64_t first_draws = content_part_.TakeFirstReaders(ccp::kReaderDraw);
++  const uint64_t first_copies = content_part_.TakeFirstReaders(ccp::kReaderCopy);
++  const uint64_t first_swaps = content_part_.TakeFirstReaders(ccp::kReaderSwap);
++  const uint64_t first_requests =
++      content_part_.TakeFirstReaders(ccp::kReaderRequest);
+   XELOGW("Performance content-checked units (fix 125, {}): {} checked; {} started, {} watched again; "
+-         "{} parts of the ring checked, {} hashes ({} MiB), {} changed; {:.1f} ms checking",
++         "{} parts of the ring checked, {} hashes ({} MiB), {} changed; {:.1f} ms checking; "
++         "fix 216: {}, {} parts skipped with no reader; first reader {} draws, {} resolves, "
++         "{} swaps, {} requests",
+          ContentChecksEnabled() ? "on" : "off", checked_now,
+          checked_started_.exchange(0, std::memory_order_relaxed),
+          checked_stopped_.exchange(0, std::memory_order_relaxed), checked_parts_,
+          checked_hashes_, (checked_hashes_ << page_size_log2_) >> 20,
+-         checked_found_changed_, double(checked_ticks_ns_) / 1e6);
++         checked_found_changed_, double(checked_ticks_ns_) / 1e6,
++         ccp::PlacementName(content_placement_), parts_skipped, first_draws,
++         first_copies, first_swaps, first_requests);
+   checked_parts_ = checked_hashes_ = checked_found_changed_ = checked_ticks_ns_ = 0;
+   upload_bytes_ = upload_chunks_ = lock_free_hits_ = 0;
+   unwatched_skips_ = unwatched_uploads_ = unwatched_rewatched_ = 0;
+@@ -1086,6 +1116,10 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
+   }
+ 
+ #if XE_PLATFORM_PS5
++  // Fix 216: the part's content check before its first read of the GPU copy.
++  // Draws, resolves and the swap run it at their start; this catches any other
++  // request (none today) before the validity bits and caches below.
++  CheckContentUnitsBeforeRead(content_check::kReaderRequest);
+   // Kept GPU-written units are compared with the guest's bytes and watched
+   // again a few milliseconds after their page was opened.
+   if (kept_pending.load(std::memory_order_relaxed)) {
+diff --git a/.deps/xenia-canary/src/xenia/gpu/shared_memory.h b/.deps/xenia-canary/src/xenia/gpu/shared_memory.h
+--- a/.deps/xenia-canary/src/xenia/gpu/shared_memory.h
++++ b/.deps/xenia-canary/src/xenia/gpu/shared_memory.h
+@@ -16,6 +16,7 @@
+ #include "xenia/memory.h"
+ #if XE_PLATFORM_PS5
+ #include "xbox360ps5/validated_range_cache.hpp"
++#include "xenia/gpu/content_check_placement.h"  // fix 216
+ #endif
+ 
+ namespace xe {
+@@ -92,10 +93,28 @@ class SharedMemory {
+   // Fix 36: the guest frame, for unwatched units unchanged over frames (GPU
+   // command thread, at each swap).
+   void SetUnwatchedFrame(uint64_t frame) { unwatched_frame_ = uint32_t(frame); }
+-  // Fix 125: at the start of each part of the ring (GPU command thread), the
+-  // units checked by content are hashed; a changed one is invalidated and its
+-  // watches fire.
++  // Fix 125: the units checked by content are hashed (GPU command thread); a
++  // changed one is invalidated and its watches fire.
+   void CheckContentUnits();
++  // Fix 216 (content_check_placement.h): at the start of each part of the
++  // ring. The check waits for the part's first reader of the GPU copy (or runs
++  // now with fix 125's placement).
++  void BeginContentCheckPart();
++  // Fix 216: before anything on the GPU command thread reads the GPU copy (a
++  // draw, a resolve, the swap, a request); the part's check at its first one.
++  void CheckContentUnitsBeforeRead(content_check::Reader reader) {
++    if (content_part_.due() && content_part_.BeforeReader(reader)) {
++      CheckContentUnits();
++    }
++  }
++  void SetContentCheckPlacement(content_check::Placement placement) {
++    content_placement_ = placement;
++  }
++  content_check::Placement content_check_placement() const {
++    return content_placement_;
++  }
++  // Fix 216: whether fix 125's checks are on (for the placement's log line).
++  bool content_checks_enabled() const { return ContentChecksEnabled(); }
+ #endif
+   // GPU-thread counters only; no clocks, atomics or log writes per upload.
+   void RecordUploadBytes(uint64_t bytes) {
+@@ -283,6 +302,11 @@ class SharedMemory {
+   std::atomic<uint64_t> checked_started_{0}, checked_stopped_{0};
+   uint64_t checked_parts_ = 0, checked_hashes_ = 0, checked_found_changed_ = 0,
+            checked_ticks_ns_ = 0;
++  // Fix 216: where the check runs, and whether this part's is still due (GPU
++  // command thread only).
++  content_check::Placement content_placement_ =
++      content_check::Placement::kFirstReader;
++  content_check::PartGate content_part_;
+   std::vector<uint8_t> unit_heat_;       // Recent write faults per unit.
+   std::vector<uint64_t> unwatched_bits_;  // Left unwatched, compared by content.
+   std::vector<uint64_t> unwatched_seen_bits_;  // unit_hash_ is of the GPU copy.
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -1851,6 +1851,67 @@ readback_batching::SyncPoint VulkanCommandProcessor::ReadbackSyncPoint() const {
+   return point;
+ }
+ 
++#if XE_PLATFORM_PS5
++// Fix 216 (content_check_placement.h): where fix 125's check runs, from content-checked.txt in the
++// title folder when it exists ("at part start" brings back fix 125's placement), else at the
++// first reader of each part of the ring. Read at the swap, at most once a second, only while fix
++// 125's checks are on (Optimized video memory with the dynamic buffers option, and
++// gpu_content_checked_units); the line says when they are off and is written again when that
++// changes.
++static void Fix216RefreshPlacement(SharedMemory& shared_memory) {
++  namespace ccp = xe::gpu::content_check;
++  static auto checked = std::chrono::steady_clock::time_point();
++  static bool logged = false, logged_on = false, logged_from_file = false;
++  static int logged_not_understood = 0;
++  const auto now = std::chrono::steady_clock::now();
++  if (logged && now - checked < std::chrono::seconds(1)) {
++    return;
++  }
++  checked = now;
++  const bool on = shared_memory.content_checks_enabled();
++  if (!on) {
++    if (!logged || logged_on) {
++      logged = true;
++      logged_on = false;
++      XELOGW("Content-checked units (fix 216): content checks off, content-checked.txt not read");
++    }
++    return;
++  }
++  ccp::Placement next = ccp::Placement::kFirstReader;
++  int not_understood = 0;
++  bool from_file = false;
++  const char* const path = XBOX360PS5_DATA_ROOT "/content-checked.txt";
++  if (FILE* file = std::fopen(path, "rb")) {
++    std::string text;
++    char chunk[512];
++    size_t got;
++    while ((got = std::fread(chunk, 1, sizeof(chunk), file)) > 0 && text.size() < 4096) {
++      text.append(chunk, got);
++    }
++    std::fclose(file);
++    not_understood = ccp::ParseSwitchFile(text, next);
++    from_file = true;
++  }
++  if (logged && logged_on && next == shared_memory.content_check_placement() &&
++      from_file == logged_from_file && not_understood == logged_not_understood) {
++    return;
++  }
++  shared_memory.SetContentCheckPlacement(next);
++  logged = true;
++  logged_on = true;
++  logged_from_file = from_file;
++  logged_not_understood = not_understood;
++  XELOGW("Content-checked units (fix 216): content checks on, {}, from {}{}",
++         next == ccp::Placement::kPartStart
++             ? "hashed at the start of each part of the ring (fix 125's placement)"
++             : "hashed at the first draw, resolve or swap of each part of the ring, parts "
++               "with none skipped",
++         from_file ? path : "the default",
++         not_understood ? fmt::format(", {} lines not understood", not_understood)
++                        : std::string());
++}
++#endif
++
+ // Fix 134 (async_submit.h): the settings, from async-submit.txt in the title folder when it exists
+ // (read again when it changes, at most once a second), else the cvars.
+ void VulkanCommandProcessor::RefreshAsyncSubmitSettings() {
+@@ -4056,6 +4117,12 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
+                                        uint32_t frontbuffer_width,
+                                        uint32_t frontbuffer_height) {
+   SCOPE_profile_cpu_f("gpu");
++#if XE_PLATFORM_PS5
++  // Fix 216: the swap reads the front buffer: the part's content check first.
++  shared_memory_->CheckContentUnitsBeforeRead(
++      xe::gpu::content_check::kReaderSwap);
++  Fix216RefreshPlacement(*shared_memory_);
++#endif
+   EndZPDFrame();
+ #if XE_PLATFORM_PS5
+   {
+@@ -5088,6 +5155,13 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
+                                        IndexBufferInfo* index_buffer_info,
+                                        bool major_mode_explicit) {
+ #if XE_PLATFORM_PS5
++  // Fix 216: the part's content check before its first draw (or resolve, a
++  // draw in copy mode) reads anything: vertices, indices, textures, exports.
++  shared_memory_->CheckContentUnitsBeforeRead(
++      register_file_->Get<reg::RB_MODECONTROL>().edram_mode ==
++              xenos::EdramMode::kCopy
++          ? xe::gpu::content_check::kReaderCopy
++          : xe::gpu::content_check::kReaderDraw);
+   if (reader_wait::ReaderWaiting(fix157::board)) Fix157Serve(true);  // fix 157
+   // Fix 134: once the recorded commands reach the chunk size, the submission ends before this
+   // draw (handed to the worker in mode 1, submitted here in mode 2).
+@@ -6433,6 +6507,10 @@ const char* ResolveDumpFolder() {
+ 
+ bool VulkanCommandProcessor::IssueCopy() {
+ #if XE_PLATFORM_PS5
++  // Fix 216: the resolve's RequestRange keeps the bytes a partial copy leaves:
++  // the part's content check first (a no-op after the draw that led here).
++  shared_memory_->CheckContentUnitsBeforeRead(
++      xe::gpu::content_check::kReaderCopy);
+   xbox360ps5::gpu_diag::Scope ps5_stage(xbox360ps5::gpu_diag::Kind::cpu_copy);
+   xbox360ps5::frame_cost::SectionScope frame_cost_section(  // candidate 6
+       xbox360ps5::frame_cost::kCopy);
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+@@ -172,8 +172,11 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   void RestoreEdramSnapshot(const void* snapshot) override;
+ 
+   void PollCompletedSubmission() override;
+-  // Fix 125: the units checked by content, at each part of the ring.
+-  void CheckContentUnits() override { shared_memory_->CheckContentUnits(); }
++  // Fix 125: the units checked by content, at each part of the ring (fix 216:
++  // at its first draw, resolve or swap).
++  void BeginContentCheckPart() override {
++    shared_memory_->BeginContentCheckPart();
++  }
+ 
+   ui::vulkan::VulkanDevice* GetVulkanDevice() const {
+     return static_cast<const ui::vulkan::VulkanProvider*>(
