@@ -254,6 +254,7 @@ on:
       - 'tools/check-reader-wait.cpp'
       - 'tools/check-readback-deliver-preset.cpp'
       - 'tools/check-jit-thunk-align.cpp'
+      - 'tools/check-web-upload.cpp'
       - 'assets/patches/**'
       - 'tools/check-nui-device-status.cpp'
       - 'tools/check-kernel-timer.cpp'
