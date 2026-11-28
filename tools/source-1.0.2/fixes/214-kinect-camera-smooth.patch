@@ -1,0 +1,361 @@
+diff --git a/include/xbox360ps5/camera_picture.hpp b/include/xbox360ps5/camera_picture.hpp
+index cb232bd..795d0fe 100644
+--- a/include/xbox360ps5/camera_picture.hpp
++++ b/include/xbox360ps5/camera_picture.hpp
+@@ -130,47 +130,137 @@ inline float PictureSample(const uint8_t* plane, uint32_t width, uint32_t height
+   return top * (1 - ay) + bottom * ay;
+ }
+ 
+-// The picture scaled to 640x480 as the colour camera's mosaic.
++// Fix 214 (issue #93): precomputed 8-bit fixed-point axis lookup (weights in 0..256) so scaling to
++// 640x480 on the PS5 CPU runs with integer arithmetic and zero per-pixel branches.
++struct MosaicAxisLut {
++  uint16_t p0[kMosaicWidth];
++  uint16_t p1[kMosaicWidth];
++  uint16_t w[kMosaicWidth];
++};
++inline void BuildMosaicAxisLut(uint32_t src_len, uint32_t dst_len, uint32_t stride_mul, MosaicAxisLut& lut) {
++  const float scale = float(src_len) / float(dst_len);
++  const float max_pos = float(src_len - 1);
++  for (uint32_t d = 0; d < dst_len; ++d) {
++    const float f = std::clamp((float(d) + 0.5f) * scale - 0.5f, 0.0f, max_pos);
++    const uint32_t i0 = uint32_t(f);
++    const uint32_t i1 = std::min(i0 + 1, src_len - 1);
++    lut.p0[d] = uint16_t(i0 * stride_mul);
++    lut.p1[d] = uint16_t(i1 * stride_mul);
++    lut.w[d] = uint16_t((f - float(i0)) * 256.0f + 0.5f);
++  }
++}
++inline int32_t MosaicBilinearQ4(const uint8_t* r0, const uint8_t* r1, uint32_t o0, uint32_t o1, uint32_t wx1,
++                                uint32_t wy0, uint32_t wy1) {
++  const uint32_t wx0 = 256u - wx1;
++  const uint32_t top = uint32_t(r0[o0]) * wx0 + uint32_t(r0[o1]) * wx1;
++  const uint32_t bot = uint32_t(r1[o0]) * wx0 + uint32_t(r1[o1]) * wx1;
++  return int32_t((top * wy0 + bot * wy1 + 2048u) >> 12);
++}
++inline uint8_t MosaicClampByte(int32_t value) {
++  return uint8_t(value < 0 ? 0 : (value > 255 ? 255 : value));
++}
++
++// The picture scaled to 640x480 as the colour camera's mosaic (fix 214: integer LUT fast path).
+ inline void PictureMosaic(const Picture& picture, std::vector<uint8_t>& out) {
+   out.resize(kMosaicBytes);
+-  const float sx = float(picture.width) / kMosaicWidth, sy = float(picture.height) / kMosaicHeight;
++  if (!picture.width || !picture.height) return;
+   const uint32_t cw = picture.width / 2, ch = picture.height / 2;
++  MosaicAxisLut lx, cx;
++  BuildMosaicAxisLut(picture.width, kMosaicWidth, 1u, lx);
++  BuildMosaicAxisLut(cw, kMosaicWidth, 1u, cx);
++  const float sy = float(picture.height) / float(kMosaicHeight);
++  const float csy = float(ch) / float(kMosaicHeight);
++  const float max_ly = float(picture.height - 1), max_cy = float(ch - 1);
+   for (uint32_t y = 0; y < kMosaicHeight; ++y) {
+-    const float py = (y + .5f) * sy;
+-    for (uint32_t x = 0; x < kMosaicWidth; ++x) {
+-      const float px = (x + .5f) * sx;
+-      const float luma = PictureSample(picture.y, picture.width, picture.height, px, py);
+-      const float cb = PictureSample(picture.cb, cw, ch, px / 2, py / 2);
+-      const float cr = PictureSample(picture.cr, cw, ch, px / 2, py / 2);
+-      out[size_t(y) * kMosaicWidth + x] = PictureChannel(luma, cb, cr, MosaicChannel(x, y));
++    const float fly = std::clamp((float(y) + 0.5f) * sy - 0.5f, 0.0f, max_ly);
++    const uint32_t ly0 = uint32_t(fly), ly1 = std::min(ly0 + 1, picture.height - 1);
++    const uint32_t lwy1 = uint32_t((fly - float(ly0)) * 256.0f + 0.5f), lwy0 = 256u - lwy1;
++    const uint8_t* const yr0 = picture.y + size_t(ly0) * picture.width;
++    const uint8_t* const yr1 = picture.y + size_t(ly1) * picture.width;
++
++    const float fcy = std::clamp((float(y) + 0.5f) * csy - 0.5f, 0.0f, max_cy);
++    const uint32_t cy0 = uint32_t(fcy), cy1 = std::min(cy0 + 1, ch - 1);
++    const uint32_t cwy1 = uint32_t((fcy - float(cy0)) * 256.0f + 0.5f), cwy0 = 256u - cwy1;
++    const uint8_t* const cbr0 = picture.cb + size_t(cy0) * cw;
++    const uint8_t* const cbr1 = picture.cb + size_t(cy1) * cw;
++    const uint8_t* const crr0 = picture.cr + size_t(cy0) * cw;
++    const uint8_t* const crr1 = picture.cr + size_t(cy1) * cw;
++
++    uint8_t* const dst = out.data() + size_t(y) * kMosaicWidth;
++    if ((y & 1u) == 0u) {
++      // Even rows: G then R.
++      for (uint32_t x = 0; x < kMosaicWidth; x += 2) {
++        const int32_t y_g = MosaicBilinearQ4(yr0, yr1, lx.p0[x], lx.p1[x], lx.w[x], lwy0, lwy1);
++        const int32_t cb_g = MosaicBilinearQ4(cbr0, cbr1, cx.p0[x], cx.p1[x], cx.w[x], cwy0, cwy1) - 2048;
++        const int32_t cr_g = MosaicBilinearQ4(crr0, crr1, cx.p0[x], cx.p1[x], cx.w[x], cwy0, cwy1) - 2048;
++        dst[x] = MosaicClampByte(((y_g << 10) - 352 * cb_g - 731 * cr_g + 8192) >> 14);
++
++        const int32_t y_r = MosaicBilinearQ4(yr0, yr1, lx.p0[x + 1], lx.p1[x + 1], lx.w[x + 1], lwy0, lwy1);
++        const int32_t cr_r = MosaicBilinearQ4(crr0, crr1, cx.p0[x + 1], cx.p1[x + 1], cx.w[x + 1], cwy0, cwy1) - 2048;
++        dst[x + 1] = MosaicClampByte(((y_r << 10) + 1436 * cr_r + 8192) >> 14);
++      }
++    } else {
++      // Odd rows: B then G.
++      for (uint32_t x = 0; x < kMosaicWidth; x += 2) {
++        const int32_t y_b = MosaicBilinearQ4(yr0, yr1, lx.p0[x], lx.p1[x], lx.w[x], lwy0, lwy1);
++        const int32_t cb_b = MosaicBilinearQ4(cbr0, cbr1, cx.p0[x], cx.p1[x], cx.w[x], cwy0, cwy1) - 2048;
++        dst[x] = MosaicClampByte(((y_b << 10) + 1815 * cb_b + 8192) >> 14);
++
++        const int32_t y_g = MosaicBilinearQ4(yr0, yr1, lx.p0[x + 1], lx.p1[x + 1], lx.w[x + 1], lwy0, lwy1);
++        const int32_t cb_g = MosaicBilinearQ4(cbr0, cbr1, cx.p0[x + 1], cx.p1[x + 1], cx.w[x + 1], cwy0, cwy1) - 2048;
++        const int32_t cr_g = MosaicBilinearQ4(crr0, crr1, cx.p0[x + 1], cx.p1[x + 1], cx.w[x + 1], cwy0, cwy1) - 2048;
++        dst[x + 1] = MosaicClampByte(((y_g << 10) - 352 * cb_g - 731 * cr_g + 8192) >> 14);
++      }
+     }
+   }
+ }
+ 
+-// Fix 119i: an RGB picture (3 bytes a pixel, rows of `width`) scaled to 640x480 as the mosaic:
+-// each site takes its own colour, sampled bilinearly as PictureSample does.
++// Fix 119i + fix 214: an RGB picture (3 bytes a pixel, rows of `width`) scaled to 640x480 as the
++// mosaic using precomputed fixed-point LUTs and branchless even/odd Bayer row loops.
+ inline void PictureMosaicRgb(const uint8_t* rgb, uint32_t width, uint32_t height, std::vector<uint8_t>& out) {
+   out.resize(kMosaicBytes);
+-  const float sx = float(width) / kMosaicWidth, sy = float(height) / kMosaicHeight;
++  if (!width || !height) return;
++  MosaicAxisLut x_lut;
++  BuildMosaicAxisLut(width, kMosaicWidth, 3u, x_lut);
++  const float sy = float(height) / float(kMosaicHeight);
++  const float max_y = float(height - 1);
++  const size_t row_bytes = size_t(width) * 3;
+   for (uint32_t y = 0; y < kMosaicHeight; ++y) {
+-    const float fy = std::clamp((y + .5f) * sy - .5f, 0.f, float(height - 1));
++    const float fy = std::clamp((float(y) + 0.5f) * sy - 0.5f, 0.0f, max_y);
+     const uint32_t y0 = uint32_t(fy), y1 = std::min(y0 + 1, height - 1);
+-    const float ay = fy - y0;
+-    for (uint32_t x = 0; x < kMosaicWidth; ++x) {
+-      const float fx = std::clamp((x + .5f) * sx - .5f, 0.f, float(width - 1));
+-      const uint32_t x0 = uint32_t(fx), x1 = std::min(x0 + 1, width - 1);
+-      const float ax = fx - x0;
+-      const int c = MosaicChannel(x, y);
+-      const auto at = [&](uint32_t px, uint32_t py) { return float(rgb[(size_t(py) * width + px) * 3 + c]); };
+-      const float top = at(x0, y0) * (1 - ax) + at(x1, y0) * ax, bottom = at(x0, y1) * (1 - ax) + at(x1, y1) * ax;
+-      out[size_t(y) * kMosaicWidth + x] = uint8_t(std::clamp(top * (1 - ay) + bottom * ay + .5f, 0.f, 255.f));
++    const uint32_t wy1 = uint32_t((fy - float(y0)) * 256.0f + 0.5f);
++    const uint32_t wy0 = 256u - wy1;
++    const uint8_t* const r0 = rgb + size_t(y0) * row_bytes;
++    const uint8_t* const r1 = rgb + size_t(y1) * row_bytes;
++    uint8_t* const dst = out.data() + size_t(y) * kMosaicWidth;
++    const uint32_t c_even = (y & 1u) ? 2u : 1u;  // G on even rows, B on odd rows
++    const uint32_t c_odd = (y & 1u) ? 1u : 0u;   // R on even rows, G on odd rows
++    for (uint32_t x = 0; x < kMosaicWidth; x += 2) {
++      {
++        const uint32_t o0 = x_lut.p0[x], o1 = x_lut.p1[x];
++        const uint32_t wx1 = x_lut.w[x], wx0 = 256u - wx1;
++        const uint32_t top = uint32_t(r0[o0 + c_even]) * wx0 + uint32_t(r0[o1 + c_even]) * wx1;
++        const uint32_t bot = uint32_t(r1[o0 + c_even]) * wx0 + uint32_t(r1[o1 + c_even]) * wx1;
++        dst[x] = uint8_t((top * wy0 + bot * wy1 + 32768u) >> 16);
++      }
++      {
++        const uint32_t o0 = x_lut.p0[x + 1], o1 = x_lut.p1[x + 1];
++        const uint32_t wx1 = x_lut.w[x + 1], wx0 = 256u - wx1;
++        const uint32_t top = uint32_t(r0[o0 + c_odd]) * wx0 + uint32_t(r0[o1 + c_odd]) * wx1;
++        const uint32_t bot = uint32_t(r1[o0 + c_odd]) * wx0 + uint32_t(r1[o1 + c_odd]) * wx1;
++        dst[x + 1] = uint8_t((top * wy0 + bot * wy1 + 32768u) >> 16);
++      }
+     }
+   }
+ }
+ 
+ enum class PictureResult { accepted, off, malformed };
+ 
+-// The latest picture, as a mosaic, and when it came (steady milliseconds).
++// Fix 214 (issue #93): cap unread burst frames so Wi-Fi bursts step smoothly one frame per game
++// tick without growing display latency past ~3 frames (~100 ms at 30 Hz).
++constexpr size_t kPictureQueueMax = 3;
++
++// The latest pictures, as mosaics, with a small pacing queue and buffer pool (steady milliseconds).
+ class PictureStore {
+  public:
+   // `wanted`: the setting and the motion switch are on.
+@@ -181,7 +271,7 @@ class PictureStore {
+     }
+     Picture picture;
+     JpegPicture jpeg;
+-    std::vector<uint8_t> mosaic;
++    std::vector<uint8_t> mosaic = TakeBuffer();
+     if (ParsePicture(body, picture)) {
+       PictureMosaic(picture, mosaic);
+     } else if (ParseJpegPicture(body, jpeg)) {  // fix 119i
+@@ -189,48 +279,119 @@ class PictureStore {
+       std::vector<uint8_t> rgb;
+       uint32_t width = 0, height = 0;
+       if (!decode || !decode(jpeg.jpeg, jpeg.size, rgb, width, height) || width != jpeg.width ||
+-          height != jpeg.height || rgb.size() != size_t(width) * height * 3)
++          height != jpeg.height || rgb.size() != size_t(width) * height * 3) {
++        ReturnBuffer(std::move(mosaic));
+         return PictureResult::malformed;
++      }
+       PictureMosaicRgb(rgb.data(), width, height, mosaic);
+       picture.sequence = jpeg.sequence;
+     } else {
++      ReturnBuffer(std::move(mosaic));
+       return PictureResult::malformed;
+     }
+     std::lock_guard lock(mutex_);
+     ++pictures_;
+-    // Fix 119g: with two on their way an older one can come after a newer one: it is taken and
+-    // not shown. A lower number after a second without pictures is a new page (it counts from 1).
+-    if (at_ms_ && picture.sequence <= sequence_ && now_ms - at_ms_ < kPictureRestartMs) return PictureResult::accepted;
+-    mosaic_.swap(mosaic);
+-    at_ms_ = now_ms ? now_ms : 1;
++    // Fix 119g: with multiple uploads in flight an older one can come after a newer one: it is
++    // taken and not shown. A lower number after a second without pictures is a new page (counts from 1).
++    const bool have_any = last_publish_ms_ != 0;
++    const bool restart =
++        have_any && picture.sequence <= sequence_ && (now_ms - last_publish_ms_) >= kPictureRestartMs;
++    if (have_any && picture.sequence <= sequence_ && !restart) {
++      ReturnBufferLocked(std::move(mosaic));
++      return PictureResult::accepted;
++    }
++    if (restart) {
++      ClearQueueLocked();
++      ReturnBufferLocked(std::move(mosaic_));
++      at_ms_ = 0;
++    }
++    const int64_t stamp = now_ms ? now_ms : 1;
++    last_publish_ms_ = stamp;
+     sequence_ = picture.sequence;
++    // Fix 214: queue unread burst frames up to kPictureQueueMax so Copy() paces them out smoothly
++    // instead of dropping intermediate frames when 2-3 POSTs arrive back-to-back over Wi-Fi.
++    if (queue_.size() >= kPictureQueueMax) {
++      ReturnBufferLocked(std::move(queue_.front().mosaic));
++      queue_.erase(queue_.begin());
++    }
++    queue_.push_back({std::move(mosaic), stamp, picture.sequence});
+     return PictureResult::accepted;
+   }
+-  // The colour frame: the latest picture while it is fresh and wanted; false (out untouched)
+-  // otherwise, and an unwanted picture is dropped.
++  // The colour frame: pops the next fresh unread frame if queued, otherwise holds the last shown
++  // picture while it is fresh and wanted; false (out untouched) otherwise.
+   bool Copy(int64_t now_ms, bool wanted, std::vector<uint8_t>& out) {
+     std::lock_guard lock(mutex_);
+     if (!wanted) {
+-      std::vector<uint8_t>().swap(mosaic_);
+-      at_ms_ = 0;
++      ClearLocked();
+       return false;
+     }
++    while (!queue_.empty() && now_ms - queue_.front().at_ms >= kPictureFreshMs) {
++      ReturnBufferLocked(std::move(queue_.front().mosaic));
++      queue_.erase(queue_.begin());
++    }
++    if (!queue_.empty()) {
++      ReturnBufferLocked(std::move(mosaic_));
++      mosaic_ = std::move(queue_.front().mosaic);
++      at_ms_ = queue_.front().at_ms;
++      queue_.erase(queue_.begin());
++    }
+     if (!at_ms_ || now_ms - at_ms_ >= kPictureFreshMs || mosaic_.size() != kMosaicBytes) return false;
+     out = mosaic_;
+     return true;
+   }
+   void Clear() {
+     std::lock_guard lock(mutex_);
+-    std::vector<uint8_t>().swap(mosaic_);
+-    at_ms_ = 0;
++    ClearLocked();
+   }
+   uint64_t pictures() const { return pictures_.load(); }
++  size_t queued() {
++    std::lock_guard lock(mutex_);
++    return queue_.size();
++  }
+ 
+  private:
++  struct QueuedPicture {
++    std::vector<uint8_t> mosaic;
++    int64_t at_ms = 0;
++    uint32_t sequence = 0;
++  };
++  std::vector<uint8_t> TakeBuffer() {
++    std::lock_guard lock(mutex_);
++    if (pool_.empty()) return {};
++    std::vector<uint8_t> buf = std::move(pool_.back());
++    pool_.pop_back();
++    return buf;
++  }
++  void ReturnBuffer(std::vector<uint8_t> buf) {
++    if (buf.capacity() < kMosaicBytes) return;
++    std::lock_guard lock(mutex_);
++    ReturnBufferLocked(std::move(buf));
++  }
++  void ReturnBufferLocked(std::vector<uint8_t> buf) {
++    if (buf.capacity() >= kMosaicBytes && pool_.size() < kPictureQueueMax + 1) {
++      pool_.push_back(std::move(buf));
++    }
++  }
++  void ClearQueueLocked() {
++    for (auto& item : queue_) ReturnBufferLocked(std::move(item.mosaic));
++    queue_.clear();
++  }
++  void ClearLocked() {
++    std::vector<uint8_t>().swap(mosaic_);
++    queue_.clear();
++    pool_.clear();
++    at_ms_ = 0;
++    last_publish_ms_ = 0;
++    sequence_ = 0;
++  }
++
+   std::mutex mutex_;
+   std::vector<uint8_t> mosaic_;
+   int64_t at_ms_ = 0;
++  int64_t last_publish_ms_ = 0;
+   uint32_t sequence_ = 0;
++  std::vector<QueuedPicture> queue_;
++  std::vector<std::vector<uint8_t>> pool_;
+   std::atomic<uint64_t> pictures_{0};
+ };
+ inline PictureStore picture_store;
+diff --git a/port/phone_camera_page.hpp b/port/phone_camera_page.hpp
+index 8e99274..8d81ff9 100644
+--- a/port/phone_camera_page.hpp
++++ b/port/phone_camera_page.hpp
+@@ -356,6 +356,9 @@ let lastNetworkMs = 0, lastPictureFrame = -1;
+ const pictureCanvas = document.createElement('canvas');
+ pictureCanvas.width = PICTURE_WIDTH; pictureCanvas.height = PICTURE_HEIGHT;
+ const pictureContext = pictureCanvas.getContext('2d', {willReadFrequently: true});
++// Fix 214 (issue #93): serialize canvas draw + JPEG encode so concurrent uploads never
++// overwrite pictureCanvas mid-encode or invert sequence numbers.
++let picturePackChain = Promise.resolve();
+ // The notice under the switch, and a line under the picture outside the options so it is seen:
+ // while pictures are going (one taken in the last 2 s), and (fix 119c) while the PS5 asks for them
+ // and this page's switch is off; a tap on that hint opens the options at the switch.
+@@ -390,7 +393,11 @@ async function sendPicture() {
+   const crop = pictureCrop(video.videoWidth, video.videoHeight);
+   if (!crop || !pictureContext) return;
+   pictures.inFlight++;  // fix 119g: up to PICTURE_IN_FLIGHT at once
++  let releasePack = null, picTimer = null;
++  const prevPack = picturePackChain;
++  picturePackChain = new Promise(done => { releasePack = done; });
+   try {
++    await prevPack;
+     // Fix 119g: each stage timed for the console's line (capture: the camera into the small
+     // canvas and its pixels read back; pack: YCbCr; upload: the POST and its answer).
+     const started = performance.now();
+@@ -409,14 +416,20 @@ async function sendPicture() {
+       body = packPicture(pixels, PICTURE_WIDTH, PICTURE_HEIGHT, ++pictures.sequence);
+     }
+     const packed = performance.now();
++    if (releasePack) { releasePack(); releasePack = null; }
++    // Fix 214: bound each picture upload so a stalled Wi-Fi socket never pins an in-flight slot.
++    const picAbort = new AbortController();
++    picTimer = setTimeout(() => picAbort.abort(), 1500);
+     const response = await fetch('/api/motion/picture', {method: 'POST', headers: {'X-Key': consoleKey, 'Content-Type': 'application/octet-stream'},
+-      body});
++      body, signal: picAbort.signal});
+     const answered = performance.now();
+     pictures.time(captured - started, packed - captured, answered - packed);
+     pictures.answer(response.status, answered);
+   } catch {
+     pictures.failed++;  // fix 119d: counted for the console's line
+   } finally {
++    if (picTimer) clearTimeout(picTimer);
++    if (releasePack) { releasePack(); releasePack = null; }
+     pictures.inFlight--;
+     showPictureNote();
+   }
+@@ -1148,5 +1161,5 @@ export function summaryValues(report) {
+   });
+ }
+ )LATENCYJS";
+-inline constexpr char kPageVersion[] = "814ed94c7ce1cec5";
++inline constexpr char kPageVersion[] = "4f0f2bd33c0e9cd6";
+ }  // namespace xbox360ps5::phone_camera
