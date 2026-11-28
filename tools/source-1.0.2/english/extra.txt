@@ -438,6 +438,11 @@ Favorites = Favoritos
 Requires Kinect = Exige Kinect
 Add to favorites = Adicionar aos favoritos
 Remove from favorites = Remover dos favoritos
+Checking which games need Kinect... = Verificando quais jogos precisam do Kinect...
+Disc images and extracted folders are checked; GOD packages are not. = São verificadas imagens de disco e pastas extraídas; pacotes GOD não.
+Open a game with Cross and press Square on its Play tab to add it. = Abra um jogo com X e pressione Quadrado na aba Jogar para adicioná-lo.
+The favorites list is full. = A lista de favoritos está cheia.
+Favorites could not be read, so nothing was changed. = Não foi possível ler os favoritos, então nada foi alterado.
 
 [added pt]
 Console storage = Armazenamento da consola
@@ -688,6 +693,11 @@ Favorites = Favoritos
 Requires Kinect = Requer Kinect
 Add to favorites = Adicionar aos favoritos
 Remove from favorites = Remover dos favoritos
+Checking which games need Kinect... = A verificar que jogos precisam do Kinect...
+Disc images and extracted folders are checked; GOD packages are not. = São verificadas imagens de disco e pastas extraídas; pacotes GOD não.
+Open a game with Cross and press Square on its Play tab to add it. = Abra um jogo com X e prima Quadrado no separador Jogar para o adicionar.
+The favorites list is full. = A lista de favoritos está cheia.
+Favorites could not be read, so nothing was changed. = Não foi possível ler os favoritos, por isso nada foi alterado.
 
 [added es]
 Console storage = Almacenamiento de la consola
@@ -938,6 +948,11 @@ Favorites = Favoritos
 Requires Kinect = Requiere Kinect
 Add to favorites = Añadir a favoritos
 Remove from favorites = Quitar de favoritos
+Checking which games need Kinect... = Comprobando qué juegos necesitan Kinect...
+Disc images and extracted folders are checked; GOD packages are not. = Se comprueban imágenes de disco y carpetas extraídas; los paquetes GOD no.
+Open a game with Cross and press Square on its Play tab to add it. = Abre un juego con X y pulsa Cuadrado en su pestaña Jugar para añadirlo.
+The favorites list is full. = La lista de favoritos está llena.
+Favorites could not be read, so nothing was changed. = No se pudieron leer los favoritos, así que no se cambió nada.
 
 [added es-419]
 Console storage = Almacenamiento de la consola
@@ -1188,6 +1203,11 @@ Favorites = Favoritos
 Requires Kinect = Requiere Kinect
 Add to favorites = Agregar a favoritos
 Remove from favorites = Quitar de favoritos
+Checking which games need Kinect... = Comprobando qué juegos necesitan Kinect...
+Disc images and extracted folders are checked; GOD packages are not. = Se revisan imágenes de disco y carpetas extraídas; los paquetes GOD no.
+Open a game with Cross and press Square on its Play tab to add it. = Abre un juego con X y presiona Cuadrado en su pestaña Jugar para agregarlo.
+The favorites list is full. = La lista de favoritos está llena.
+Favorites could not be read, so nothing was changed. = No se pudieron leer los favoritos, así que no se cambió nada.
 
 [added de]
 Console storage = Konsolenspeicher
@@ -1438,6 +1458,11 @@ Favorites = Favoriten
 Requires Kinect = Erfordert Kinect
 Add to favorites = Zu Favoriten hinzufügen
 Remove from favorites = Aus Favoriten entfernen
+Checking which games need Kinect... = Prüfe, welche Spiele Kinect brauchen...
+Disc images and extracted folders are checked; GOD packages are not. = Geprüft werden Disc-Images und entpackte Ordner, keine GOD-Pakete.
+Open a game with Cross and press Square on its Play tab to add it. = Öffne ein Spiel mit Kreuz und drücke auf dem Tab Spielen Quadrat, um es hinzuzufügen.
+The favorites list is full. = Die Favoritenliste ist voll.
+Favorites could not be read, so nothing was changed. = Die Favoriten konnten nicht gelesen werden, daher wurde nichts geändert.
 
 [added fr]
 Console storage = Stockage de la console
@@ -1688,6 +1713,11 @@ Favorites = Favoris
 Requires Kinect = Kinect requis
 Add to favorites = Ajouter aux favoris
 Remove from favorites = Retirer des favoris
+Checking which games need Kinect... = Recherche des jeux qui exigent Kinect...
+Disc images and extracted folders are checked; GOD packages are not. = Les images disque et les dossiers extraits sont vérifiés, pas les paquets GOD.
+Open a game with Cross and press Square on its Play tab to add it. = Ouvrez un jeu avec Croix et appuyez sur Carré dans son onglet Jouer pour l'ajouter.
+The favorites list is full. = La liste des favoris est pleine.
+Favorites could not be read, so nothing was changed. = Les favoris n'ont pas pu être lus, rien n'a donc été modifié.
 
 [added it]
 Console storage = Memoria della console
@@ -1938,6 +1968,11 @@ Favorites = Preferiti
 Requires Kinect = Richiede Kinect
 Add to favorites = Aggiungi ai preferiti
 Remove from favorites = Rimuovi dai preferiti
+Checking which games need Kinect... = Controllo dei giochi che richiedono Kinect...
+Disc images and extracted folders are checked; GOD packages are not. = Vengono controllate le immagini disco e le cartelle estratte, non i pacchetti GOD.
+Open a game with Cross and press Square on its Play tab to add it. = Apri un gioco con Croce e premi Quadrato nella scheda Gioca per aggiungerlo.
+The favorites list is full. = L'elenco dei preferiti è pieno.
+Favorites could not be read, so nothing was changed. = Impossibile leggere i preferiti, quindi non è stato modificato nulla.
 
 [added ja]
 Console storage = 本体ストレージ
@@ -2188,6 +2223,11 @@ Favorites = お気に入り
 Requires Kinect = Kinect必須
 Add to favorites = お気に入りに追加
 Remove from favorites = お気に入りから削除
+Checking which games need Kinect... = Kinect が必要なゲームを確認しています...
+Disc images and extracted folders are checked; GOD packages are not. = 確認するのはディスクイメージと展開済みフォルダーです。GOD パッケージは確認しません。
+Open a game with Cross and press Square on its Play tab to add it. = ×でゲームを開き、プレイタブで□を押すと追加できます。
+The favorites list is full. = お気に入りがいっぱいです。
+Favorites could not be read, so nothing was changed. = お気に入りを読み込めなかったため、何も変更していません。
 
 [added ko]
 Console storage = 본체 저장 공간
@@ -2438,6 +2478,11 @@ Favorites = 즐겨찾기
 Requires Kinect = Kinect 필요
 Add to favorites = 즐겨찾기에 추가
 Remove from favorites = 즐겨찾기에서 제거
+Checking which games need Kinect... = Kinect가 필요한 게임을 확인하는 중...
+Disc images and extracted folders are checked; GOD packages are not. = 디스크 이미지와 압축을 푼 폴더만 확인합니다. GOD 패키지는 확인하지 않습니다.
+Open a game with Cross and press Square on its Play tab to add it. = X로 게임을 열고 플레이 탭에서 □를 눌러 추가하세요.
+The favorites list is full. = 즐겨찾기 목록이 가득 찼습니다.
+Favorites could not be read, so nothing was changed. = 즐겨찾기를 읽을 수 없어 아무것도 변경하지 않았습니다.
 
 [added nl]
 Console storage = Consoleopslag
@@ -2688,6 +2733,11 @@ Favorites = Favorieten
 Requires Kinect = Vereist Kinect
 Add to favorites = Toevoegen aan favorieten
 Remove from favorites = Verwijderen uit favorieten
+Checking which games need Kinect... = Controleren welke games Kinect nodig hebben...
+Disc images and extracted folders are checked; GOD packages are not. = Schijfkopieën en uitgepakte mappen worden gecontroleerd, GOD-pakketten niet.
+Open a game with Cross and press Square on its Play tab to add it. = Open een game met Kruis en druk op het tabblad Spelen op Vierkant om hem toe te voegen.
+The favorites list is full. = De lijst met favorieten is vol.
+Favorites could not be read, so nothing was changed. = De favorieten konden niet worden gelezen, dus er is niets gewijzigd.
 
 [added pl]
 Console storage = Pamięć konsoli
@@ -2938,6 +2988,11 @@ Favorites = Ulubione
 Requires Kinect = Wymaga Kinecta
 Add to favorites = Dodaj do ulubionych
 Remove from favorites = Usuń z ulubionych
+Checking which games need Kinect... = Sprawdzam, które gry wymagają Kinecta...
+Disc images and extracted folders are checked; GOD packages are not. = Sprawdzane są obrazy płyt i rozpakowane foldery, nie pakiety GOD.
+Open a game with Cross and press Square on its Play tab to add it. = Otwórz grę Krzyżykiem i naciśnij Kwadrat na zakładce Graj, aby ją dodać.
+The favorites list is full. = Lista ulubionych jest pełna.
+Favorites could not be read, so nothing was changed. = Nie udało się odczytać ulubionych, więc nic nie zmieniono.
 
 [added ru]
 Console storage = Память консоли
@@ -3188,6 +3243,11 @@ Favorites = Избранное
 Requires Kinect = Требуется Kinect
 Add to favorites = Добавить в избранное
 Remove from favorites = Убрать из избранного
+Checking which games need Kinect... = Проверяем, каким играм нужен Kinect...
+Disc images and extracted folders are checked; GOD packages are not. = Проверяются образы дисков и распакованные папки, но не пакеты GOD.
+Open a game with Cross and press Square on its Play tab to add it. = Откройте игру Крестом и нажмите Квадрат на вкладке Играть, чтобы добавить её.
+The favorites list is full. = Список избранного заполнен.
+Favorites could not be read, so nothing was changed. = Не удалось прочитать избранное, поэтому ничего не изменено.
 
 [added tr]
 Console storage = Konsol depolama alanı
@@ -3438,6 +3498,11 @@ Favorites = Favoriler
 Requires Kinect = Kinect gerektirir
 Add to favorites = Favorilere ekle
 Remove from favorites = Favorilerden çıkar
+Checking which games need Kinect... = Hangi oyunların Kinect gerektirdiği denetleniyor...
+Disc images and extracted folders are checked; GOD packages are not. = Disk kalıpları ve çıkarılmış klasörler denetlenir, GOD paketleri denetlenmez.
+Open a game with Cross and press Square on its Play tab to add it. = Bir oyunu Çarpı ile açın ve eklemek için Oyna sekmesinde Kare'ye basın.
+The favorites list is full. = Favoriler listesi dolu.
+Favorites could not be read, so nothing was changed. = Favoriler okunamadı, bu yüzden hiçbir şey değiştirilmedi.
 
 [added zh-Hans]
 Console storage = 主机存储空间
@@ -3688,6 +3753,11 @@ Favorites = 收藏夹
 Requires Kinect = 需要 Kinect
 Add to favorites = 添加到收藏夹
 Remove from favorites = 从收藏夹移除
+Checking which games need Kinect... = 正在检查哪些游戏需要 Kinect...
+Disc images and extracted folders are checked; GOD packages are not. = 只检查光盘镜像和解压的文件夹，不检查 GOD 包。
+Open a game with Cross and press Square on its Play tab to add it. = 用叉键打开游戏，在“开始游戏”标签页按方块键即可添加。
+The favorites list is full. = 收藏列表已满。
+Favorites could not be read, so nothing was changed. = 无法读取收藏，因此没有做任何更改。
 
 [added zh-Hant]
 Console storage = 主機儲存空間
@@ -3938,3 +4008,8 @@ Favorites = 最愛
 Requires Kinect = 需要 Kinect
 Add to favorites = 加入最愛
 Remove from favorites = 從最愛移除
+Checking which games need Kinect... = 正在檢查哪些遊戲需要 Kinect...
+Disc images and extracted folders are checked; GOD packages are not. = 只檢查光碟映像和解壓的資料夾，不檢查 GOD 套件。
+Open a game with Cross and press Square on its Play tab to add it. = 用叉鍵開啟遊戲，在「開始遊戲」分頁按方塊鍵即可加入。
+The favorites list is full. = 收藏清單已滿。
+Favorites could not be read, so nothing was changed. = 無法讀取收藏，因此沒有做任何變更。
