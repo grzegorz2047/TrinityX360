@@ -254,6 +254,7 @@ checks=(
   check-readback-deliver-preset.cpp  # fix 184
   check-jit-thunk-align.cpp        # fix 200
   check-sims-async-preset.cpp      # fix 215
+  check-auto-scale-gpu.cpp         # fix 217
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -476,6 +477,7 @@ declare -A fix_of=(
   [check-readback-deliver-preset.cpp]=184
   [check-jit-thunk-align.cpp]=200
   [check-sims-async-preset.cpp]=215
+  [check-auto-scale-gpu.cpp]=217
 )
 skipped_fixes=$("$python" -I -c 'import json, sys, os
 report = json.load(open(sys.argv[1], encoding="utf-8"))
