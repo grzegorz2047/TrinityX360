@@ -256,6 +256,7 @@ on:
       - 'tools/check-jit-thunk-align.cpp'
       - 'tools/check-sims-async-preset.cpp'
       - 'tools/check-auto-scale-gpu.cpp'
+      - 'tools/check-swapchain-pipeline-reuse.cpp'
       - 'assets/patches/**'
       - 'tools/check-nui-device-status.cpp'
       - 'tools/check-kernel-timer.cpp'
