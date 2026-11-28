@@ -1,8 +1,16 @@
 diff --git a/include/xbox360ps5/camera_picture.hpp b/include/xbox360ps5/camera_picture.hpp
-index cb232bd..795d0fe 100644
+index cb232bd..8d8810d 100644
 --- a/include/xbox360ps5/camera_picture.hpp
 +++ b/include/xbox360ps5/camera_picture.hpp
-@@ -130,47 +130,137 @@ inline float PictureSample(const uint8_t* plane, uint32_t width, uint32_t height
+@@ -20,6 +20,7 @@
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstring>
++#include <deque>
+ #include <mutex>
+ #include <string>
+ #include <string_view>
+@@ -130,47 +131,155 @@ inline float PictureSample(const uint8_t* plane, uint32_t width, uint32_t height
    return top * (1 - ay) + bottom * ay;
  }
  
@@ -155,15 +163,33 @@ index cb232bd..795d0fe 100644
  enum class PictureResult { accepted, off, malformed };
  
 -// The latest picture, as a mosaic, and when it came (steady milliseconds).
-+// Fix 214 (issue #93): cap unread burst frames so Wi-Fi bursts step smoothly one frame per game
-+// tick without growing display latency past ~3 frames (~100 ms at 30 Hz).
++// Fix 214 (issue #93): up to kPictureQueueMax pictures that came in one Wi-Fi burst are shown one
++// per colour frame the game reads, instead of only the newest (2-3 POSTs often land within a few
++// ms, and the ones before the newest were never shown). A burst is bounded by time too: once the
++// oldest unread picture is kPictureBacklogMs (1.5 colour frames at 30 Hz) older than the newest, the
++// older ones are skipped, so a game that reads slower than pictures come gets the newest picture,
++// not a constant lag behind it (the picture is recorded next to the skeleton for the replays).
 +constexpr size_t kPictureQueueMax = 3;
++constexpr int64_t kPictureBacklogMs = 50;
++constexpr size_t kPicturePoolMax = 2;  // spare mosaics kept for reuse (the JPEG decode still allocates)
 +
-+// The latest pictures, as mosaics, with a small pacing queue and buffer pool (steady milliseconds).
++// Fix 214: what the queue did in a window, for fix 119's 10 s line.
++struct PictureQueueStats {
++  uint64_t fresh = 0;         // colour frames given a picture not shown before
++  uint64_t held = 0;          // colour frames given the last picture again (none newer yet)
++  uint64_t dropped_full = 0;  // pictures pushed out unread by a fourth one
++  uint64_t dropped_late = 0;  // pictures skipped unread: kPictureBacklogMs behind the newest, or stale
++  uint64_t out_of_order = 0;  // pictures older than one already taken (fix 119g)
++  size_t depth_max = 0;       // the most pictures waiting at once
++  int64_t age_max_ms = 0;     // the longest from a picture's arrival to its first showing
++  bool Any() const { return fresh || held || dropped_full || dropped_late || out_of_order; }
++};
++
++// The latest pictures, as mosaics, and when each came (steady milliseconds).
  class PictureStore {
   public:
    // `wanted`: the setting and the motion switch are on.
-@@ -181,7 +271,7 @@ class PictureStore {
+@@ -181,7 +290,7 @@ class PictureStore {
      }
      Picture picture;
      JpegPicture jpeg;
@@ -172,7 +198,7 @@ index cb232bd..795d0fe 100644
      if (ParsePicture(body, picture)) {
        PictureMosaic(picture, mosaic);
      } else if (ParseJpegPicture(body, jpeg)) {  // fix 119i
-@@ -189,48 +279,119 @@ class PictureStore {
+@@ -189,48 +298,131 @@ class PictureStore {
        std::vector<uint8_t> rgb;
        uint32_t width = 0, height = 0;
        if (!decode || !decode(jpeg.jpeg, jpeg.size, rgb, width, height) || width != jpeg.width ||
@@ -190,40 +216,33 @@ index cb232bd..795d0fe 100644
      std::lock_guard lock(mutex_);
      ++pictures_;
 -    // Fix 119g: with two on their way an older one can come after a newer one: it is taken and
--    // not shown. A lower number after a second without pictures is a new page (it counts from 1).
++    // Fix 119g: with several on their way an older one can come after a newer one: it is taken and
+     // not shown. A lower number after a second without pictures is a new page (it counts from 1).
 -    if (at_ms_ && picture.sequence <= sequence_ && now_ms - at_ms_ < kPictureRestartMs) return PictureResult::accepted;
 -    mosaic_.swap(mosaic);
 -    at_ms_ = now_ms ? now_ms : 1;
-+    // Fix 119g: with multiple uploads in flight an older one can come after a newer one: it is
-+    // taken and not shown. A lower number after a second without pictures is a new page (counts from 1).
-+    const bool have_any = last_publish_ms_ != 0;
-+    const bool restart =
-+        have_any && picture.sequence <= sequence_ && (now_ms - last_publish_ms_) >= kPictureRestartMs;
-+    if (have_any && picture.sequence <= sequence_ && !restart) {
++    const bool restart = last_ms_ && picture.sequence <= sequence_ && now_ms - last_ms_ >= kPictureRestartMs;
++    if (last_ms_ && picture.sequence <= sequence_ && !restart) {
++      ++stats_.out_of_order;
 +      ReturnBufferLocked(std::move(mosaic));
 +      return PictureResult::accepted;
 +    }
-+    if (restart) {
-+      ClearQueueLocked();
-+      ReturnBufferLocked(std::move(mosaic_));
-+      at_ms_ = 0;
-+    }
-+    const int64_t stamp = now_ms ? now_ms : 1;
-+    last_publish_ms_ = stamp;
++    if (restart) DropQueueLocked();
++    last_ms_ = now_ms ? now_ms : 1;
      sequence_ = picture.sequence;
-+    // Fix 214: queue unread burst frames up to kPictureQueueMax so Copy() paces them out smoothly
-+    // instead of dropping intermediate frames when 2-3 POSTs arrive back-to-back over Wi-Fi.
 +    if (queue_.size() >= kPictureQueueMax) {
++      ++stats_.dropped_full;
 +      ReturnBufferLocked(std::move(queue_.front().mosaic));
-+      queue_.erase(queue_.begin());
++      queue_.pop_front();
 +    }
-+    queue_.push_back({std::move(mosaic), stamp, picture.sequence});
++    queue_.push_back({std::move(mosaic), last_ms_});
++    stats_.depth_max = std::max(stats_.depth_max, queue_.size());
      return PictureResult::accepted;
    }
 -  // The colour frame: the latest picture while it is fresh and wanted; false (out untouched)
 -  // otherwise, and an unwanted picture is dropped.
-+  // The colour frame: pops the next fresh unread frame if queued, otherwise holds the last shown
-+  // picture while it is fresh and wanted; false (out untouched) otherwise.
++  // The colour frame: the next unread picture (see kPictureBacklogMs), else the last one again while it
++  // is fresh and wanted; false (out untouched) otherwise, and an unwanted picture is dropped.
    bool Copy(int64_t now_ms, bool wanted, std::vector<uint8_t>& out) {
      std::lock_guard lock(mutex_);
      if (!wanted) {
@@ -232,17 +251,27 @@ index cb232bd..795d0fe 100644
 +      ClearLocked();
        return false;
      }
-+    while (!queue_.empty() && now_ms - queue_.front().at_ms >= kPictureFreshMs) {
++    while (!queue_.empty() && (now_ms - queue_.front().at_ms >= kPictureFreshMs ||
++                               (queue_.size() > 1 && queue_.back().at_ms - queue_.front().at_ms >= kPictureBacklogMs))) {
++      ++stats_.dropped_late;
 +      ReturnBufferLocked(std::move(queue_.front().mosaic));
-+      queue_.erase(queue_.begin());
++      queue_.pop_front();
 +    }
++    bool fresh = false;
 +    if (!queue_.empty()) {
 +      ReturnBufferLocked(std::move(mosaic_));
 +      mosaic_ = std::move(queue_.front().mosaic);
 +      at_ms_ = queue_.front().at_ms;
-+      queue_.erase(queue_.begin());
++      queue_.pop_front();
++      fresh = true;
 +    }
      if (!at_ms_ || now_ms - at_ms_ >= kPictureFreshMs || mosaic_.size() != kMosaicBytes) return false;
++    if (fresh) {
++      ++stats_.fresh;
++      stats_.age_max_ms = std::max(stats_.age_max_ms, now_ms - at_ms_);
++    } else {
++      ++stats_.held;
++    }
      out = mosaic_;
      return true;
    }
@@ -257,31 +286,38 @@ index cb232bd..795d0fe 100644
 +    std::lock_guard lock(mutex_);
 +    return queue_.size();
 +  }
++  size_t pooled() {
++    std::lock_guard lock(mutex_);
++    return pool_.size();
++  }
++  // Fix 214: the window's queue counters; they start again.
++  PictureQueueStats TakeQueueStats() {
++    std::lock_guard lock(mutex_);
++    const PictureQueueStats taken = stats_;
++    stats_ = {};
++    return taken;
++  }
  
   private:
-+  struct QueuedPicture {
++  struct Queued {
 +    std::vector<uint8_t> mosaic;
 +    int64_t at_ms = 0;
-+    uint32_t sequence = 0;
 +  };
 +  std::vector<uint8_t> TakeBuffer() {
 +    std::lock_guard lock(mutex_);
 +    if (pool_.empty()) return {};
-+    std::vector<uint8_t> buf = std::move(pool_.back());
++    std::vector<uint8_t> buffer = std::move(pool_.back());
 +    pool_.pop_back();
-+    return buf;
++    return buffer;
 +  }
-+  void ReturnBuffer(std::vector<uint8_t> buf) {
-+    if (buf.capacity() < kMosaicBytes) return;
++  void ReturnBuffer(std::vector<uint8_t> buffer) {
 +    std::lock_guard lock(mutex_);
-+    ReturnBufferLocked(std::move(buf));
++    ReturnBufferLocked(std::move(buffer));
 +  }
-+  void ReturnBufferLocked(std::vector<uint8_t> buf) {
-+    if (buf.capacity() >= kMosaicBytes && pool_.size() < kPictureQueueMax + 1) {
-+      pool_.push_back(std::move(buf));
-+    }
++  void ReturnBufferLocked(std::vector<uint8_t> buffer) {
++    if (buffer.capacity() >= kMosaicBytes && pool_.size() < kPicturePoolMax) pool_.push_back(std::move(buffer));
 +  }
-+  void ClearQueueLocked() {
++  void DropQueueLocked() {
 +    for (auto& item : queue_) ReturnBufferLocked(std::move(item.mosaic));
 +    queue_.clear();
 +  }
@@ -290,35 +326,82 @@ index cb232bd..795d0fe 100644
 +    queue_.clear();
 +    pool_.clear();
 +    at_ms_ = 0;
-+    last_publish_ms_ = 0;
++    last_ms_ = 0;
 +    sequence_ = 0;
 +  }
 +
    std::mutex mutex_;
-   std::vector<uint8_t> mosaic_;
-   int64_t at_ms_ = 0;
-+  int64_t last_publish_ms_ = 0;
+-  std::vector<uint8_t> mosaic_;
+-  int64_t at_ms_ = 0;
++  std::vector<uint8_t> mosaic_;  // the picture shown last
++  int64_t at_ms_ = 0;            // when it came
++  int64_t last_ms_ = 0;          // when the newest taken picture came (fix 119g's restart)
    uint32_t sequence_ = 0;
-+  std::vector<QueuedPicture> queue_;
++  std::deque<Queued> queue_;
 +  std::vector<std::vector<uint8_t>> pool_;
++  PictureQueueStats stats_;
    std::atomic<uint64_t> pictures_{0};
  };
  inline PictureStore picture_store;
+@@ -286,8 +478,9 @@ class PictureStats {
+     page_pack_ms_.store(int(ReportNumber(report, "picture_pack_ms")));
+     page_upload_ms_.store(int(ReportNumber(report, "picture_upload_ms")));
+   }
+-  // The line when one is due (the window's counters start again), empty otherwise.
+-  std::string Due(int64_t now_ms, bool wanted) {
++  // The line when one is due (the window's counters start again), empty otherwise. Fix 214: with the
++  // queue's counters of `store` when it gave or dropped any picture in the window.
++  std::string Due(int64_t now_ms, bool wanted, PictureStore* store = &picture_store) {
+     const int64_t started = window_start_.load();
+     if (!started) {
+       window_start_.store(now_ms ? now_ms : 1);
+@@ -295,6 +488,7 @@ class PictureStats {
+     }
+     if (now_ms - started < kPictureLineMs) return {};
+     window_start_.store(now_ms ? now_ms : 1);
++    const PictureQueueStats queue = store ? store->TakeQueueStats() : PictureQueueStats{};
+     const uint64_t received = received_.exchange(0), off = refused_off_.exchange(0), bad = refused_bad_.exchange(0);
+     const uint64_t from_picture = picture_frames_.exchange(0), grey = grey_frames_.exchange(0);
+     const uint64_t served = served_.exchange(0), receive_us = served_receive_us_.exchange(0),
+@@ -321,6 +515,12 @@ class PictureStats {
+     if (page_on >= 0 && page_capture_ms_.load() >= 0)
+       line += "; per picture on the phone: capture " + std::to_string(page_capture_ms_.load()) + " ms, pack " +
+               std::to_string(page_pack_ms_.load()) + " ms, upload " + std::to_string(page_upload_ms_.load()) + " ms";
++    if (queue.Any())
++      line += "; queue (fix 214): " + std::to_string(queue.fresh) + " fresh, " + std::to_string(queue.held) +
++              " held, up to " + std::to_string(queue.depth_max) + " waiting, dropped " +
++              std::to_string(queue.dropped_full) + " full and " + std::to_string(queue.dropped_late) + " late, " +
++              std::to_string(queue.out_of_order) + " out of order, shown at most " +
++              std::to_string(queue.age_max_ms) + " ms after it came";
+     return line;
+   }
+ 
 diff --git a/port/phone_camera_page.hpp b/port/phone_camera_page.hpp
-index 8e99274..8d81ff9 100644
+index 8e99274..1ffbcd3 100644
 --- a/port/phone_camera_page.hpp
 +++ b/port/phone_camera_page.hpp
-@@ -356,6 +356,9 @@ let lastNetworkMs = 0, lastPictureFrame = -1;
+@@ -106,6 +106,7 @@ import {PoseSender, LinkHealth, keepsSession, POSE_SLOTS, POSE_SLOTS_WITH_PICTUR
+ import {StageWindow, smoothingLagMs, summaryValues, REPORT_MS, frameReason, RecentreState,
+   PictureGate, packPicture, pictureCrop, PICTURE_WIDTH, PICTURE_HEIGHT} from './latency.mjs?v=119';
+ import {packJpegPicture, PICTURE_JPEG_QUALITY} from './latency.mjs?v=119';  // fix 119i: the JPEG picture
++import {withTimeout, PICTURE_PACK_WAIT_MS, PICTURE_UPLOAD_TIMEOUT_MS} from './latency.mjs?v=119';  // fix 214
+ 
+ const TEXT = {"en":{"intro":"Your phone camera as a Kinect sensor for PS5X360. The phone works out your body position and sends only the skeleton to the PS5; no video leaves the phone unless you turn on Camera picture for the game. Experimental.","ps5":"PS5","key_label":"Pairing key (shown on the PS5)","connect":"Connect PS5","disconnect":"Disconnect","camera":"Camera","camera_label":"Camera","front":"Front","back":"Back","quality_label":"Tracking quality","q_lite":"Fast (older phones)","q_full":"Balanced (recommended)","q_heavy":"Precise (fast phones)","start":"Start camera","stop":"Stop","focus":"Full screen","focus_exit":"Exit","motion":"Movement","mode_label":"Mode","mode_kinect":"Kinect: position and depth","mode_original":"Original: hips only","distance_label":"Your distance at start (m)","reach_label":"Punch reach (fast punches only)","reach_normal":"Normal","reach_more":"Longer","reach_max":"Longest","recenter":"Re-centre here","diag":"Pose diagnostics","export":"Export pose","sides_label":"Left and right","sides_normal":"Normal","sides_mirror":"Swapped (mirror)","banner_unpaired":"PS5 not connected","banner_expired":"PS5 key changed: exit full screen and type the new key","banner_hint":"The key changes every time the emulator or a game restarts.","sending":"PS5 {0}/s","slow":"Slow tracking: choose Fast quality","reconnecting":"Reconnecting to the PS5...","reconnect_hint":"The emulator is probably restarting (for example opening a game). This page reconnects by itself.","banner_wrong_key":"Wrong PS5 key: scan the QR code on the PS5 again","motion_off":"Camera motion is off for this game on the PS5.","how":"Stand facing the camera, whole body in view, about 2–3 m away. Keep still for a second: that place becomes the centre. Steps forward, back and sideways, jumps and crouches then move your skeleton; punches towards the camera reach forward. The labels on the picture (punch, push, kick, jump...) only show what your skeleton is doing; the game decides the move, as with a real Kinect. If the game takes your left hand for the right one, set Left and right to Swapped. All of it is estimated from one camera, not measured like a Kinect.","privacy":"Pose processing stays in this browser. The pose model downloads from Google and jsDelivr. Only joint positions go to your PS5 on your network, and a small camera picture if you turn it on.","disconnected":"PS5 not connected.","paired":"Connected. Start the camera to send your movement.","receiving":"PS5 receiving your skeleton.","receiving_lost":"PS5 receiving: no body.","pairing_expired":"Pairing expired. Enter the key shown on the PS5 now and connect again.","ps5_lost":"PS5 connection lost. Reopen the emulator and check the settings-page port.","rejected":"PS5 refused the frame ({0}).","enable_motion":"Turn on Camera motion in the Kinect game's settings on the PS5 first.","renew":"Reconnect the PS5 to renew the session.","console_disconnected":"PS5 disconnected; the pose expires within half a second.","camera_off":"Camera off.","loading_model":"Loading the pose model…","need_https":"The camera needs HTTPS (or localhost on a computer).","body":"Tracking your body.","no_body":"Step back until your whole body is in the picture.","frame_old":"The phone is too slow for this quality; choose Fast.","calibrating":"Stand still facing the camera… {0}%","recentre_in":"Re-centring in {0}… stand still at your spot","tracking":"Kinect mode: {0} m from the camera.","hips_hidden":"Hips out of view: position held. Step back a little.","original":"Original mode: movement relative to your hips only.","demo":"Demo: synthetic body, no camera.","game_bound":"Game: taking the skeleton ({0} frames, {1} with a body).","game_no_skeleton":"Game: camera open, but its skeleton function was not found.","game_no_camera":"Game: no Kinect game has opened the camera yet.","left_punch":"Left punch","right_punch":"Right punch","two_hand_push":"Two-hand push","left_uppercut":"Left uppercut","right_uppercut":"Right uppercut","left_swipe":"Left swipe","right_swipe":"Right swipe","left_kick":"Left kick","right_kick":"Right kick","jump":"Jump","step_back":"Step back","step_forward":"Step forward","step_side":"Side step","guard":"Guard","hands_up":"Hands up","crouch":"Crouch","lean_forward":"Leaning forward","lean_back":"Leaning back","lean_side":"Leaning sideways","top_view":"Top view","engine":"{0} · {1} fps","step_key":"Type the key shown on the PS5 (Settings → Camera motion), then tap Connect.","step_connecting":"Connecting to the PS5…","wait_game":"Key accepted. Start the Kinect game on the PS5 — waiting…","wait_setting":"The game on the PS5 has Camera motion off. Turn it on in the guide or the game's settings — waiting…","step_start":"Connected to the PS5. Tap Start camera.","step_tap":"Connected. Tap Start camera: the browser opens the camera only after a tap.","step_sending":"Camera on · sending {0} frames/s to the PS5","step_no_body":"Camera on · step back until your whole body is in the picture","step_camera_error":"The camera did not start: {0}","step_disconnected":"Disconnected from the PS5. Tap Connect to pair again.","options":"Camera and movement settings","latency":"Delay (ms): camera {0} · detection {1} · sending {2} · network {3} · hand smoothing {4}","picture_label":"Camera picture for the game","picture_off":"Off (only the skeleton)","picture_on":"On (a small picture to the PS5)","picture_note_off":"Camera picture: off. Only the skeleton leaves the phone.","picture_note_on":"Camera picture: on. A small picture (160×120, up to 10 a second) goes only to your PS5, for games that show the camera (replays). The emulator does not save it; a game may keep photos of its own.","picture_note_console_off":"Camera picture: on here, but off on the PS5. Turn on Camera picture for the game in the PS5 settings. Nothing is sent.","picture_live":"● Sending the camera picture to your PS5","picture_hint":"The PS5 asks for the camera picture (for the game's replays). To send it, turn on Camera picture for the game in Camera and movement settings. Tap here."},"pt":{"intro":"A câmera do celular como sensor Kinect do PS5X360. O celular calcula a posição do seu corpo e manda só o esqueleto para o PS5; nenhum vídeo sai do celular, a menos que você ative Imagem da câmera para o jogo. Experimental.","ps5":"PS5","key_label":"Chave de pareamento (aparece no PS5)","connect":"Conectar ao PS5","disconnect":"Desconectar","camera":"Câmera","camera_label":"Câmera","front":"Frontal","back":"Traseira","quality_label":"Qualidade do rastreamento","q_lite":"Rápida (celulares antigos)","q_full":"Equilibrada (recomendada)","q_heavy":"Precisa (celulares rápidos)","start":"Iniciar câmera","stop":"Parar","focus":"Tela cheia","focus_exit":"Sair","motion":"Movimento","mode_label":"Modo","mode_kinect":"Kinect: posição e profundidade","mode_original":"Original: só o quadril","distance_label":"Sua distância no início (m)","reach_label":"Alcance dos socos (só socos rápidos)","reach_normal":"Normal","reach_more":"Maior","reach_max":"Máximo","recenter":"Centralizar aqui","diag":"Diagnóstico da pose","export":"Exportar pose","sides_label":"Esquerda e direita","sides_normal":"Normal","sides_mirror":"Trocadas (espelho)","banner_unpaired":"PS5 não conectado","banner_expired":"A chave do PS5 mudou: saia da tela cheia e digite a chave nova","banner_hint":"A chave muda sempre que o emulador ou um jogo reinicia.","sending":"PS5 {0}/s","slow":"Rastreamento lento: escolha a qualidade Rápida","reconnecting":"Reconectando ao PS5...","reconnect_hint":"O emulador provavelmente está reiniciando (por exemplo, abrindo um jogo). Esta página reconecta sozinha.","banner_wrong_key":"Chave do PS5 errada: leia de novo o QR code do PS5","motion_off":"O Movimento por câmera está desligado neste jogo no PS5.","how":"Fique de frente para a câmera, com o corpo inteiro aparecendo, a uns 2–3 m. Fique parado por um segundo: esse lugar vira o centro. Depois, passos para frente, para trás e para os lados, pulos e agachamentos movem o seu esqueleto, e socos na direção da câmera vão para frente. Os nomes que aparecem na imagem (soco, empurrão, chute, pulo...) só mostram o que o seu esqueleto está fazendo; quem decide o golpe é o jogo, como no Kinect de verdade. Se o jogo confundir sua mão esquerda com a direita, mude Esquerda e direita para Trocadas. Tudo é estimado por uma câmera só, não medido como no Kinect.","privacy":"O processamento da pose fica neste navegador. O modelo de pose é baixado do Google e do jsDelivr. Só as posições das juntas vão para o seu PS5, na sua rede, e uma imagem pequena da câmera se você ativar.","disconnected":"PS5 não conectado.","paired":"Conectado. Inicie a câmera para enviar seus movimentos.","receiving":"PS5 recebendo seu esqueleto.","receiving_lost":"PS5 recebendo: nenhum corpo.","pairing_expired":"O pareamento expirou. Digite a chave que aparece agora no PS5 e conecte de novo.","ps5_lost":"Conexão com o PS5 perdida. Abra o emulador de novo e confira a porta da página de configurações.","rejected":"O PS5 recusou o quadro ({0}).","enable_motion":"Primeiro ligue Movimento pela câmera nas configurações do jogo de Kinect no PS5.","renew":"Conecte o PS5 de novo para renovar a sessão.","console_disconnected":"PS5 desconectado; a pose expira em meio segundo.","camera_off":"Câmera desligada.","loading_model":"Baixando o modelo de pose…","need_https":"A câmera precisa de HTTPS (ou localhost num computador).","body":"Rastreando seu corpo.","no_body":"Afaste-se até o corpo inteiro aparecer na imagem.","frame_old":"O celular está lento para esta qualidade; escolha Rápida.","calibrating":"Fique parado de frente para a câmera… {0}%","recentre_in":"Centralizando em {0}… fique parado no seu lugar","tracking":"Modo Kinect: {0} m da câmera.","hips_hidden":"Quadril fora da imagem: posição mantida. Afaste-se um pouco.","original":"Modo original: movimento só em relação ao quadril.","demo":"Demonstração: corpo sintético, sem câmera.","game_bound":"Jogo: recebendo o esqueleto ({0} quadros, {1} com corpo).","game_no_skeleton":"Jogo: câmera aberta, mas a função de esqueleto não foi encontrada.","game_no_camera":"Jogo: nenhum jogo de Kinect abriu a câmera ainda.","left_punch":"Soco esquerdo","right_punch":"Soco direito","two_hand_push":"Empurrão com as duas mãos","left_uppercut":"Gancho esquerdo","right_uppercut":"Gancho direito","left_swipe":"Golpe lateral esquerdo","right_swipe":"Golpe lateral direito","left_kick":"Chute esquerdo","right_kick":"Chute direito","jump":"Pulo","step_back":"Passo para trás","step_forward":"Passo à frente","step_side":"Passo para o lado","guard":"Guarda","hands_up":"Braços para cima","crouch":"Agachado","lean_forward":"Inclinado para frente","lean_back":"Inclinado para trás","lean_side":"Inclinado para o lado","top_view":"Vista de cima","engine":"{0} · {1} qps","step_key":"Digite a chave mostrada no PS5 (Configurações → Movimento pela câmera) e toque em Conectar.","step_connecting":"Conectando ao PS5…","wait_game":"Chave aceita. Inicie o jogo de Kinect no PS5 — aguardando…","wait_setting":"O jogo no PS5 está com o Movimento pela câmera desligado. Ligue no guia ou nas configurações do jogo — aguardando…","step_start":"Conectado ao PS5. Toque em Ligar câmera.","step_tap":"Conectado. Toque em Ligar câmera: o navegador só abre a câmera depois de um toque.","step_sending":"Câmera ligada · enviando {0} quadros/s ao PS5","step_no_body":"Câmera ligada · afaste-se até o corpo inteiro aparecer na imagem","step_camera_error":"A câmera não ligou: {0}","step_disconnected":"Desconectado do PS5. Toque em Conectar para parear de novo.","options":"Ajustes da câmera e do movimento","latency":"Atraso (ms): câmera {0} · detecção {1} · envio {2} · rede {3} · suavização das mãos {4}","picture_label":"Imagem da câmera para o jogo","picture_off":"Desligada (só o esqueleto)","picture_on":"Ligada (uma imagem pequena para o PS5)","picture_note_off":"Imagem da câmera: desligada. Só o esqueleto sai do celular.","picture_note_on":"Imagem da câmera: ligada. Uma imagem pequena (160×120, até 10 por segundo) vai só para o seu PS5, para jogos que mostram a câmera (replays). O emulador não a salva; um jogo pode guardar fotos próprias.","picture_note_console_off":"Imagem da câmera: ligada aqui, mas desligada no PS5. Ative Imagem da câmera para o jogo nas configurações do PS5. Nada é enviado.","picture_live":"● Enviando a imagem da câmera para o seu PS5","picture_hint":"O PS5 pede a imagem da câmera (para os replays do jogo). Para enviá-la, ative Imagem da câmera para o jogo em Ajustes da câmera e do movimento. Toque aqui."},"es":{"intro":"La cámara del móvil como sensor Kinect de PS5X360. El móvil calcula la posición de tu cuerpo y envía solo el esqueleto a la PS5; ningún vídeo sale del móvil salvo que actives Imagen de la cámara para el juego. Experimental.","ps5":"PS5","key_label":"Clave de emparejamiento (en la PS5)","connect":"Conectar PS5","disconnect":"Desconectar","camera":"Cámara","camera_label":"Cámara","front":"Frontal","back":"Trasera","quality_label":"Calidad del seguimiento","q_lite":"Rápida (móviles antiguos)","q_full":"Equilibrada (recomendada)","q_heavy":"Precisa (móviles rápidos)","start":"Iniciar cámara","stop":"Parar","focus":"Pantalla completa","focus_exit":"Salir","motion":"Movimiento","mode_label":"Modo","mode_kinect":"Kinect: posición y profundidad","mode_original":"Original: solo la cadera","distance_label":"Tu distancia al empezar (m)","reach_label":"Alcance de los golpes (solo golpes rápidos)","reach_normal":"Normal","reach_more":"Mayor","reach_max":"Máximo","recenter":"Centrar aquí","diag":"Diagnóstico de la pose","export":"Exportar pose","sides_label":"Izquierda y derecha","sides_normal":"Normal","sides_mirror":"Cambiadas (espejo)","banner_unpaired":"PS5 no conectada","banner_expired":"La clave de la PS5 cambió: sal de pantalla completa y escribe la nueva","banner_hint":"La clave cambia cada vez que el emulador o un juego se reinicia.","sending":"PS5 {0}/s","slow":"Seguimiento lento: elige la calidad Rápida","reconnecting":"Reconectando con la PS5...","reconnect_hint":"El emulador probablemente se está reiniciando (por ejemplo, al abrir un juego). Esta página se reconecta sola.","banner_wrong_key":"Clave de la PS5 incorrecta: escanea de nuevo el código QR de la PS5","motion_off":"El Movimiento por cámara está desactivado en este juego en la PS5.","how":"Ponte de frente a la cámara, con el cuerpo entero a la vista, a unos 2–3 m. Quédate quieto un segundo: ese lugar será el centro. Después, los pasos adelante, atrás y a los lados, los saltos y las sentadillas mueven tu esqueleto, y los golpes hacia la cámara van hacia delante. Los nombres en la imagen (golpe, empuje, patada, salto...) solo muestran lo que hace tu esqueleto; el juego decide el movimiento, como con un Kinect de verdad. Si el juego confunde tu mano izquierda con la derecha, cambia Izquierda y derecha a Cambiadas. Todo se estima con una sola cámara; no se mide como en Kinect.","privacy":"El procesamiento de la pose se queda en este navegador. El modelo se descarga de Google y jsDelivr. Solo las posiciones de las articulaciones van a tu PS5, en tu red, y una imagen pequeña de la cámara si la activas.","disconnected":"PS5 no conectada.","paired":"Conectada. Inicia la cámara para enviar tus movimientos.","receiving":"La PS5 recibe tu esqueleto.","receiving_lost":"La PS5 recibe: ningún cuerpo.","pairing_expired":"El emparejamiento caducó. Escribe la clave que muestra ahora la PS5 y conecta de nuevo.","ps5_lost":"Se perdió la conexión con la PS5. Abre el emulador y revisa el puerto de la página de ajustes.","rejected":"La PS5 rechazó el cuadro ({0}).","enable_motion":"Activa primero Movimiento por cámara en los ajustes del juego de Kinect en la PS5.","renew":"Conecta la PS5 de nuevo para renovar la sesión.","console_disconnected":"PS5 desconectada; la pose caduca en medio segundo.","camera_off":"Cámara apagada.","loading_model":"Descargando el modelo de pose…","need_https":"La cámara necesita HTTPS (o localhost en un ordenador).","body":"Siguiendo tu cuerpo.","no_body":"Aléjate hasta que tu cuerpo entero salga en la imagen.","frame_old":"El móvil va lento con esta calidad; elige Rápida.","calibrating":"Quédate quieto de frente a la cámara… {0}%","recentre_in":"Centrando en {0}… quédate quieto en tu sitio","tracking":"Modo Kinect: a {0} m de la cámara.","hips_hidden":"Cadera fuera de la imagen: posición mantenida. Aléjate un poco.","original":"Modo original: movimiento solo respecto a la cadera.","demo":"Demostración: cuerpo sintético, sin cámara.","game_bound":"Juego: recibe el esqueleto ({0} cuadros, {1} con cuerpo).","game_no_skeleton":"Juego: cámara abierta, pero no se encontró su función de esqueleto.","game_no_camera":"Juego: ningún juego de Kinect abrió la cámara todavía.","left_punch":"Golpe izquierdo","right_punch":"Golpe derecho","two_hand_push":"Empuje con las dos manos","left_uppercut":"Gancho izquierdo","right_uppercut":"Gancho derecho","left_swipe":"Barrido izquierdo","right_swipe":"Barrido derecho","left_kick":"Patada izquierda","right_kick":"Patada derecha","jump":"Salto","step_back":"Paso atrás","step_forward":"Paso adelante","step_side":"Paso lateral","guard":"Guardia","hands_up":"Brazos arriba","crouch":"Agachado","lean_forward":"Inclinado adelante","lean_back":"Inclinado atrás","lean_side":"Inclinado de lado","top_view":"Vista superior","engine":"{0} · {1} fps","step_key":"Escribe la clave que muestra la PS5 (Ajustes → Movimiento por cámara) y toca Conectar.","step_connecting":"Conectando con la PS5…","wait_game":"Clave aceptada. Inicia el juego de Kinect en la PS5 — esperando…","wait_setting":"El juego de la PS5 tiene el Movimiento por cámara desactivado. Actívalo en la guía o en los ajustes del juego — esperando…","step_start":"Conectado a la PS5. Toca Iniciar cámara.","step_tap":"Conectado. Toca Iniciar cámara: el navegador solo abre la cámara después de un toque.","step_sending":"Cámara encendida · enviando {0} cuadros/s a la PS5","step_no_body":"Cámara encendida · aléjate hasta que se vea todo tu cuerpo","step_camera_error":"La cámara no se inició: {0}","step_disconnected":"Desconectado de la PS5. Toca Conectar para emparejar de nuevo.","options":"Ajustes de cámara y movimiento","latency":"Retraso (ms): cámara {0} · detección {1} · envío {2} · red {3} · suavizado de manos {4}","picture_label":"Imagen de la cámara para el juego","picture_off":"Desactivada (solo el esqueleto)","picture_on":"Activada (una imagen pequeña a la PS5)","picture_note_off":"Imagen de la cámara: desactivada. Solo el esqueleto sale del móvil.","picture_note_on":"Imagen de la cámara: activada. Una imagen pequeña (160×120, hasta 10 por segundo) va solo a tu PS5, para juegos que muestran la cámara (repeticiones). El emulador no la guarda; un juego puede conservar sus propias fotos.","picture_note_console_off":"Imagen de la cámara: activada aquí, pero desactivada en la PS5. Activa Imagen de la cámara para el juego en los ajustes de la PS5. No se envía nada.","picture_live":"● Enviando la imagen de la cámara a tu PS5","picture_hint":"La PS5 pide la imagen de la cámara (para las repeticiones del juego). Para enviarla, activa Imagen de la cámara para el juego en Ajustes de cámara y movimiento. Toca aquí."},"pl":{"intro":"Aparat telefonu jako czujnik Kinect dla PS5X360. Telefon wylicza pozycję Twojego ciała i wysyła do PS5 tylko szkielet; żadne wideo nie opuszcza telefonu, chyba że włączysz Obraz z kamery dla gry. Eksperymentalne.","ps5":"PS5","key_label":"Klucz parowania (widoczny na PS5)","connect":"Połącz z PS5","disconnect":"Rozłącz","camera":"Kamera","camera_label":"Kamera","front":"Przednia","back":"Tylna","quality_label":"Jakość śledzenia","q_lite":"Szybka (starsze telefony)","q_full":"Zrównoważona (zalecana)","q_heavy":"Dokładna (szybkie telefony)","start":"Włącz kamerę","stop":"Zatrzymaj","focus":"Pełny ekran","focus_exit":"Wyjdź","motion":"Ruch","mode_label":"Tryb","mode_kinect":"Kinect: pozycja i głębia","mode_original":"Oryginalny: tylko biodra","distance_label":"Twoja odległość na starcie (m)","reach_label":"Zasięg ciosu (tylko szybkie ciosy)","reach_normal":"Normalny","reach_more":"Dłuższy","reach_max":"Najdłuższy","recenter":"Wyśrodkuj tutaj","diag":"Diagnostyka pozy","export":"Eksportuj pozę","sides_label":"Lewa i prawa strona","sides_normal":"Normalnie","sides_mirror":"Zamienione (lustro)","banner_unpaired":"PS5 niepołączone","banner_expired":"Klucz PS5 się zmienił: wyjdź z pełnego ekranu i wpisz nowy klucz","banner_hint":"Klucz zmienia się przy każdym ponownym uruchomieniu emulatora lub gry.","sending":"PS5 {0}/s","slow":"Wolne śledzenie: wybierz jakość Szybka","reconnecting":"Ponowne łączenie z PS5…","reconnect_hint":"Emulator prawdopodobnie uruchamia się ponownie (na przykład otwiera grę). Ta strona połączy się sama.","banner_wrong_key":"Zły klucz PS5: zeskanuj ponownie kod QR na PS5","motion_off":"Ruch z kamery jest wyłączony dla tej gry na PS5.","how":"Stań przodem do kamery, cała sylwetka w kadrze, około 2–3 m od niej. Postój chwilę bez ruchu: to miejsce staje się środkiem. Kroki do przodu, do tyłu i na boki, skoki i przysiady poruszają wtedy Twoim szkieletem; ciosy w stronę kamery sięgają do przodu. Napisy na obrazie (cios, pchnięcie, kopnięcie, skok…) pokazują tylko, co robi Twój szkielet; ruch rozpoznaje gra, jak przy prawdziwym Kinekcie. Jeśli gra myli lewą rękę z prawą, ustaw Lewa i prawa strona na Zamienione. Wszystko jest szacowane z jednej kamery, a nie mierzone jak w Kinekcie.","privacy":"Przetwarzanie pozy odbywa się w tej przeglądarce. Model pozy pobiera się z Google i jsDelivr. Do PS5 w Twojej sieci trafiają tylko pozycje stawów, a po włączeniu także mały obraz z kamery.","disconnected":"PS5 niepołączone.","paired":"Połączono. Włącz kamerę, aby wysyłać ruch.","receiving":"PS5 odbiera Twój szkielet.","receiving_lost":"PS5 odbiera: brak sylwetki.","pairing_expired":"Parowanie wygasło. Wpisz klucz widoczny teraz na PS5 i połącz ponownie.","ps5_lost":"Utracono połączenie z PS5. Uruchom ponownie emulator i sprawdź port strony ustawień.","rejected":"PS5 odrzuciło klatkę ({0}).","enable_motion":"Najpierw włącz Ruch z kamery w ustawieniach gry na Kinect na PS5.","renew":"Połącz ponownie z PS5, aby odnowić sesję.","console_disconnected":"Rozłączono z PS5; poza wygasa w ciągu pół sekundy.","camera_off":"Kamera wyłączona.","loading_model":"Wczytywanie modelu pozy…","need_https":"Kamera wymaga HTTPS (lub localhost na komputerze).","body":"Śledzenie Twojego ciała.","no_body":"Cofnij się, aż cała sylwetka będzie w kadrze.","frame_old":"Telefon jest za wolny dla tej jakości; wybierz Szybka.","calibrating":"Stój nieruchomo przodem do kamery… {0}%","recentre_in":"Wyśrodkowanie za {0}… stań nieruchomo w swoim miejscu","tracking":"Tryb Kinect: {0} m od kamery.","hips_hidden":"Biodra poza kadrem: pozycja zatrzymana. Cofnij się trochę.","original":"Tryb oryginalny: ruch tylko względem bioder.","demo":"Demo: sztuczna sylwetka, bez kamery.","game_bound":"Gra: pobiera szkielet ({0} klatek, {1} z sylwetką).","game_no_skeleton":"Gra: kamera otwarta, ale nie znaleziono jej funkcji szkieletu.","game_no_camera":"Gra: żadna gra na Kinect nie otworzyła jeszcze kamery.","left_punch":"Lewy cios","right_punch":"Prawy cios","two_hand_push":"Pchnięcie oburącz","left_uppercut":"Lewy podbródkowy","right_uppercut":"Prawy podbródkowy","left_swipe":"Machnięcie w lewo","right_swipe":"Machnięcie w prawo","left_kick":"Lewe kopnięcie","right_kick":"Prawe kopnięcie","jump":"Skok","step_back":"Krok w tył","step_forward":"Krok w przód","step_side":"Krok w bok","guard":"Garda","hands_up":"Ręce w górze","crouch":"Przysiad","lean_forward":"Pochylenie do przodu","lean_back":"Pochylenie do tyłu","lean_side":"Pochylenie w bok","top_view":"Widok z góry","engine":"{0} · {1} kl./s","step_key":"Wpisz klucz widoczny na PS5 (Ustawienia → Ruch z kamery) i dotknij Połącz.","step_connecting":"Łączenie z PS5…","wait_game":"Klucz przyjęty. Uruchom grę na Kinect na PS5 — czekam…","wait_setting":"Gra na PS5 ma wyłączony Ruch z kamery. Włącz go w przewodniku lub w ustawieniach gry — czekam…","step_start":"Połączono z PS5. Dotknij Włącz kamerę.","step_tap":"Połączono. Dotknij Włącz kamerę: przeglądarka otwiera kamerę dopiero po dotknięciu.","step_sending":"Kamera włączona · do PS5: {0} kl./s","step_no_body":"Kamera włączona · cofnij się, aż cała sylwetka będzie w kadrze","step_camera_error":"Kamera się nie włączyła: {0}","step_disconnected":"Rozłączono z PS5. Dotknij Połącz, aby sparować ponownie.","options":"Ustawienia kamery i ruchu","latency":"Opóźnienie (ms): kamera {0} · wykrywanie {1} · wysyłanie {2} · sieć {3} · wygładzanie dłoni {4}","picture_label":"Obraz z kamery dla gry","picture_off":"Wyłączony (tylko szkielet)","picture_on":"Włączony (mały obraz do PS5)","picture_note_off":"Obraz z kamery: wyłączony. Telefon wysyła tylko szkielet.","picture_note_on":"Obraz z kamery: włączony. Mały obraz (160×120, do 10 na sekundę) trafia tylko do Twojego PS5, do gier, które pokazują kamerę (powtórki). Emulator go nie zapisuje; gra może zachować własne zdjęcia.","picture_note_console_off":"Obraz z kamery: włączony tutaj, ale wyłączony na PS5. Włącz Obraz z kamery dla gry w ustawieniach PS5. Nic nie jest wysyłane.","picture_live":"● Wysyłanie obrazu z kamery do PS5","picture_hint":"PS5 prosi o obraz z kamery (do powtórek w grze). Aby go wysyłać, włącz Obraz z kamery dla gry w Ustawieniach kamery i ruchu. Dotknij tutaj."}};
+ const lang = (navigator.language || 'en').slice(0, 2).toLowerCase();
+@@ -356,6 +357,12 @@ let lastNetworkMs = 0, lastPictureFrame = -1;
  const pictureCanvas = document.createElement('canvas');
  pictureCanvas.width = PICTURE_WIDTH; pictureCanvas.height = PICTURE_HEIGHT;
  const pictureContext = pictureCanvas.getContext('2d', {willReadFrequently: true});
-+// Fix 214 (issue #93): serialize canvas draw + JPEG encode so concurrent uploads never
-+// overwrite pictureCanvas mid-encode or invert sequence numbers.
-+let picturePackChain = Promise.resolve();
++// Fix 214 (issue #93): one picture at a time is drawn and encoded (the uploads still overlap), so
++// a later one never draws into the canvas while an earlier one encodes it, and the sequence numbers
++// follow the pictures. Each wait is bounded (PICTURE_PACK_WAIT_MS): a toBlob whose callback never comes
++// (iOS under memory pressure, a throttled tab) fails that one picture and frees the chain and its slot.
++let picturePackChain = Promise.resolve(), lastPictureDrawn = -1;  // the video frame drawn last
++const PICTURE_STALLED = 'stalled';
  // The notice under the switch, and a line under the picture outside the options so it is seen:
  // while pictures are going (one taken in the last 2 s), and (fix 119c) while the PS5 asks for them
  // and this page's switch is off; a tap on that hint opens the options at the switch.
-@@ -390,7 +393,11 @@ async function sendPicture() {
+@@ -390,16 +397,23 @@ async function sendPicture() {
    const crop = pictureCrop(video.videoWidth, video.videoHeight);
    if (!crop || !pictureContext) return;
    pictures.inFlight++;  // fix 119g: up to PICTURE_IN_FLIGHT at once
@@ -326,18 +409,35 @@ index 8e99274..8d81ff9 100644
 +  const prevPack = picturePackChain;
 +  picturePackChain = new Promise(done => { releasePack = done; });
    try {
-+    await prevPack;
++    await withTimeout(prevPack, PICTURE_PACK_WAIT_MS);  // fix 214: the picture before is drawn and encoded
++    if (video.currentTime === lastPictureDrawn) return;  // fix 214: that one took this video frame already
      // Fix 119g: each stage timed for the console's line (capture: the camera into the small
      // canvas and its pixels read back; pack: YCbCr; upload: the POST and its answer).
      const started = performance.now();
-@@ -409,14 +416,20 @@ async function sendPicture() {
+     pictureContext.drawImage(video, crop.x, crop.y, crop.width, crop.height, 0, 0, PICTURE_WIDTH, PICTURE_HEIGHT);
++    lastPictureDrawn = video.currentTime;  // fix 214: the frame really drawn (newer than the one checked above)
+     const captured = performance.now();
+     // Fix 119i: JPEG (about 5 KB) where the browser makes it, else the 29 KB YCbCr picture.
+-    const jpeg = pictures.jpeg ? await new Promise(done => {
++    const jpeg = pictures.jpeg ? await withTimeout(new Promise(done => {
+       try { pictureCanvas.toBlob(done, 'image/jpeg', PICTURE_JPEG_QUALITY); } catch { done(null); }
+-    }) : null;
++    }), PICTURE_PACK_WAIT_MS, PICTURE_STALLED) : null;
++    if (jpeg === PICTURE_STALLED) throw Error('toBlob stalled');  // fix 214: counted as failed
+     let body;
+     if (jpeg && jpeg.type === 'image/jpeg') {
+       body = packJpegPicture(new Uint8Array(await jpeg.arrayBuffer()), PICTURE_WIDTH, PICTURE_HEIGHT, ++pictures.sequence);
+@@ -409,14 +423,23 @@ async function sendPicture() {
        body = packPicture(pixels, PICTURE_WIDTH, PICTURE_HEIGHT, ++pictures.sequence);
      }
      const packed = performance.now();
-+    if (releasePack) { releasePack(); releasePack = null; }
-+    // Fix 214: bound each picture upload so a stalled Wi-Fi socket never pins an in-flight slot.
++    releasePack();
++    releasePack = null;
++    // Fix 214: an upload that hangs (a stalled Wi-Fi socket) gives its slot back after
++    // PICTURE_UPLOAD_TIMEOUT_MS; long enough that a slow answer is not cut (each abort costs the
++    // console a new TLS handshake).
 +    const picAbort = new AbortController();
-+    picTimer = setTimeout(() => picAbort.abort(), 1500);
++    picTimer = setTimeout(() => picAbort.abort(), PICTURE_UPLOAD_TIMEOUT_MS);
      const response = await fetch('/api/motion/picture', {method: 'POST', headers: {'X-Key': consoleKey, 'Content-Type': 'application/octet-stream'},
 -      body});
 +      body, signal: picAbort.signal});
@@ -348,14 +448,29 @@ index 8e99274..8d81ff9 100644
      pictures.failed++;  // fix 119d: counted for the console's line
    } finally {
 +    if (picTimer) clearTimeout(picTimer);
-+    if (releasePack) { releasePack(); releasePack = null; }
++    if (releasePack) releasePack();
      pictures.inFlight--;
      showPictureNote();
    }
-@@ -1148,5 +1161,5 @@ export function summaryValues(report) {
+@@ -1048,6 +1071,14 @@ export const PICTURE_MS = 20;                // fix 119i: one per camera frame (
+ export const PICTURE_SLOW_NETWORK_MS = 60;   // above this, at most 8 a second (PICTURE_SLOW_MS)
+ export const PICTURE_SLOW_MS = 125;
+ export const PICTURE_IN_FLIGHT = 3;          // fix 119g: the next is captured while one uploads; fix 119k: 3
++export const PICTURE_PACK_WAIT_MS = 500;      // fix 214: longest wait for the picture before, or for toBlob
++export const PICTURE_UPLOAD_TIMEOUT_MS = 3000;  // fix 214: an upload is given up after this
++// Fix 214: `promise`'s value, or `fallback` once `ms` went by without one (the timer is cleared either way).
++export function withTimeout(promise, ms, fallback) {
++  let timer = null;
++  return Promise.race([promise, new Promise(done => { timer = setTimeout(() => done(fallback), ms); })])
++    .finally(() => clearTimeout(timer));
++}
+ // (the console's run of 119i: capture 2 ms, JPEG 45 ms, upload 60 ms of which 10-13 on the console, so a
+ // round trip, not bandwidth: 2 on their way gave 14 a second). A browser keeps 6 connections to the
+ // console: up to 2 pose frames, the 2 s report and 3 pictures, so a pose frame never waits for one.
+@@ -1148,5 +1179,5 @@ export function summaryValues(report) {
    });
  }
  )LATENCYJS";
 -inline constexpr char kPageVersion[] = "814ed94c7ce1cec5";
-+inline constexpr char kPageVersion[] = "4f0f2bd33c0e9cd6";
++inline constexpr char kPageVersion[] = "96d9e7bef74acb99";
  }  // namespace xbox360ps5::phone_camera
