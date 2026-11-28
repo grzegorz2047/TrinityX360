@@ -230,6 +230,7 @@ checks=(
   check-nui-speech.cpp             # fix 170
   check-xbox-fitness.cpp           # fix 171
   check-cache-churn.cpp            # fix 172
+  check-ks2-motion-report.cpp      # fix 211
   check-exit-cache-timing.cpp      # fix 173
   check-pipeline-cache-skip.cpp    # fixes 173b and 173c
   check-guest-object-close.cpp     # fix 174
@@ -253,7 +254,6 @@ checks=(
   check-reader-wait.cpp            # fix 157
   check-readback-deliver-preset.cpp  # fix 184
   check-jit-thunk-align.cpp        # fix 200
-  check-ks2-motion-report.cpp      # fix 211
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -454,6 +454,7 @@ declare -A fix_of=(
   [check-nui-speech.cpp]=170
   [check-xbox-fitness.cpp]=171
   [check-cache-churn.cpp]=172
+  [check-ks2-motion-report.cpp]=211
   [check-exit-cache-timing.cpp]=173
   [check-pipeline-cache-skip.cpp]=173b
   [check-guest-object-close.cpp]=174
@@ -475,7 +476,6 @@ declare -A fix_of=(
   [check-reader-wait.cpp]=157
   [check-readback-deliver-preset.cpp]=184
   [check-jit-thunk-align.cpp]=200
-  [check-ks2-motion-report.cpp]=211
 )
 skipped_fixes=$("$python" -I -c 'import json, sys, os
 report = json.load(open(sys.argv[1], encoding="utf-8"))

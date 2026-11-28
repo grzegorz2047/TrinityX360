@@ -233,6 +233,7 @@ on:
       - 'tools/check-exit-cache-timing.cpp'
       - 'tools/check-pipeline-cache-skip.cpp'
       - 'tools/check-cache-churn.cpp'
+      - 'tools/check-ks2-motion-report.cpp'
       - 'tools/check-recent-list.cpp'
       - 'tools/check-disc-swap-content.cpp'
       - 'tools/check-elevate-probe.cpp'

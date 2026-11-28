@@ -2,12 +2,16 @@
 // Fix 211 (tools/source-1.0.2/fixes/211-ks2-ram-cache-and-motion-report.patch, issues #95 & #63):
 // Host check covering:
 //  (a) Kinect Sports: Season Two (4D5309D6) keeps cache: and cache1: in RAM by default at 1x
-//      (kInMemoryTitles), respects 2x scale (150f) and manual "drive"/"data"/"console"/"ram" overrides;
+//      (kInMemoryTitles), on the drive at 2x (150f) where it keeps fix 172's churn watch as before
+//      (the title arms the watch only while the cache is not in memory), and the manual
+//      "drive"/"data"/"console"/"ram" overrides;
 //  (b) bug_report::MotionStampOf parses motion-YYYYMMDD-HHMMSS-UTC.xmr and rejects malformed names;
 //  (c) bug_report::Files() and WriteArchive() include session motion-*.xmr files (including one saved
 //      when opening the guide to close the game) while excluding older/later sessions' .xmr files;
-//  (d) motion::SidewaysPlaceTracker tracks sideways hip x (sensor space: -joint.x) and depth ranges
-//      and emits a concise periodic line every kPlaceLogPeriod frames;
+//  (d) motion::SidewaysPlaceTracker: one line per 10 s window (kPlaceLogPeriod = 300 frames) with the
+//      body position the game reads (joint 1), the hips (joint 0), the phone's hips, the leg joints
+//      sent inferred/absent and the body-scale factor; absent joints (confidence 0) never count as a
+//      place; a window without a body is said once after a body, never before one or twice;
 //  (e) Assembled tree wires SidewaysPlaceTracker in xboxkrnl_pscam.cc and MotionStampOf in bug_report.hpp.
 // Built against the assembled 1.0.2 tree and run from its root (run-fix-checks.sh).
 #undef NDEBUG
@@ -74,7 +78,16 @@ void CheckKs2RamCache() {
              !drive::CacheInMemory("4D5309D6", "data", 1) &&
              !drive::CacheInMemory("4D5309D6", "console", 1),
          "(a) drive/data/console overrides work for KS2");
-  Expect(!drive::WatchesChurn("4D5309D6", ""), "(a) KS2 uses full RAM device, not 128 MiB churn watch");
+  // canary_game_main.cpp arms fix 172's watch with !cache_in_memory && WatchesChurn(title, switch).
+  const auto armed = [](const char* title, uint32_t scale) {
+    return !drive::CacheInMemory(title, "", scale) && drive::WatchesChurn(title, "");
+  };
+  Expect(!armed("4D5309D6", 1), "(a) KS2 at 1x: in memory, no churn watch needed");
+  Expect(armed("4D5309D6", 2), "(a) KS2 at 2x: on the drive and still watched (fix 172's pool, as before fix 211)");
+  Expect(!armed("545407F2", 2) && !armed("4D5308C9", 2), "(a) GTA IV and Kinect Sports at 2x: not watched, as before");
+  Expect(armed("4D53085B", 1) && armed("4D53085B", 2), "(a) another game: watched at both scales, as before");
+  Expect(!drive::WatchesChurn("4D5309D6", "ram") && !drive::WatchesChurn("4D5309D6", "drive"),
+         "(a) KS2 with ram or drive in the switch file: not watched");
 }
 
 void CheckMotionReportZip() {
@@ -129,44 +142,85 @@ void CheckMotionReportZip() {
   fs::remove_all(folder, ec);
 }
 
+motion::Frame Body(float spine_x, float spine_z, float hip_x, float leg_confidence) {
+  motion::Frame f{};
+  f.tracked = true;
+  for (auto& j : f.joints) j.confidence = 1.0f;
+  // Bridge space: +x to the right of the picture (sensor x = -x), z towards the camera (depth 2.5 - z).
+  f.joints[1].x = -spine_x;
+  f.joints[1].z = motion::kBodyDistance - spine_z;
+  f.joints[0].x = -hip_x;
+  f.joints[0].z = motion::kBodyDistance - spine_z;
+  for (uint32_t n : motion::kPlaceLegJoints) f.joints[n].confidence = leg_confidence;
+  return f;
+}
+
 void CheckSidewaysTracker() {
-  motion::Frame raw{}, game{};
-  raw.tracked = false;
-  game.tracked = false;
-  Expect(std::fabs(motion::SensorHipX(game)) < 1e-6f, "(d) untracked hip x is 0");
+  motion::Frame none{};
+  Expect(std::fabs(motion::SensorHipX(none)) < 1e-6f, "(d) untracked hip x is 0");
+  {
+    motion::Frame absent = Body(0, 2.5f, 0.7f, 1);
+    absent.joints[0].confidence = 0;
+    Expect(std::fabs(motion::SensorHipX(absent)) < 1e-6f, "(d) an absent hip joint (confidence 0) gives 0, not its x");
+  }
+  Expect(motion::kPlaceLogPeriod == 300, "(d) one line per 10 s of 30 Hz skeleton frames");
 
   motion::SidewaysPlaceTracker tracker;
-  // 150 untracked frames -> "0 tracked" line.
   std::optional<std::string> line;
-  for (uint32_t i = 0; i < motion::kPlaceLogPeriod; ++i) {
-    tracker.Observe(raw, game);
-    line = tracker.TakeLineIfDue();
-    if (i + 1 < motion::kPlaceLogPeriod) Expect(!line.has_value(), "(d) silent before period");
+  int lines = 0;
+  // No body ever: no line (no "no player" every window while motion is on without a phone).
+  for (uint32_t i = 0; i < 3 * motion::kPlaceLogPeriod; ++i) {
+    tracker.Observe(none, nullptr, 1.0f);
+    if (tracker.TakeLineIfDue()) ++lines;
   }
-  Expect(line.has_value() && line->find("0 tracked") != std::string::npos,
-         "(d) emits untracked summary at period: " + (line ? *line : std::string("none")));
+  Expect(lines == 0, "(d) no line before any body was seen (was 1 line per window)");
 
-  // Next window: player steps left (bridge x=+0.45 -> sensor x=-0.45) and right (bridge x=-0.52 -> sensor x=+0.52).
-  raw.tracked = true;
-  game.tracked = true;
-  raw.joints[0].confidence = 1.0f;
-  game.joints[0].confidence = 1.0f;
+  // A window with a body: steps left and right of the spine (the game's body position).
   for (uint32_t i = 0; i < motion::kPlaceLogPeriod; ++i) {
-    const float bridge_x = (i == 10) ? 0.45f : (i == 50) ? -0.52f : -0.10f;
-    raw.joints[0].x = bridge_x;
-    raw.joints[0].z = 1.50f;  // 2.5 - 1.5 = 1.00 m phone distance
-    game.joints[0].x = bridge_x;
-    game.joints[0].z = 0.0f;  // 2.50 m game distance
-    tracker.Observe(raw, game);
+    const float x = (i == 10) ? -0.45f : (i == 50) ? 0.52f : 0.10f;
+    motion::Frame game = Body(x, 2.40f, x + 0.02f, i % 2 ? 0.3f : 1.0f);  // half the leg joints inferred
+    if (i == 60) {
+      game.joints[1].confidence = 0;  // absent: not a place
+      game.joints[1].x = 9.0f;
+    }
+    motion::Frame phone = Body(0, 1.00f, x, 1);
+    tracker.Observe(game, &phone, 1.25f);
+    line = tracker.TakeLineIfDue();
+    if (i + 1 < motion::kPlaceLogPeriod) Expect(!line.has_value(), "(d) silent before the window ends");
+  }
+  Expect(line.has_value(), "(d) a window with a body gives its line");
+  if (line) {
+    Expect(line->find("300 of 300 frames with a body") != std::string::npos, "(d) frames counted: " + *line);
+    Expect(line->find("body (as the game reads it) x +0.10 m (-0.45..+0.52), depth 2.40 m (2.40..2.40)") !=
+               std::string::npos,
+           "(d) the game's body position (joint 1), absent joint left out: " + *line);
+    Expect(line->find("hips x +0.12 m (-0.43..+0.54)") != std::string::npos, "(d) the hips (joint 0): " + *line);
+    Expect(line->find("the phone's hips x +0.10 m (-0.45..+0.52), depth 1.00 m") != std::string::npos,
+           "(d) the phone's own hips and depth: " + *line);
+    Expect(line->find("leg joints inferred 50%, absent 0%; body scale 1.25") != std::string::npos,
+           "(d) inferred legs and the body-scale factor: " + *line);
+  }
+  // Absent legs (confidence 0) count as absent, not inferred.
+  for (uint32_t i = 0; i < motion::kPlaceLogPeriod; ++i) {
+    tracker.Observe(Body(0, 2.5f, 0, i < 75 ? 0.0f : 1.0f), nullptr, 1.0f);
     line = tracker.TakeLineIfDue();
   }
-  Expect(line.has_value(), "(d) emits tracked sideways summary");
-  if (line) {
-    Expect(line->find("sideways x +0.10 m (range -0.45..+0.52 m") != std::string::npos,
-           "(d) logs current and min..max sideways sensor x: " + *line);
-    Expect(line->find("depth 2.50 m (phone 1.00 m") != std::string::npos,
-           "(d) logs game and phone depth: " + *line);
+  Expect(line && line->find("leg joints inferred 0%, absent 25%") != std::string::npos,
+         "(d) absent leg joints: " + (line ? *line : std::string("none")));
+  Expect(line && line->find("the phone's hips") == std::string::npos, "(d) no phone pose: no phone part");
+
+  // The body leaves: said once, then quiet.
+  lines = 0;
+  std::string first;
+  for (uint32_t i = 0; i < 3 * motion::kPlaceLogPeriod; ++i) {
+    tracker.Observe(none, nullptr, 1.0f);
+    if (auto l = tracker.TakeLineIfDue()) {
+      if (!lines) first = *l;
+      ++lines;
+    }
   }
+  Expect(lines == 1 && first.find("no body in 300 frames") != std::string::npos,
+         "(d) a window without a body is said once after a body: " + first);
 }
 
 void CheckTree() {
@@ -179,8 +233,13 @@ void CheckTree() {
          "(e) MotionStampOf wired in bug_report.hpp");
   Expect(pscam.find("motion_place_log.hpp") != std::string::npos &&
              pscam.find("SidewaysPlaceTracker") != std::string::npos &&
+             pscam.find("place_log.Observe(pose, pose.tracked ? &phone_pose : nullptr,") != std::string::npos &&
+             pscam.find("BodyScaleFactor()") != std::string::npos &&
              pscam.find("sideways {:+.2f} m") != std::string::npos,
-         "(e) SidewaysPlaceTracker and session sideways x wired in xboxkrnl_pscam.cc");
+         "(e) SidewaysPlaceTracker (the game's frame, the phone's pose, the scale) and the session line's "
+         "sideways x wired in xboxkrnl_pscam.cc");
+  Expect(drive_h.find("kStillWatchedTitles[] = {\"4D5309D6\"}") != std::string::npos,
+         "(e) Season Two keeps fix 172's watch on the drive (2x)");
 }
 }  // namespace
 
