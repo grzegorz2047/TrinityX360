@@ -11,21 +11,29 @@
 //  - the logger writes one line per distinct (function, caller function): the entered function,
 //    the JIT return address mapped to its guest function, r1, lr, the stackpoint depth and the
 //    innermost stackpoints (their host rsp mod 16);
+//  - the resolve thunk (SysV) has the same check before its `sub rsp`: a body that drifted by 8
+//    and calls a function not compiled yet goes straight to the thunk and the JIT compiler (the
+//    Culdcept crash path) without entering a checked function. Its tail calls
+//    jit_entry_align::LogMisalignedThunkEntry (target = ebx, own 16-line cap), which flushes the log;
 //  - ResolveFunction counts ResolveLongjmp mid-function landings, the stack sync helper counts its
 //    skip_adjust exits (rsp left misaligned); a counters line every 30 s and at thread exit.
 // The check has three parts:
 //  (a) the pure helpers of x64_jit_entry_align_diag.h: EntryMisaligned for every rsp mod 16,
-//      LineKey, the LineLimiter's dedupe and cap (also from 8 threads at once), ReportDue;
-//  (b) the header's real emitter templates (EmitEntryCheck, EmitMisalignedEntryTail) assembled
-//      with Xbyak and run: an entry at 8 mod 16 passes untouched; at 0 and 12 mod 16 the logger
-//      gets the context, the function and the entry rsp ([rsp] = the caller's return address)
-//      with a 16-aligned stack, and every register (rax-r15 but rsp, xmm0-15) and rsp are as
-//      before afterwards, though the logger clobbers all volatile ones; with the cap reached the
-//      entry is only counted;
+//      LineKey, the LineLimiter's dedupe and cap (also from 8 threads at once), ReportDue (the
+//      thunk counter included);
+//  (b) the header's real emitter templates (EmitEntryCheck with EmitMisalignedEntryTail, and with
+//      EmitMisalignedThunkTail) assembled with Xbyak and run: an entry at 8 mod 16 passes
+//      untouched; at 0 and 12 mod 16 the logger gets the context, the function (the constant, or
+//      ebx for the thunk) and the entry rsp ([rsp] = the caller's return address) with a
+//      16-aligned stack, and every register (rax-r15 but rsp, xmm0-15) and rsp are as before
+//      afterwards, though the logger clobbers all volatile ones; with the cap reached the entry
+//      is only counted;
 //  (c) the assembled x64_emitter.cc and x64_backend.cc: the check sits at the prolog's start
-//      before PushStackpoint, the option is on, the logger dedupes before it logs, ResolveFunction
-//      counts the ResolveLongjmp landings, skip_adjust is counted before its pop rbx, the
-//      option's DECLARE is outside the profiler #if, and the counters are reported at thread exit.
+//      before PushStackpoint, the option is on, the loggers dedupe before they log (the thunk's
+//      with its own limiter, then a flush), ResolveFunction counts the ResolveLongjmp landings,
+//      the SysV resolve thunk checks before its `sub(rsp, stack_size)` with its tail after its
+//      `jmp(rax)`, skip_adjust is counted before its pop rbx, the option's DECLARE is outside the
+//      profiler #if, and the counters are reported at thread exit.
 // Built against the assembled 1.0.2 tree and run from its root (run-fix-checks.sh).
 #undef NDEBUG
 #include <atomic>
@@ -116,6 +124,7 @@ void CheckHelpers() {
     Expect(limiter.full(), "threads: the limiter is full");
   }
   Expect(ja::kMaxLines == 32, "the cap is 32 lines in the whole run");
+  Expect(ja::kMaxThunkLines == 16, "the resolve thunk has its own cap of 16 lines");
 
   ja::Snapshot zero;
   ja::Snapshot some;
@@ -135,8 +144,15 @@ void CheckHelpers() {
   counters.entry_hits.store(5);
   counters.skip_adjust.store(2);
   const ja::Snapshot read = ja::SnapshotOf(counters);
-  Expect(read.entry_hits == 5 && read.skip_adjust == 2 && read.resolve_longjmp == 0,
+  Expect(read.entry_hits == 5 && read.skip_adjust == 2 && read.resolve_longjmp == 0 &&
+             read.thunk_hits == 0,
          "SnapshotOf reads the counters");
+  counters.thunk_hits.store(1);
+  Expect(ja::SnapshotOf(counters).thunk_hits == 1, "SnapshotOf reads the thunk counter");
+  ja::Snapshot thunk_only;
+  thunk_only.thunk_hits = 1;
+  Expect(thunk_only.any() && !(thunk_only == zero), "a thunk entry alone is something to report");
+  Expect(ja::ReportDue(5, 0, false, thunk_only, zero), "a thunk entry alone makes a line due");
 }
 
 // ---- (b) the emitted code, run --------------------------------------------------------------
@@ -158,6 +174,8 @@ struct LoggerCall {
 uint64_t g_logger_entry_rsp = 0;  // rsp at the logger's first instruction
 std::atomic<uint64_t> g_hits{0};
 std::atomic<uint8_t> g_full{0};
+std::atomic<uint64_t> g_thunk_hits{0};
+std::atomic<uint8_t> g_thunk_full{0};
 
 #if defined(__clang__) || defined(__GNUC__)
 __attribute__((noinline))
@@ -188,14 +206,21 @@ void Logger(void* context, uint64_t function, uint64_t rsp) {
 
 constexpr uint32_t kGuestFunction = 0x82001234;
 
+// The two code shapes under test: a guest function's entry (constant function) and the resolve
+// thunk's entry (function in ebx).
+enum Target { kFunction = 0, kThunk = 1 };
+
 struct Harness : Xbyak::CodeGenerator {
   using Fn = void (*)();
-  Fn run[16] = {};                     // run[k] enters F at (16 - k) mod 16 (EmitRun)
-  const uint8_t* return_site[16] = {};  // where F returns to in run[k]
+  Fn run[2][16] = {};                     // run[t][k] enters target t at (16 - k) mod 16 (EmitRun)
+  const uint8_t* return_site[2][16] = {};  // where the target returns to in run[t][k]
   Xbyak::Label function, misaligned, resume, done;
+  Xbyak::Label thunk, thunk_misaligned, thunk_resume, thunk_done;
 
-  Harness() : Xbyak::CodeGenerator(16384) {
-    for (int k : {0, 4, 8}) EmitRun(k);
+  Harness() : Xbyak::CodeGenerator(32768) {
+    for (int t : {kFunction, kThunk}) {
+      for (int k : {0, 4, 8}) EmitRun(t, k);
+    }
     // The logger as the tail sees it: note rsp at its first instruction (rax is the call's own
     // target, free), then on to the C++ function.
     const uint8_t* logger = getCurr();
@@ -211,13 +236,22 @@ struct Harness : Xbyak::CodeGenerator {
     L(misaligned);
     ja::EmitMisalignedEntryTail(*this, done, resume, rsi, kGuestFunction, &g_hits, &g_full,
                                 logger);
+    // T: the resolve thunk's check (target in ebx, context in rsi), then its prolog (ret here),
+    // then its tail after the body, as in EmitResolveFunctionThunk.
+    L(thunk);
+    ja::EmitEntryCheck(*this, thunk_misaligned);
+    L(thunk_resume);
+    ret();
+    L(thunk_misaligned);
+    ja::EmitMisalignedThunkTail(*this, thunk_done, thunk_resume, rsi, ebx, &g_thunk_hits,
+                                &g_thunk_full, logger);
     ready();
   }
 
-  // run[k] keeps the C caller's registers, loads g_in, subtracts k from an rsp that is 8 mod 16
-  // and calls F: F is entered at (0 - k) mod 16, so k = 8 is the right alignment.
-  void EmitRun(int k) {
-    run[k] = reinterpret_cast<Fn>(const_cast<uint8_t*>(getCurr()));
+  // run[t][k] keeps the C caller's registers, loads g_in, subtracts k from an rsp that is 8 mod 16
+  // and calls the target: it is entered at (0 - k) mod 16, so k = 8 is the right alignment.
+  void EmitRun(int t, int k) {
+    run[t][k] = reinterpret_cast<Fn>(const_cast<uint8_t*>(getCurr()));
     for (const auto& r : {rbx, rbp, rsi, rdi, r12, r13, r14, r15}) push(r);
     mov(rax, reinterpret_cast<uint64_t>(&g_win_xmm[0][0]));
     for (int i = 6; i < 16; ++i) vmovups(ptr[rax + (i - 6) * 16], Xbyak::Xmm(i));
@@ -230,8 +264,8 @@ struct Harness : Xbyak::CodeGenerator {
       if (i != 4) mov(Xbyak::Reg64(i), qword[rax + i * 8]);
     }
     mov(rax, qword[rax]);
-    call(function);
-    return_site[k] = getCurr();
+    call(t == kThunk ? thunk : function);
+    return_site[t][k] = getCurr();
     push(rax);
     mov(rax, reinterpret_cast<uint64_t>(&g_out));
     for (int i = 1; i < 16; ++i) {
@@ -279,43 +313,57 @@ bool RegistersKept(const std::string& what) {
 
 void CheckEmittedCode() {
   Harness harness;
-  for (int k : {8, 0, 4}) {
-    const std::string name = "entry at " + std::to_string((16 - k) % 16) + " mod 16";
-    FillInputs();
-    g_logged = LoggerCall{};
-    g_logger_entry_rsp = 0;
-    g_full.store(0);
-    const uint64_t hits = g_hits.load();
-    harness.run[k]();
-    const uint64_t entry_rsp = g_harness_rsp - 8;
-    Expect(g_after_rsp == g_harness_rsp, name + ": rsp after F is as before the call");
-    Expect(RegistersKept(name), name + ": every register but rsp is kept");
-    if (k == 8) {
-      Expect(g_logged.calls == 0 && g_hits.load() == hits, name + ": passes without the tail");
-      continue;
-    }
-    Expect(entry_rsp % 16 == uint64_t((16 - k) % 16), name + ": the harness misaligned it");
-    Expect(g_hits.load() == hits + 1, name + ": counted");
-    Expect(g_logged.calls == 1, name + ": the logger is called once");
-    Expect(g_logged.context == reinterpret_cast<void*>(g_in.gpr[6]),
-           name + ": the logger gets the context (rsi)");
-    Expect(g_logged.function == kGuestFunction, name + ": the logger gets the guest function");
-    Expect(g_logged.rsp == entry_rsp, name + ": the logger gets the entry rsp");
-    Expect(g_logged.return_address == reinterpret_cast<uint64_t>(harness.return_site[k]),
-           name + ": [entry rsp] is the caller's return address");
-    Expect(g_logger_entry_rsp % 16 == 8,
-           name + ": the logger is called from a 16-aligned rsp (8 mod 16 at its entry)");
+  for (int t : {kFunction, kThunk}) {
+    std::atomic<uint64_t>& hit_counter = t == kThunk ? g_thunk_hits : g_hits;
+    std::atomic<uint8_t>& full_flag = t == kThunk ? g_thunk_full : g_full;
+    std::atomic<uint64_t>& other_counter = t == kThunk ? g_hits : g_thunk_hits;
+    for (int k : {8, 0, 4}) {
+      const std::string name = std::string(t == kThunk ? "thunk" : "function") + " entry at " +
+                               std::to_string((16 - k) % 16) + " mod 16";
+      FillInputs();
+      g_logged = LoggerCall{};
+      g_logger_entry_rsp = 0;
+      g_full.store(0);
+      g_thunk_full.store(0);
+      const uint64_t hits = hit_counter.load();
+      const uint64_t other = other_counter.load();
+      harness.run[t][k]();
+      const uint64_t entry_rsp = g_harness_rsp - 8;
+      Expect(g_after_rsp == g_harness_rsp, name + ": rsp after the call is as before it");
+      Expect(RegistersKept(name), name + ": every register but rsp is kept");
+      Expect(other_counter.load() == other, name + ": the other shape's counter is untouched");
+      if (k == 8) {
+        Expect(g_logged.calls == 0 && hit_counter.load() == hits, name + ": passes without the tail");
+        continue;
+      }
+      const uint64_t expected_function =
+          t == kThunk ? uint64_t(uint32_t(g_in.gpr[3])) : uint64_t(kGuestFunction);
+      Expect(entry_rsp % 16 == uint64_t((16 - k) % 16), name + ": the harness misaligned it");
+      Expect(hit_counter.load() == hits + 1, name + ": counted");
+      Expect(g_logged.calls == 1, name + ": the logger is called once");
+      Expect(g_logged.context == reinterpret_cast<void*>(g_in.gpr[6]),
+             name + ": the logger gets the context (rsi)");
+      Expect(g_logged.function == expected_function,
+             name + (t == kThunk ? ": the logger gets the target (ebx)"
+                                 : ": the logger gets the guest function"));
+      Expect(g_logged.rsp == entry_rsp, name + ": the logger gets the entry rsp");
+      Expect(g_logged.return_address == reinterpret_cast<uint64_t>(harness.return_site[t][k]),
+             name + ": [entry rsp] is the caller's return address");
+      Expect(g_logger_entry_rsp % 16 == 8,
+             name + ": the logger is called from a 16-aligned rsp (8 mod 16 at its entry)");
 
-    // The cap reached: counted, no call, still transparent.
-    FillInputs();
-    g_logged = LoggerCall{};
-    g_full.store(1);
-    const uint64_t hits_full = g_hits.load();
-    harness.run[k]();
-    Expect(g_logged.calls == 0, name + ", cap reached: no logger call");
-    Expect(g_hits.load() == hits_full + 1, name + ", cap reached: still counted");
-    Expect(g_after_rsp == g_harness_rsp, name + ", cap reached: rsp as before");
-    Expect(RegistersKept(name + ", cap reached"), name + ", cap reached: registers kept");
+      // The cap reached: counted, no call, still transparent.
+      FillInputs();
+      g_logged = LoggerCall{};
+      full_flag.store(1);
+      const uint64_t hits_full = hit_counter.load();
+      harness.run[t][k]();
+      Expect(g_logged.calls == 0, name + ", cap reached: no logger call");
+      Expect(hit_counter.load() == hits_full + 1, name + ", cap reached: still counted");
+      Expect(g_after_rsp == g_harness_rsp, name + ", cap reached: rsp as before");
+      Expect(RegistersKept(name + ", cap reached"), name + ", cap reached: registers kept");
+      full_flag.store(0);
+    }
   }
 }
 #endif  // x86-64
@@ -375,19 +423,63 @@ void CheckAssembledCore() {
 
   const std::string logger = Body(emitter, "XE_TEST201_REALIGN void LogMisalignedEntry(");
   Expect(InOrder(logger, {"GuestFunctionOf(backend, return_address, &caller_site)", "g_lines.Take(", "lines_full.store(1", "if (!take) {",
-                          "return;", "current_stackpoint_depth", "stackpoints[depth - 1 - i]",
-                          "XELOGW(", "JIT entry align (test 201): thread {} entered guest function"}),
+                          "return;", "TopStackpoints(", "XELOGW(",
+                          "JIT entry align (test 201): thread {} entered guest function"}),
          "LogMisalignedEntry: dedupes and caps before it logs, then lists the stackpoints");
+  Expect(InOrder(Body(emitter, "static std::string TopStackpoints("),
+                 {"current_stackpoint_depth", "stackpoints[depth - 1 - i]", "sp.host_stack_ & 15",
+                  "sp.host_stack_ - incoming_rsp"}),
+         "TopStackpoints lists the innermost stackpoints with their rsp mod 16 and distance");
   Expect(InOrder(emitter, {"#define XE_TEST201_REALIGN __attribute__((force_align_arg_pointer))",
                            "XE_TEST201_REALIGN void MaybeReport(X64Backend* backend, bool at_thread_exit) {",
-                           "ReportDue(", "JIT entry align (test 201): counters{}"}),
-         "MaybeReport realigns its frame and logs only when ReportDue says so");
+                           "ReportDue(", "JIT entry align (test 201): counters{}",
+                           "misaligned resolve thunk entries {}", "now.thunk_hits"}),
+         "MaybeReport realigns its frame and logs only when ReportDue says so, thunk entries too");
+  const std::string thunk_logger = Body(emitter, "XE_TEST201_REALIGN void LogMisalignedThunkEntry(");
+  Expect(InOrder(thunk_logger, {"GuestFunctionOf(backend, return_address, &caller_site)",
+                                "g_thunk_lines.Take(", "thunk_lines_full.store(1", "if (!take) {",
+                                "return;", "thunk_logged.fetch_add(1", "TopStackpoints(", "XELOGW(",
+                                "JIT entry align (test 201): thread {} entered the resolve thunk",
+                                "xe::FlushLog();"}),
+         "LogMisalignedThunkEntry: its own limiter before it logs, the stackpoints, then a flush");
 
   const std::string resolve = Body(emitter, "uint64_t ResolveFunction(void* raw_context, uint64_t target_address) {");
   Expect(InOrder(resolve, {"ResolveLongjmp(", "if (cvars::jit_entry_align_diag) {",
                            "resolve_longjmp.fetch_add(1", "last_longjmp_guest.store(",
                            "return host_address;", "jit_entry_align::MaybeReport(", "return addr;"}),
          "ResolveFunction counts ResolveLongjmp landings and reports");
+
+  // The SysV resolve thunk (the PS5 one): the check before the stack adjust, the tail after the
+  // final jmp(rax), outside the Win32 branch.
+  const std::string thunk = Body(backend, "ResolveFunctionThunk X64HelperEmitter::EmitResolveFunctionThunk() {");
+  const size_t sysv = thunk.find("\n#else\n");
+  Expect(sysv != std::string::npos, "the resolve thunk has its SysV branch");
+  if (sysv != std::string::npos) {
+    const std::string win32 = thunk.substr(0, sysv);
+    Expect(win32.find("jit_entry_align") == std::string::npos,
+           "the Win32 resolve thunk is left as it was");
+    Expect(InOrder(thunk.substr(sysv),
+                   {"code_offsets.prolog = getSize();", "if (cvars::jit_entry_align_diag) {",
+                    "jit_entry_align::EmitEntryCheck(*this, diag_misaligned);", "L(diag_resume);",
+                    "sub(rsp, stack_size);", "code_offsets.prolog_stack_alloc = getSize();",
+                    "EmitSaveVolatileRegs();", "call(rax);", "add(rsp, stack_size);", "jmp(rax);",
+                    "#endif", "code_offsets.tail = getSize();", "#if !XE_PLATFORM_WIN32",
+                    "if (cvars::jit_entry_align_diag) {", "L(diag_misaligned);",
+                    "jit_entry_align::EmitMisalignedThunkTail(",
+                    "*this, diag_done, diag_resume, rsi, ebx,", "g_counters.thunk_hits",
+                    "g_counters.thunk_lines_full", "&jit_entry_align::LogMisalignedThunkEntry",
+                    "#endif", "Emplace(func_info);"}),
+           "the SysV resolve thunk checks rsp before sub(rsp, stack_size), its tail after jmp(rax)");
+    const size_t check_at = thunk.find("EmitEntryCheck(*this, diag_misaligned);", sysv);
+    const size_t sub_at = thunk.find("sub(rsp, stack_size);", sysv);
+    const std::string between = check_at != std::string::npos && sub_at != std::string::npos &&
+                                        check_at < sub_at
+                                    ? thunk.substr(check_at, sub_at - check_at)
+                                    : std::string("(rsp");
+    Expect(between.find("(rsp") == std::string::npos && between.find("push(") == std::string::npos &&
+               between.find("pop(") == std::string::npos && between.find("call(") == std::string::npos,
+           "nothing moves rsp between the thunk's check and its sub(rsp, stack_size)");
+  }
 
   const size_t skip = Find(backend, "  L(skip_adjust);\n");
   const size_t pop = Find(backend, "  pop(rbx);\n  jmp(r8);  // return to caller", skip);
