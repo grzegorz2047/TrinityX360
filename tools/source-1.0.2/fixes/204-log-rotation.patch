@@ -1,0 +1,332 @@
+diff --git a/include/xbox360ps5/log_rotation.hpp b/include/xbox360ps5/log_rotation.hpp
+new file mode 100644
+index 0000000..9f756d7
+--- /dev/null
++++ b/include/xbox360ps5/log_rotation.hpp
+@@ -0,0 +1,256 @@
++// SPDX-License-Identifier: MIT
++// Fix 204 (issue #30): keep old Game-*.log sessions and boot.log from growing forever.
++// 1. PruneGameLogs: keeps the newest kGameSessionsKept (30) Game-*.log sessions in the
++//    logs folder, removing older sessions together with any rolling .part1/.part2/.part3
++//    segments (session_log.hpp). Active/pending bug-report sessions and the current
++//    session log are protected and never deleted. Non-Game files (boot.log, hang-watch-*,
++//    recent-calls-*, BugReport-*.zip, hang-*.ucode, subfolders) are untouched.
++// 2. TrimBootLog: when boot.log exceeds kBootLogMaxBytes (4 MiB), atomically keeps its
++//    newest kBootLogKeepBytes (2 MiB) aligned on a whole line boundary with a trim banner,
++//    via <file>.trim.new + rename. Hysteresis avoids rewriting boot.log on normal starts
++//    and preserves recent crash reports and bug_report's 4 MiB tail.
++// Header-only, no Xenia headers: tools/check-log-rotation.cpp builds and runs it directly.
++#pragma once
++
++#include <sys/stat.h>
++
++#include <algorithm>
++#include <cctype>
++#include <cstdint>
++#include <cstdio>
++#include <filesystem>
++#include <fstream>
++#include <map>
++#include <set>
++#include <string>
++#include <system_error>
++#include <vector>
++
++namespace xbox360ps5::log_rotation {
++
++namespace fs = std::filesystem;
++
++inline constexpr size_t kGameSessionsKept = 30;
++inline constexpr uintmax_t kBootLogMaxBytes = 4u << 20;   // 4 MiB threshold
++inline constexpr uintmax_t kBootLogKeepBytes = 2u << 20;  // 2 MiB kept after trim
++inline constexpr const char* kTrimBanner =
++    "[... older boot.log entries trimmed (fix 204) ...]\n";
++
++struct PruneResult {
++  size_t sessions_found = 0;
++  size_t sessions_kept = 0;
++  size_t removed_sessions = 0;
++  size_t removed_files = 0;
++  uintmax_t removed_bytes = 0;
++};
++
++struct TrimResult {
++  bool trimmed = false;
++  uintmax_t before_bytes = 0;
++  uintmax_t after_bytes = 0;
++};
++
++inline int64_t ModifiedAt(const fs::path& path) {
++  struct stat info {};
++  return ::stat(path.string().c_str(), &info) == 0 ? int64_t(info.st_mtime) : -1;
++}
++
++inline bool AllDigits(const std::string& s, size_t pos, size_t count) {
++  if (pos + count > s.size()) return false;
++  for (size_t i = 0; i < count; ++i) {
++    if (!std::isdigit(static_cast<unsigned char>(s[pos + i]))) return false;
++  }
++  return true;
++}
++
++// Recognizes a SessionLog file:
++//   "Game-<name>-<8hex>-<YYYYMMDD>-<HHMMSS>-UTC-<serial>.log"
++// or any rolling segment "<stem>.part<N>.log" (e.g. .part1.log .. .part3.log).
++// Outputs the session's base stem (without .partN and .log) and a lexicographically
++// sortable key when the standard UTC stamp is present (empty if non-standard).
++inline bool ParseGameLogName(const std::string& filename,
++                             std::string* session_stem = nullptr,
++                             std::string* sort_key = nullptr) {
++  if (filename.size() <= 9) return false;
++  if (filename.compare(0, 5, "Game-") != 0) return false;
++  if (filename.compare(filename.size() - 4, 4, ".log") != 0) return false;
++
++  std::string stem = filename.substr(0, filename.size() - 4);
++  const size_t part_pos = stem.rfind(".part");
++  if (part_pos != std::string::npos && part_pos + 5 < stem.size() &&
++      AllDigits(stem, part_pos + 5, stem.size() - (part_pos + 5))) {
++    stem.erase(part_pos);
++  }
++  if (stem.size() <= 5) return false;
++
++  if (session_stem) *session_stem = stem;
++  if (sort_key) {
++    sort_key->clear();
++    // Standard SessionLog suffix: "-YYYYMMDD-HHMMSS-UTC-<serial>"
++    const size_t utc = stem.rfind("-UTC-");
++    if (utc != std::string::npos && utc >= 16) {
++      const size_t stamp_pos = utc - 15;
++      const size_t serial_pos = utc + 5;
++      const size_t serial_len = stem.size() - serial_pos;
++      if (stem[stamp_pos - 1] == '-' && AllDigits(stem, stamp_pos, 8) &&
++          stem[stamp_pos + 8] == '-' && AllDigits(stem, stamp_pos + 9, 6) &&
++          serial_len > 0 && AllDigits(stem, serial_pos, serial_len)) {
++        // Zero-pad serial so serial 10 sorts newer than serial 2.
++        std::string serial = stem.substr(serial_pos);
++        if (serial.size() < 10) serial.insert(0, 10 - serial.size(), '0');
++        *sort_key = "1-" + stem.substr(stamp_pos, 15) + "-" + serial + "-" + stem;
++      }
++    }
++  }
++  return true;
++}
++
++inline PruneResult PruneGameLogs(
++    const fs::path& folder, size_t keep = kGameSessionsKept,
++    const std::vector<fs::path>& protected_logs = {}) {
++  PruneResult result;
++  if (folder.empty()) return result;
++
++  std::set<std::string> protected_stems;
++  for (const auto& p : protected_logs) {
++    std::string stem;
++    if (ParseGameLogName(p.filename().string(), &stem, nullptr)) {
++      protected_stems.insert(stem);
++    }
++  }
++
++  struct SessionGroup {
++    std::string stem;
++    std::string sort_key;
++    int64_t newest_mtime = -1;
++    std::vector<fs::path> files;
++    bool is_protected = false;
++  };
++
++  std::map<std::string, SessionGroup> groups;
++  std::error_code ec;
++  for (fs::directory_iterator it(folder, ec), end; !ec && it != end;
++       it.increment(ec)) {
++    std::error_code entry_ec;
++    if (!it->is_regular_file(entry_ec) || entry_ec) continue;
++    const std::string name = it->path().filename().string();
++    std::string stem, key;
++    if (!ParseGameLogName(name, &stem, &key)) continue;
++
++    auto& g = groups[stem];
++    if (g.stem.empty()) {
++      g.stem = stem;
++      g.sort_key = key;
++      g.is_protected = protected_stems.count(stem) != 0;
++    }
++    const int64_t mtime = ModifiedAt(it->path());
++    if (mtime > g.newest_mtime) g.newest_mtime = mtime;
++    g.files.push_back(it->path());
++  }
++
++  result.sessions_found = groups.size();
++  if (groups.empty()) return result;
++
++  std::vector<SessionGroup*> ordered;
++  ordered.reserve(groups.size());
++  for (auto& kv : groups) {
++    auto& g = kv.second;
++    if (g.sort_key.empty()) {
++      // Fallback for non-standard Game-*.log names: sort by mtime before stem.
++      char buf[32];
++      const unsigned long long t =
++          g.newest_mtime > 0 ? static_cast<unsigned long long>(g.newest_mtime) : 0ull;
++      std::snprintf(buf, sizeof(buf), "0-%020llu-", t);
++      g.sort_key = std::string(buf) + g.stem;
++    }
++    ordered.push_back(&g);
++  }
++
++  // Newest first.
++  std::sort(ordered.begin(), ordered.end(),
++            [](const SessionGroup* a, const SessionGroup* b) {
++              return a->sort_key > b->sort_key;
++            });
++
++  for (size_t i = 0; i < ordered.size(); ++i) {
++    SessionGroup* g = ordered[i];
++    if (i < keep || g->is_protected) {
++      ++result.sessions_kept;
++      continue;
++    }
++    bool removed_any = false;
++    for (const auto& f : g->files) {
++      std::error_code sz_ec, rm_ec;
++      const uintmax_t sz = fs::file_size(f, sz_ec);
++      if (fs::remove(f, rm_ec) && !rm_ec) {
++        removed_any = true;
++        ++result.removed_files;
++        if (!sz_ec) result.removed_bytes += sz;
++      }
++    }
++    if (removed_any) ++result.removed_sessions;
++  }
++  return result;
++}
++
++inline TrimResult TrimBootLog(const fs::path& file,
++                              uintmax_t max_bytes = kBootLogMaxBytes,
++                              uintmax_t keep_bytes = kBootLogKeepBytes) {
++  TrimResult result;
++  if (file.empty() || max_bytes == 0 || keep_bytes == 0 || keep_bytes > max_bytes) {
++    return result;
++  }
++  std::error_code ec;
++  if (!fs::is_regular_file(file, ec) || ec) return result;
++  const uintmax_t size = fs::file_size(file, ec);
++  if (ec) return result;
++  result.before_bytes = size;
++  result.after_bytes = size;
++  if (size <= max_bytes) return result;
++
++  std::string tail(static_cast<size_t>(keep_bytes), '\0');
++  {
++    std::ifstream in(file, std::ios::binary);
++    if (!in) return result;
++    in.seekg(static_cast<std::streamoff>(size - keep_bytes), std::ios::beg);
++    if (!in) return result;
++    in.read(tail.data(), static_cast<std::streamsize>(tail.size()));
++    const auto got = in.gcount();
++    if (got <= 0) return result;
++    tail.resize(static_cast<size_t>(got));
++  }
++
++  // Start on a clean line boundary when a newline exists inside the kept tail.
++  const size_t nl = tail.find('\n');
++  if (nl != std::string::npos && nl + 1 < tail.size()) {
++    tail.erase(0, nl + 1);
++  }
++
++  const std::string out = std::string(kTrimBanner) + tail;
++  const fs::path tmp = file.string() + ".trim.new";
++  {
++    std::ofstream output(tmp, std::ios::binary | std::ios::trunc);
++    if (!output) return result;
++    output.write(out.data(), static_cast<std::streamsize>(out.size()));
++    output.flush();
++    if (!output) {
++      output.close();
++      std::error_code rm_ec;
++      fs::remove(tmp, rm_ec);
++      return result;
++    }
++  }
++
++  fs::rename(tmp, file, ec);
++  if (ec) {
++    std::error_code rm_ec;
++    fs::remove(tmp, rm_ec);
++    return result;
++  }
++
++  result.trimmed = true;
++  result.after_bytes = out.size();
++  return result;
++}
++
++}  // namespace xbox360ps5::log_rotation
+diff --git a/platform/ps5/crash_report.cpp b/platform/ps5/crash_report.cpp
+index 010197c..2fa5297 100644
+--- a/platform/ps5/crash_report.cpp
++++ b/platform/ps5/crash_report.cpp
+@@ -4,6 +4,7 @@
+ // eboot+offset, which is the address in the build's llvm-pie.elf.
+ #include "xbox360ps5/crash_report.hpp"
+ #include "xbox360ps5/hang_watch.hpp"  // fix 61: host_stack_query
++#include "xbox360ps5/log_rotation.hpp"  // fix 204: trim boot.log at startup
+ #include "xbox360ps5/sample_ticket.hpp"  // fix 126
+ #include <cstring>
+ #include <atomic>
+@@ -436,8 +437,21 @@ bool HostStackUse(size_t* used, size_t* size) {
+   return true;
+ }
+ void InstallCrashReport(const char* path) {
++  auto boot_trim = xbox360ps5::log_rotation::TrimBootLog(path ? path : "");
+   report_file = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+-  if (report_file < 0) report_file = open("/download0/xbox360ps5/boot.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
++  if (report_file < 0) {
++    const char* const fallback = "/download0/xbox360ps5/boot.log";
++    boot_trim = xbox360ps5::log_rotation::TrimBootLog(fallback);
++    report_file = open(fallback, O_WRONLY | O_CREAT | O_APPEND, 0644);
++  }
++  if (boot_trim.trimmed) {
++    char trim_text[120];
++    std::snprintf(trim_text, sizeof(trim_text),
++                  "BOOT log trimmed (fix 204): %llu KiB -> %llu KiB",
++                  (unsigned long long)(boot_trim.before_bytes >> 10),
++                  (unsigned long long)(boot_trim.after_bytes >> 10));
++    Stage(trim_text);
++  }
+   (void)!pipe(probe_pipe);
+   {  // Fix 61: the system's thread stack size, the key that frees signal stacks, this thread's.
+     pthread_attr_t attr;
+diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
+index 1475206..a969b2c 100644
+--- a/src/canary_game_main.cpp
++++ b/src/canary_game_main.cpp
+@@ -29,6 +29,7 @@ void LauncherSetRunningGame(const std::string& path, const std::string& name);
+ #include "xbox360ps5/bug_report.hpp"  // fix 93: logs for a bug report
+ #include "xbox360ps5/exit_cache_timing.hpp"  // fix 173
+ #include "xbox360ps5/leaving_notice.hpp"  // fix 93b: "Returning to the menu..."
++#include "xbox360ps5/log_rotation.hpp"  // fix 204: prune old Game-*.log sessions
+ namespace xbox360ps5 {
+ void LauncherShowBugReport(bug_report::Report report, std::function<void()> closed);  // launcher.cpp, fix 93
+ bool TextureCaptureArmed();    // core vulkan_texture_cache.cc: texture-capture.txt in the title folder
+@@ -3023,7 +3024,21 @@ int main(int argc, char** argv) {
+   xe::AddLogSink(std::make_unique<ConsoleLogSink>());
+   // Fix 186g: the elevation probe moved UP to the single-threaded window (see above); it no longer
+   // runs here (after InitializeLogging), where the async logger thread made the helper reject us.
+-  if (log_ready) XELOGW("Logs: {}", game_log->session.Path().string());
++  if (log_ready) {
++    XELOGW("Logs: {}", game_log->session.Path().string());
++    // Fix 204 (issue #30): keep the newest 30 Game-*.log sessions and spare any
++    // pending bug-report session logs plus the session opened right above.
++    std::vector<std::filesystem::path> protected_logs;
++    protected_logs.push_back(game_log->session.Path());
++    for (const auto& p : bug_report_state.logs) protected_logs.emplace_back(p);
++    const auto pruned = xbox360ps5::log_rotation::PruneGameLogs(
++        log_root, xbox360ps5::log_rotation::kGameSessionsKept, protected_logs);
++    if (pruned.removed_files > 0) {
++      XELOGW("Logs (fix 204): pruned {} old Game-*.log file(s) across {} session(s) ({} KiB freed; {} session(s) kept)",
++             pruned.removed_files, pruned.removed_sessions,
++             (unsigned long long)(pruned.removed_bytes >> 10), pruned.sessions_kept);
++    }
++  }
+   if (imported.plan.decision != xbox360ps5::official_import::Decision::kAlreadyDone) {
+     // What it did, why a folder could not be checked (the error and errno) and why no marker.
+     XELOGW("Import from PS5X360: {}", xbox360ps5::official_import::Summary(imported));
