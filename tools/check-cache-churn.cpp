@@ -162,20 +162,22 @@ void Rule() {
 
 void Watches() {
   using drive::WatchesChurn;
-  Expect(WatchesChurn("4D5309D6", ""), "Kinect Sports: Season Two (4D5309D6): watched (not by a list)");
+  Expect(!WatchesChurn("4D5309D6", ""), "fix 211: Kinect Sports: Season Two (4D5309D6): in memory list, not watched");
   Expect(WatchesChurn("4D53085B", "") && WatchesChurn("4D4A07F0", "\n"), "any other game (Halo: Reach, Zumba): watched");
   Expect(WatchesChurn("", ""), "no title yet (the launcher's start): watched, decided again for the game");
   Expect(!WatchesChurn("545407F2", "") && !WatchesChurn("4D5308C9", "") && !WatchesChurn("4d5308c9", ""),
          "fix 150d's titles (GTA IV, Kinect Sports): not watched");
-  Expect(!WatchesChurn("4D5309D6", "ram\n"), "\"ram\": all in memory already, not watched");
-  Expect(!WatchesChurn("4D5309D6", "drive") && !WatchesChurn("4D5309D6", "data") &&
-             !WatchesChurn("4D5309D6", "console"),
+  Expect(!WatchesChurn("4D4A07F0", "ram\n"), "\"ram\": all in memory already, not watched");
+  Expect(!WatchesChurn("4D4A07F0", "drive") && !WatchesChurn("4D4A07F0", "data") &&
+             !WatchesChurn("4D4A07F0", "console"),
          "\"drive\", \"data\", \"console\": on a drive, not watched");
-  // Fix 150d and 150f unchanged for their titles.
+  // Fix 150d and 150f unchanged for their titles (plus fix 211: Season Two).
   Expect(drive::CacheInMemory("545407F2", "", 1) && drive::CacheInMemory("4D5308C9", "", 1) &&
-             !drive::CacheInMemory("545407F2", "", 2) && !drive::CacheInMemory("4D5308C9", "", 2),
-         "fix 150d/150f: GTA IV and Kinect Sports in memory at 1x, on the drive (not watched) at 2x, as before");
-  Expect(!drive::CacheInMemory("4D5309D6", "", 1), "Season Two is not in fix 150d's list (the watch decides)");
+             drive::CacheInMemory("4D5309D6", "", 1) &&
+             !drive::CacheInMemory("545407F2", "", 2) && !drive::CacheInMemory("4D5308C9", "", 2) &&
+             !drive::CacheInMemory("4D5309D6", "", 2),
+         "fix 150d/150f/211: GTA IV, Kinect Sports and Season Two in memory at 1x, on the drive at 2x");
+  Expect(!drive::CacheInMemory("4D4A07F0", "", 1), "Zumba is not in fix 150d's list (the watch decides)");
 }
 
 void Sources() {
