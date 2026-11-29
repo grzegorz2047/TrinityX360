@@ -261,6 +261,7 @@ on:
       - 'tools/check-indirection-slot.cpp'
       - 'tools/check-log-rotation.cpp'
       - 'tools/check-saves-zip.cpp'
+      - 'tools/check-stick-tuning.cpp'
       - 'assets/patches/**'
       - 'tools/check-nui-device-status.cpp'
       - 'tools/check-kernel-timer.cpp'
