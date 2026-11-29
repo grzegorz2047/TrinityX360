@@ -503,7 +503,7 @@ diff --git a/src/launcher.cpp b/src/launcher.cpp
 +        kinect_cache::StampOf, &probed);
 +    if (probed && !kinect_cache::Save(cache_file, cache))
 +      XELOGW("Requires Kinect: could not write {}", cache_file.string());
-+    XELOGI("Requires Kinect: {} of {} game files; {} read from their discs, the rest from {}", found.size(),
++    XELOGW("Requires Kinect: {} of {} game files; {} read from their discs, the rest from {}", found.size(),
 +           paths.size(), probed, cache_file.filename().string());
 +    std::lock_guard<std::mutex> lock(state->mutex);
 +    state->paths = std::move(found);
