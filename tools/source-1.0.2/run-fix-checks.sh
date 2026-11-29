@@ -275,6 +275,7 @@ checks=(
   check-vulkan-tess-control-points.cpp # fix 224b
   check-kernel-upstream-small.cpp  # fix 225
   check-xam-net-upstream-small.cpp # fix 226
+  check-swapchain-pipeline-reuse.cpp  # fix 218
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -525,6 +526,7 @@ declare -A fix_of=(
   # check-kernel-upstream-small.cpp: no entry; its 225, 225b and 225c parts each skip
   # themselves when that fix is left out, so the other two are still checked.
   [check-xam-net-upstream-small.cpp]=226
+  [check-swapchain-pipeline-reuse.cpp]=218
 )
 skipped_fixes=$("$python" -I -c 'import json, sys, os
 report = json.load(open(sys.argv[1], encoding="utf-8"))
