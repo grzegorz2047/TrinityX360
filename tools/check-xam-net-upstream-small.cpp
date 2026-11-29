@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Fix 226 (tools/source-1.0.2/fixes/226-xam-net-upstream-small.patch): four small XAM, network and
-// VFS fixes from AdrianCassar/xenia-canary (BSD-3-Clause, Xenia authors), issue #89:
+// VFS fixes from AdrianCassar/xenia-canary (BSD-3-Clause, Xenia authors):
 //  - 71307c70c0: the raw cache partitions (\Device\Harddisk0\Cache0, Cache1, Partition0, one
 //    NullDevice) always reported 0x80 sectors per allocation unit (64 KiB clusters). A title that
 //    formats a cache partition for XMountUtilityDrive (XapiFormatFATVolumeEx writes an "XTAF" FATX
@@ -15,7 +15,9 @@
 //  - e38dcae7c3: XNetInAddrToXnAddr's static peer caches were read and written from several guest
 //    threads with no lock, and its operator[] reads cached empty entries (a peer looked up before
 //    the server knew it was never looked up again). Now under XLiveAPI::xnaddrCacheMutex, lookups
-//    with find().
+//    with find(). Ours on top: a peer the server did not know is asked for again only after a
+//    pause (xbox360ps5/xnet_peer_retry.hpp), not on every call, since each ask is a blocking
+//    players/find request.
 // Here, run from the assembled tree's root:
 //  (a) the REAL NullDevice, NullEntry and NullFile (null_device.cc, null_entry.cc, null_file.cc,
 //      device.cc; the base Entry/File members they use are minimal stand-ins below): the device is
@@ -33,11 +35,20 @@
 //      macAddressCache/sessionIdCache (member call or subscript) in the kernel sits in a scope that
 //      holds xnaddrCacheMutex, and no subscript of them is read; the volume query still reports
 //      the device's sectors_per_allocation_unit(); the emulator still mounts the NullDevice with
-//      Partition0, Cache0 and Cache1.
+//      Partition0, Cache0 and Cache1;
+//  (d) the REAL PeerLookupRetry (xnet_peer_retry.hpp): the pause after a miss (at least 2 s,
+//      four times the request, at most 120 s), a found peer forgotten, at most 256 addresses
+//      (ended pauses dropped first); a title resolving one peer every 16 ms for 60 s against a
+//      server that answers in 50 ms and learns the peer at 20 s asks about 10 times and finds the
+//      peer within one pause (upstream's every-call asking: hundreds of requests; the old
+//      cached-empty answer: never found); a server that never answers (30 s timeout) takes at
+//      most a fifth of the title's time; XNetInAddrToXnAddr asks only when MayAsk says so and
+//      notes every answer, and clearXnaddrCache clears the pauses too.
 // A tree without fix 226 (no NullDevice::set_sectors_per_allocation_unit) is skipped, unless its
 // SOURCES.json lists fix 226 as applied (then it fails); "--run-without-fix" runs it there anyway,
 // and it fails: 0x10000 after a 0x1000-byte-cluster format, XamGetCountry's uint32_t read,
-// getsockname's *addrlen_ptr read, the caches used without a lock and read by subscript.
+// getsockname's *addrlen_ptr read, the caches used without a lock and read by subscript, no
+// retry pause.
 #define FMT_HEADER_ONLY
 #undef NDEBUG
 #include <cstddef>
@@ -47,6 +58,7 @@ extern "C" int posix_memalign(void** pointer, size_t alignment, size_t size);
 #endif
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -69,6 +81,13 @@ extern "C" int posix_memalign(void** pointer, size_t alignment, size_t size);
 #include "xenia/vfs/devices/null_file.h"
 #include "xenia/vfs/entry.h"
 #include "xenia/vfs/file.h"
+
+#if __has_include("xbox360ps5/xnet_peer_retry.hpp")
+#define HAVE_PEER_RETRY 1
+#include "xbox360ps5/xnet_peer_retry.hpp"
+#else
+#define HAVE_PEER_RETRY 0
+#endif
 
 // The real code under test.
 #include "xenia/kernel/xconfig.cc"
@@ -497,6 +516,145 @@ void CheckWiringSources() {
          "NullFile::WriteSync passes the header's cluster size to its device");
 }
 
+// ---- (d) the retry pause -------------------------------------------------------------------
+
+#if HAVE_PEER_RETRY
+using Retry = xbox360ps5::xnet::PeerLookupRetry;
+using std::chrono::milliseconds;
+using std::chrono::seconds;
+
+Retry::Clock::duration Seconds(double value) {
+  return std::chrono::duration_cast<Retry::Clock::duration>(std::chrono::duration<double>(value));
+}
+
+// XNetInAddrToXnAddr's decision for one peer, as in xam_net.cc: cached -> no ask; else ask when
+// MayAsk, then note the answer. `policy` 0: ours; 1: upstream (ask on every uncached call);
+// 2: before the fix (the first answer, empty or not, is kept for good).
+struct TitleRun {
+  int asks = 0;
+  double found_at = -1;  // seconds
+  double blocked = 0;    // seconds spent in requests
+};
+
+TitleRun SimulateTitle(int policy, double call_every, double run_for, double server_takes,
+                       double server_knows_from) {
+  Retry retry;
+  TitleRun run;
+  const Retry::Clock::time_point t0{};
+  bool cached = false, cached_empty = false;
+  double t = 0;
+  const uint32_t ip = 0x0A000002;
+  while (t < run_for) {
+    bool ask = !cached;
+    if (policy == 0) ask = ask && retry.MayAsk(ip, t0 + Seconds(t));
+    if (policy == 2) ask = ask && !cached_empty;
+    if (ask) {
+      ++run.asks;
+      t += server_takes;
+      run.blocked += server_takes;
+      if (t >= server_knows_from) {
+        cached = true;
+        run.found_at = t;
+        retry.NoteFound(ip);
+      } else {
+        cached_empty = true;
+        retry.NoteMiss(ip, t0 + Seconds(t), Seconds(server_takes));
+      }
+    }
+    t += call_every;
+  }
+  return run;
+}
+
+void CheckPeerRetry() {
+  Expect(Retry::PauseAfter(Retry::Clock::duration::zero()) == seconds(2),
+         "a miss answered at once pauses 2 s");
+  Expect(Retry::PauseAfter(milliseconds(100)) == seconds(2), "a 100 ms miss pauses 2 s");
+  Expect(Retry::PauseAfter(seconds(1)) == seconds(4), "a 1 s miss pauses 4 s");
+  Expect(Retry::PauseAfter(seconds(30)) == seconds(120), "a 30 s (timed out) miss pauses 120 s");
+  Expect(Retry::PauseAfter(seconds(300)) == seconds(120), "the pause is at most 120 s");
+
+  Retry retry;
+  const Retry::Clock::time_point t0{};
+  Expect(retry.MayAsk(1, t0), "an address never asked for may be asked");
+  retry.NoteMiss(1, t0, milliseconds(50));
+  Expect(!retry.MayAsk(1, t0 + milliseconds(1999)), "not again within the pause");
+  Expect(retry.MayAsk(1, t0 + seconds(2)), "again when the pause ends");
+  Expect(retry.MayAsk(2, t0 + milliseconds(1)), "another address is not paused");
+  retry.NoteFound(1);
+  Expect(retry.size() == 0 && retry.MayAsk(1, t0), "a found peer is forgotten");
+  retry.NoteMiss(3, t0, seconds(0));
+  retry.Clear();
+  Expect(retry.size() == 0 && retry.MayAsk(3, t0), "Clear forgets every pause");
+
+  // At most kMaxEntries addresses: ended pauses go first, then the one ending first.
+  Retry many;
+  for (uint32_t ip = 0; ip < Retry::kMaxEntries - 1; ++ip) many.NoteMiss(ip, t0, seconds(30));
+  many.NoteMiss(1000, t0, seconds(0));  // ends at 2 s
+  Expect(many.size() == Retry::kMaxEntries, "256 addresses kept");
+  many.NoteMiss(2000, t0 + seconds(3), seconds(30));
+  Expect(many.size() == Retry::kMaxEntries && many.MayAsk(1000, t0 + seconds(3)) &&
+             !many.MayAsk(0, t0 + seconds(3)) && !many.MayAsk(2000, t0 + seconds(3)),
+         "a full table drops the ended pause, not a running one");
+  many.NoteMiss(3000, t0 + seconds(4), seconds(0));  // every pause still running
+  Expect(many.size() == Retry::kMaxEntries && !many.MayAsk(3000, t0 + seconds(4)),
+         "a full table stays at 256 and keeps the new pause");
+  for (uint32_t ip = 4000; ip < 6000; ++ip) many.NoteMiss(ip, t0 + seconds(5), seconds(0));
+  Expect(many.size() == Retry::kMaxEntries, "2000 more addresses: still 256");
+
+  const TitleRun ours = SimulateTitle(0, 0.016, 60, 0.05, 20);
+  const TitleRun upstream = SimulateTitle(1, 0.016, 60, 0.05, 20);
+  const TitleRun before = SimulateTitle(2, 0.016, 60, 0.05, 20);
+  std::printf("  peer known at 20 s: ours %d asks, found at %.2f s; upstream %d asks, found at "
+              "%.2f s; before the fix %d ask(s), found at %.2f s\n",
+              ours.asks, ours.found_at, upstream.asks, upstream.found_at, before.asks,
+              before.found_at);
+  Expect(ours.asks <= 12, "ours asks about every 2 s until the server knows the peer");
+  Expect(ours.found_at >= 20 && ours.found_at <= 20 + 2.0 + 0.05 + 0.016 + 0.001,
+         "ours finds the peer within one pause of the server learning it");
+  Expect(upstream.asks > 200 && upstream.found_at >= 20,
+         "(upstream) asks on nearly every call until the server knows the peer");
+  Expect(before.asks == 1 && before.found_at < 0, "(before the fix) the peer is never found");
+
+  const TitleRun silent = SimulateTitle(0, 0.016, 1200, 30, 1e9);
+  const TitleRun silent_upstream = SimulateTitle(1, 0.016, 1200, 30, 1e9);
+  std::printf("  silent server, 30 s timeouts over 20 min: ours %d asks, %.0f%% blocked; upstream "
+              "%d asks, %.0f%% blocked\n",
+              silent.asks, 100 * silent.blocked / 1200, silent_upstream.asks,
+              100 * silent_upstream.blocked / 1200);
+  Expect(silent.blocked / 1200 <= 0.21, "a server that never answers costs at most a fifth");
+  Expect(silent_upstream.blocked / 1200 >= 0.95, "(upstream) it blocks the title nearly always");
+}
+#endif
+
+void CheckRetrySources() {
+  const std::string net = Read(std::string(kKernel) + "/xam/xam_net.cc");
+  const std::string body = Squeezed(Body(net, "dword_result_t NetDll_XNetInAddrToXnAddr_entry("));
+  Expect(body.find("if(!get_cached(XLiveAPI::macAddressCache,online_ip)&&may_ask(online_ip)){") !=
+             std::string::npos,
+         "XNetInAddrToXnAddr asks the server only for an uncached peer whose pause has ended");
+  Expect(body.find("std::lock_guardlock(XLiveAPI::xnaddrCacheMutex);returnXLiveAPI::"
+                   "xnaddrLookupRetry.MayAsk(ip,RetryClock::now());") != std::string::npos,
+         "MayAsk runs under xnaddrCacheMutex");
+  Expect(body.find("constautoanswered=RetryClock::now();std::lock_guardlock(XLiveAPI::"
+                   "xnaddrCacheMutex);if(player->MacAddress()){XLiveAPI::xnaddrLookupRetry."
+                   "NoteFound(online_ip);}else{XLiveAPI::xnaddrLookupRetry.NoteMiss(online_ip,"
+                   "answered,answered-asked);}") != std::string::npos,
+         "every answer is noted under the lock (found: forgotten; no MAC address: a pause)");
+  const std::string header = Squeezed(Read(std::string(kKernel) + "/XLiveAPI.h"));
+  Expect(header.find("inlinestaticxbox360ps5::xnet::PeerLookupRetryxnaddrLookupRetry;") !=
+             std::string::npos,
+         "XLiveAPI.h keeps one PeerLookupRetry");
+  const std::string api = Squeezed(Read(std::string(kKernel) + "/XLiveAPI.cpp"));
+  Expect(api.find("voidXLiveAPI::clearXnaddrCache(){std::lock_guardlock(xnaddrCacheMutex);//fix226"
+                  "sessionIdCache.clear();macAddressCache.clear();xnaddrLookupRetry.Clear();}") !=
+             std::string::npos,
+         "clearXnaddrCache clears the pauses with the caches, under the lock");
+  // FindPlayer's request has time limits (RequestReport), so one ask ends.
+  Expect(api.find("curl_easy_setopt(curl,CURLOPT_TIMEOUT,kRequestSeconds);") != std::string::npos,
+         "requests to the server have a time limit");
+}
+
 bool TreeListsFix226() {
   const std::string sources = Read("SOURCES.json");
   return sources.find("\"tools/source-1.0.2/fixes/226-xam-net-upstream-small.patch\"") !=
@@ -523,6 +681,12 @@ int Run(bool run_without_fix) {
   CheckSocketNameSources();
   CheckCacheLockSources();
   CheckWiringSources();
+#if HAVE_PEER_RETRY
+  CheckPeerRetry();
+#else
+  Expect(false, "xbox360ps5/xnet_peer_retry.hpp is in the tree");
+#endif
+  CheckRetrySources();
   if (failures) {
     std::printf("FAIL: check-xam-net-upstream-small (%d)\n", failures);
     return 1;

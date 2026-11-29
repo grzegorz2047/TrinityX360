@@ -1,5 +1,6 @@
-Fix 226 (issue #89, 1.0.8 upstream pack): four small XAM, network and VFS fixes from
-AdrianCassar/xenia-canary (Xenia Canary netplay; BSD-3-Clause, Xenia authors).
+Fix 226 (1.0.8 upstream pack; no issue of ours is traced to these yet): four small XAM, network
+and VFS fixes from AdrianCassar/xenia-canary (Xenia Canary netplay; BSD-3-Clause, Xenia
+authors).
 
 1. Raw cache partitions report the cluster size a title formatted them with
    (71307c70c0, "[VFS] Report FATX cluster size written to NullDevice cache partitions",
@@ -43,31 +44,130 @@ AdrianCassar/xenia-canary (Xenia Canary netplay; BSD-3-Clause, Xenia authors).
    before the server knew it was never looked up again.
    What changes: both maps are used under the new XLiveAPI::xnaddrCacheMutex (the FindPlayer
    request itself runs without it), lookups use find() and answer 0 when the peer is not
-   cached. A peer without a cached MAC address is now asked of the server again on the next
-   call, as upstream does.
+   cached. A peer without a cached MAC address is asked of the server again later, as upstream
+   does, but not on every call (ours, not upstream's): upstream asks on every call for such a
+   peer, and each ask is a blocking players/find request (up to the 30 s request limit when the
+   server does not answer) plus error lines in the log, which can stall system-link and online
+   titles that resolve peer addresses often. xbox360ps5/xnet_peer_retry.hpp (PeerLookupRetry,
+   one instance in XLiveAPI, used under the same mutex) lets the same address be asked again
+   only after a pause: at least 2 s, four times what the empty request took (so a slow or
+   silent server costs a title at most a fifth of its time), at most 120 s; at most 256
+   addresses are remembered. Between asks the call answers what is cached (no MAC address), as
+   it did before the fix; a found peer is cached for good as before. clearXnaddrCache clears the
+   pauses too.
 
 Regular games: titles that never format a raw cache partition, never call XamGetCountry, pass a
 length to getsockname/getpeername and do not use XNet peer lookups behave exactly as before.
-Titles that call XamGetCountry now see the console's configured country instead of 0.
+Titles that call XamGetCountry now see the console's configured country instead of 0. Titles
+that resolve XNet peers the server does not know ask for them about every 2 s instead of once.
 
-Host check: tools/check-xam-net-upstream-small.cpp (the real NullDevice/NullEntry/NullFile and
-XConfig code, plus the changed sources).
+Host check: tools/check-xam-net-upstream-small.cpp (the real NullDevice/NullEntry/NullFile,
+XConfig and PeerLookupRetry code, plus the changed sources).
 
+diff --git a/include/xbox360ps5/xnet_peer_retry.hpp b/include/xbox360ps5/xnet_peer_retry.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/xnet_peer_retry.hpp
+@@ -0,0 +1,81 @@
++// SPDX-License-Identifier: MIT
++// Fix 226: how often XNetInAddrToXnAddr asks the server again for a peer it did not know.
++//
++// Upstream (AdrianCassar/xenia-canary e38dcae7c3) stopped caching empty lookups, so a peer the
++// server did not know yet is found once it registers. But then every call for such a peer is a
++// blocking players/find request (up to the request timeout when the server does not answer) and
++// an error line in the log, and titles resolve peer addresses often. Before the fix the first
++// empty answer was cached for good (the peer was never found later). This keeps upstream's
++// "ask again" but not on every call: after a lookup without a MAC address, the same address is
++// asked again only after a pause of at least kMinPause and at least four times what that
++// request took (so a slow or silent server costs a title at most a fifth of its time), at most
++// kMaxPause. Between asks the call answers what is cached (no MAC address), as it did before.
++// A found peer goes into XLiveAPI::macAddressCache as before and is never asked again.
++//
++// Not thread-safe by itself: XLiveAPI keeps one instance next to its address caches and uses it
++// under XLiveAPI::xnaddrCacheMutex. The host check (tools/check-xam-net-upstream-small.cpp)
++// drives this class directly.
++#pragma once
++
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <iterator>
++#include <unordered_map>
++
++namespace xbox360ps5::xnet {
++
++class PeerLookupRetry {
++ public:
++  using Clock = std::chrono::steady_clock;
++  static constexpr Clock::duration kMinPause = std::chrono::seconds(2);
++  static constexpr Clock::duration kMaxPause = std::chrono::seconds(120);
++  // Addresses remembered at most; older pauses that have ended are dropped first, and if every
++  // entry is still pausing the oldest-ending one is dropped (that address may be asked early).
++  static constexpr size_t kMaxEntries = 256;
++
++  // The pause after a lookup that took `spent` and gave no MAC address.
++  static constexpr Clock::duration PauseAfter(Clock::duration spent) {
++    const Clock::duration scaled = spent * 4;
++    if (scaled < kMinPause) return kMinPause;
++    if (scaled > kMaxPause) return kMaxPause;
++    return scaled;
++  }
++
++  // Whether a lookup of `ip` may ask the server at `now`.
++  bool MayAsk(uint32_t ip, Clock::time_point now) const {
++    const auto it = retry_at_.find(ip);
++    return it == retry_at_.end() || now >= it->second;
++  }
++
++  // The server gave no MAC address for `ip`; the request ended at `now` and took `spent`.
++  void NoteMiss(uint32_t ip, Clock::time_point now, Clock::duration spent) {
++    if (retry_at_.size() >= kMaxEntries && retry_at_.find(ip) == retry_at_.end()) {
++      Prune(now);
++    }
++    retry_at_[ip] = now + PauseAfter(spent);
++  }
++
++  // The server gave a MAC address for `ip` (it is cached from now on).
++  void NoteFound(uint32_t ip) { retry_at_.erase(ip); }
++
++  void Clear() { retry_at_.clear(); }
++  size_t size() const { return retry_at_.size(); }
++
++ private:
++  void Prune(Clock::time_point now) {
++    for (auto it = retry_at_.begin(); it != retry_at_.end();) {
++      it = now >= it->second ? retry_at_.erase(it) : std::next(it);
++    }
++    if (retry_at_.size() < kMaxEntries) return;
++    auto first = retry_at_.begin();
++    for (auto it = retry_at_.begin(); it != retry_at_.end(); ++it) {
++      if (it->second < first->second) first = it;
++    }
++    retry_at_.erase(first);
++  }
++
++  std::unordered_map<uint32_t, Clock::time_point> retry_at_;
++};
++
++}  // namespace xbox360ps5::xnet
 diff --git a/.deps/xenia-canary/src/xenia/kernel/XLiveAPI.cpp b/.deps/xenia-canary/src/xenia/kernel/XLiveAPI.cpp
 --- a/.deps/xenia-canary/src/xenia/kernel/XLiveAPI.cpp
 +++ b/.deps/xenia-canary/src/xenia/kernel/XLiveAPI.cpp
-@@ -457,6 +457,7 @@ uint16_t XLiveAPI::GetPlayerPort() const { return 36000; }
+@@ -457,8 +457,10 @@ uint16_t XLiveAPI::GetPlayerPort() const { return 36000; }
  int8_t XLiveAPI::GetVersionStatus() const { return version_status_; }
  
  void XLiveAPI::clearXnaddrCache() {
 +  std::lock_guard lock(xnaddrCacheMutex);  // fix 226
    sessionIdCache.clear();
    macAddressCache.clear();
++  xnaddrLookupRetry.Clear();
  }
+ 
+ // Xbox360PS5: a request the server never answered held the game's main thread
 diff --git a/.deps/xenia-canary/src/xenia/kernel/XLiveAPI.h b/.deps/xenia-canary/src/xenia/kernel/XLiveAPI.h
 --- a/.deps/xenia-canary/src/xenia/kernel/XLiveAPI.h
 +++ b/.deps/xenia-canary/src/xenia/kernel/XLiveAPI.h
-@@ -11,6 +11,7 @@
+@@ -11,12 +11,14 @@
  #define XENIA_KERNEL_XLIVEAPI_H_
  
  #include <future>
@@ -75,12 +175,22 @@ diff --git a/.deps/xenia-canary/src/xenia/kernel/XLiveAPI.h b/.deps/xenia-canary
  #include <span>
  #include <thread>
  #include <unordered_set>
-@@ -289,6 +290,8 @@ class XLiveAPI {
+ 
+ #include "xenia/base/byte_order.h"
+ #include "xenia/kernel/upnp.h"
++#include "xbox360ps5/xnet_peer_retry.hpp"  // fix 226
+ #include "xenia/kernel/util/net_utils.h"
+ #include "xenia/kernel/xam/user_settings.h"
+ #include "xenia/kernel/xsession.h"
+@@ -289,6 +291,11 @@ class XLiveAPI {
  
    inline static std::map<uint32_t, uint64_t> sessionIdCache = {};
    inline static std::map<uint32_t, uint64_t> macAddressCache = {};
 +  // Fix 226 (from AdrianCassar/xenia-canary e38dcae7c3): guards both caches.
 +  inline static std::mutex xnaddrCacheMutex;
++  // Fix 226: when a peer the server did not know is asked for again
++  // (xbox360ps5/xnet_peer_retry.hpp); used under xnaddrCacheMutex.
++  inline static xbox360ps5::xnet::PeerLookupRetry xnaddrLookupRetry;
  
   private:
    const std::string default_local_server_ = "192.168.0.1:36000/";
@@ -103,7 +213,7 @@ diff --git a/.deps/xenia-canary/src/xenia/kernel/xam/xam_locale.cc b/.deps/xenia
 diff --git a/.deps/xenia-canary/src/xenia/kernel/xam/xam_net.cc b/.deps/xenia-canary/src/xenia/kernel/xam/xam_net.cc
 --- a/.deps/xenia-canary/src/xenia/kernel/xam/xam_net.cc
 +++ b/.deps/xenia-canary/src/xenia/kernel/xam/xam_net.cc
-@@ -979,24 +979,36 @@ dword_result_t NetDll_XNetInAddrToXnAddr_entry(dword_t caller, dword_t in_addr,
+@@ -979,24 +979,55 @@ dword_result_t NetDll_XNetInAddrToXnAddr_entry(dword_t caller, dword_t in_addr,
    const uint64_t cached_session_id =
        kernel_state()->GetXboxLiveAPI()->GetSystemlinkID();
  
@@ -120,15 +230,34 @@ diff --git a/.deps/xenia-canary/src/xenia/kernel/xam/xam_net.cc b/.deps/xenia-ca
 +    return it != cache.end() ? it->second : 0;
 +  };
 +
++  // Xbox360PS5, fix 226: a peer the server did not know is asked for again
++  // only after a pause (xbox360ps5/xnet_peer_retry.hpp), not on every call:
++  // each ask is a blocking request.
++  using RetryClock = xbox360ps5::xnet::PeerLookupRetry::Clock;
++  auto may_ask = [](uint32_t ip) {
++    std::lock_guard lock(XLiveAPI::xnaddrCacheMutex);
++    return XLiveAPI::xnaddrLookupRetry.MayAsk(ip, RetryClock::now());
++  };
++
    // Find cached online IP?
 -  if (XLiveAPI::macAddressCache.find(xn_addr->inaOnline.s_addr) ==
 -      XLiveAPI::macAddressCache.end()) {
-+  if (!get_cached(XLiveAPI::macAddressCache, online_ip)) {
++  if (!get_cached(XLiveAPI::macAddressCache, online_ip) &&
++      may_ask(online_ip)) {
++    const auto asked = RetryClock::now();
      const auto player = kernel_state()->GetXboxLiveAPI()->FindPlayer(
          ip_to_string(xn_addr->inaOnline));
- 
++    const auto answered = RetryClock::now();
++
 +    std::lock_guard lock(XLiveAPI::xnaddrCacheMutex);
 +
++    if (player->MacAddress()) {
++      XLiveAPI::xnaddrLookupRetry.NoteFound(online_ip);
++    } else {
++      XLiveAPI::xnaddrLookupRetry.NoteMiss(online_ip, answered,
++                                           answered - asked);
++    }
+ 
      // FIXME
      if (!cached_session_id || EXPLICIT_XBOXLIVE_KEY) {
        IsValidXNKID(player->SessionID());
@@ -146,7 +275,7 @@ diff --git a/.deps/xenia-canary/src/xenia/kernel/xam/xam_net.cc b/.deps/xenia-ca
        }
      } else {
        // Remote mac missing for systemlink!
-@@ -1004,19 +1016,13 @@ dword_result_t NetDll_XNetInAddrToXnAddr_entry(dword_t caller, dword_t in_addr,
+@@ -1004,19 +1035,13 @@ dword_result_t NetDll_XNetInAddrToXnAddr_entry(dword_t caller, dword_t in_addr,
        //
        // If we're connected to server then use it
        if (player->MacAddress()) {
@@ -169,7 +298,7 @@ diff --git a/.deps/xenia-canary/src/xenia/kernel/xam/xam_net.cc b/.deps/xenia-ca
  
    std::memcpy(xn_addr->abEnet, mac.raw(), MacAddress::MacAddressSize);
  
-@@ -1028,7 +1034,7 @@ dword_result_t NetDll_XNetInAddrToXnAddr_entry(dword_t caller, dword_t in_addr,
+@@ -1028,7 +1053,7 @@ dword_result_t NetDll_XNetInAddrToXnAddr_entry(dword_t caller, dword_t in_addr,
      if (cached_session_id) {
        session_id = cached_session_id;
      } else {
@@ -178,7 +307,7 @@ diff --git a/.deps/xenia-canary/src/xenia/kernel/xam/xam_net.cc b/.deps/xenia-ca
      }
  
      memcpy(sessionId_ptr, &session_id, sizeof(uint64_t));
-@@ -2635,14 +2641,19 @@ dword_result_t NetDll_getpeername_entry(dword_t caller, dword_t socket_handle,
+@@ -2635,14 +2660,19 @@ dword_result_t NetDll_getpeername_entry(dword_t caller, dword_t socket_handle,
      return -1;
    }
  
@@ -200,7 +329,7 @@ diff --git a/.deps/xenia-canary/src/xenia/kernel/xam/xam_net.cc b/.deps/xenia-ca
    return 0;
  }
  DECLARE_XAM_EXPORT1(NetDll_getpeername, kNetworking, kImplemented);
-@@ -2664,14 +2675,19 @@ dword_result_t NetDll_getsockname_entry(dword_t caller, dword_t socket_handle,
+@@ -2664,14 +2694,19 @@ dword_result_t NetDll_getsockname_entry(dword_t caller, dword_t socket_handle,
      return -1;
    }
  
