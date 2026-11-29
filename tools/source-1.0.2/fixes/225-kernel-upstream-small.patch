@@ -1,0 +1,751 @@
+Fix 225: small kernel corrections from Xenia Canary (hangs on read/write locks, I/O
+completion ports, timers and XMA; wrong export arguments and results; encrypted memory).
+
+Ported from xenia-canary/xenia-canary (canary_experimental), Xenia / Xenia Canary authors,
+BSD-3-Clause: e1d024bac1, 48d364e7fd, 3cd22b4f4a, 5fce020fa6 (co-authored by Herman S.),
+892064b92b, 391816907b, 4b544a5594, 802341310d, b666d9c7fb, ad0d1875e4, e8f4be2c86 (by hand),
+057f66e57d. Upstream survey 2026-11-29 (1.0.8 line); no issue of ours is traced to these yet
+(they are hardening ports from upstream). Each item is narrow: only a title that reaches the
+code path sees a change.
+
+1. ExReleaseReadWriteLock (canary e1d024bac1, xboxkrnl_threading.cc).
+   What went wrong: when an exclusive owner released the lock with no reader waiting, the code
+   fell through to --readers_entry_count, which took that count from 0 to 0xFFFFFFFF and
+   returned. A writer waiting for the lock was never woken (a hang), and the lock was left
+   claimed by a reader that does not exist.
+   What changes: the owner's release hands the lock to the waiting readers, or else to a
+   waiting writer. The counting moved, unchanged otherwise, into
+   xbox360ps5/kernel_upstream_small.hpp (ReleaseReadWriteLock) so that the host check runs it;
+   the export signals the semaphore or the event after it releases the spin lock, as before.
+
+2. NtRemoveIoCompletion (canary 48d364e7fd, xboxkrnl_io.cc, xiocompletion.cc/.h).
+   What went wrong: the 64-bit timeout was cut to 32 bits, so a relative 50 ms (-500000)
+   became 0xFFF85EE0, which TimeoutTicksToMs reads as a count of ms: about 49 days. A null
+   timeout went through the same conversion instead of waiting forever, and an invalid port
+   handle went on to wait on the null port.
+   What changes: STATUS_INVALID_HANDLE at once for a bad handle; the whole timeout is passed;
+   XIOCompletion::WaitForNotification takes a pointer, null waits forever
+   (milliseconds::max(), the core's infinite wait).
+
+3. A timer due at a time that has passed (canary 3cd22b4f4a, one line into fix 156b's
+   GuestDueTime in xtimer.cc, shared by NtSetTimerEx and KeSetTimer(Ex)).
+   What changes: an absolute due time before now (0, or long ago) is due now, so the timer
+   fires at once instead of from a time point centuries back. Our steady-clock cast already
+   saturates such a time, so this mostly makes the intent explicit and independent of it.
+
+4. Export arguments past r10, and float arguments (canary 5fce020fa6, shim_utils.h).
+   What went wrong: every stack argument was read at r1 + 0x54 + 8n. Arguments past r10 take a
+   big-endian doubleword each from r1 + 0x50, so a 64-bit one came 4 bytes late (half of it
+   from the next argument), an 8- or 16-bit one from the wrong byte, and a 32-bit value read
+   through get_arg_64 (the sprintf family's stack arguments) came from the next doubleword. The
+   first float argument was read from f2 instead of f1.
+   What changes: get_arg_stack_ptr<T> reads the doubleword's low sizeof(T) bytes; Param uses
+   it; float/double parameters start at f1. 32-bit stack arguments keep their address (0x54).
+
+5. qword_result_t (canary 892064b92b, shim_utils.h).
+   What went wrong: every export result was stored as its low 32 bits, sign-extended, also a
+   64-bit one: KeQueryInterruptTime lost its high half, so it wrapped (on the PS5, where the
+   interrupt time is the raw TSC, about every second or two) and disagreed with the 64-bit
+   value the same title reads from KeTimeStampBundle; the Kinect identity session id
+   (0xDEADF00DDEADF00D) and the engaged tracking id lost their high halves too.
+   What changes: a 64-bit result type stores all 64 bits; 32-bit results are unchanged.
+   KeQueryInterruptTime now returns exactly the bundle's value (its rate is a separate issue,
+   canary 79aee12b4e, not in this fix). XapiFormatTimeOut is a qword export only until fix 222
+   makes it a dword one.
+
+6. KeDelayExecutionThread with an absolute time (canary 391816907b, xthread.cc).
+   What went wrong: a positive interval (an absolute system time) asserted and waited 0 ms, so
+   a title sleeping until a time spun instead.
+   What changes: it waits for the time left until then (xbox360ps5::kernel_small::
+   AbsoluteDelayMs, against the guest system time), or returns at once if it has passed.
+
+7. KeResumeThread (canary 4b544a5594, xboxkrnl_threading.cc).
+   What went wrong: it returned a status, so the caller always saw 0 (or 0xC0000008) instead of
+   the previous suspend count.
+   What changes: it returns the previous suspend count. The POSIX XThread::Resume already
+   leaves a count of 0 alone (fix 151); upstream's Windows-only part of the commit is not
+   needed here.
+
+8. Big-endian KTHREAD and KAPC fields (canary 802341310d, b666d9c7fb, xthread.h).
+   What went wrong: KeEnterCriticalRegion / KeLeaveCriticalRegion counted the KTHREAD's APC
+   disable count (+0xB0) in host byte order, so after two calls a title read 0xFEFFFFFF there
+   instead of -2; a KAPC's type (+0) was stored as 0x1200 instead of 18.
+   What changes: both members are xe::be.
+
+9. Overlapped completion with a completion routine (canary ad0d1875e4, kernel_state.cc,
+   SetOverlappedCompletion).
+   What went wrong: the XOVERLAPPED's event was signalled even when the request completes
+   through its completion routine, where the console leaves the event alone.
+   What changes: when the routine is queued as an APC on the requesting thread the event is
+   not signalled. Unlike upstream, the event is still signalled when no APC can be queued (no
+   routine, or a context that is not a thread), as before, so such a request still completes.
+
+10. NtAllocateEncryptedMemory / NtFreeEncryptedMemory (canary e8f4be2c86, ported by hand,
+    xboxkrnl_memory.cc).
+    What went wrong: the free read its second argument as a pointer to a page index, so the
+    first free released whatever address that computed (or crashed). The allocation ignored
+    its region type and allocated anywhere in 0x8C000000-0x8FFFFFFF.
+    What changes: the allocation uses the title's region (0x8D000000, 48 MiB) or the system's
+    (0x8C000000, 16 MiB) by region type (0: the calling process's type), in the heap's pages,
+    and fails with STATUS_NO_MEMORY; the free takes the base by value and releases the
+    allocation that starts there (STATUS_FREE_VM_NOT_AT_BASE inside a page). The regions and
+    the choice are in kernel_upstream_small.hpp; upstream's memory.h and xbox.h additions are
+    kept in this file instead, to leave those widely included headers alone.
+
+11. XMABlockWhileInUse (canary 057f66e57d, xboxkrnl_audio_xma.cc, xma_decoder.cc).
+    What went wrong: it slept until both input buffers of the context were invalidated, which
+    never happens to a disabled context's buffers: 4D5307D2 hung there (canary issue #1367).
+    What changes: it waits on the context's lock, for the decoding in flight, as
+    XMADisableContext does (BlockOnContext). BlockOnContext now returns at once for an address
+    that is not one of the decoder's contexts, instead of indexing contexts_[-1].
+
+Not taken: canary 6d00e01529 (needs this item 11 first, see the survey).
+
+Host check: tools/check-kernel-upstream-small.cpp.
+
+diff --git a/include/xbox360ps5/kernel_upstream_small.hpp b/include/xbox360ps5/kernel_upstream_small.hpp
+new file mode 100644
+index 0000000..c883fa2
+--- /dev/null
++++ b/include/xbox360ps5/kernel_upstream_small.hpp
+@@ -0,0 +1,98 @@
++// SPDX-License-Identifier: BSD-3-Clause
++// Fix 225: small kernel corrections ported from Xenia Canary (xenia-canary/xenia-canary,
++// canary_experimental). Portions Copyright Ben Vanik and the Xenia / Xenia Canary authors,
++// released under the BSD 3-Clause license (see .deps/xenia-canary/LICENSE). The decisions the
++// kernel exports make sit here, free of the kernel's objects, so
++// tools/check-kernel-upstream-small.cpp runs this code.
++#ifndef XBOX360PS5_KERNEL_UPSTREAM_SMALL_HPP_
++#define XBOX360PS5_KERNEL_UPSTREAM_SMALL_HPP_
++
++#include <cstdint>
++
++namespace xbox360ps5 {
++namespace kernel_small {
++
++// ---- ExReleaseReadWriteLock (canary e1d024bac1) ---------------------------------------------
++// What the caller does once the counts are updated; the caller holds the lock's spin lock and
++// releases it before it signals anything.
++enum class RwLockRelease {
++  kNoWaiters,    // the last holder left and nobody waits
++  kStillShared,  // other readers still hold the lock
++  kWakeReaders,  // hand the lock to every waiting reader (*readers_to_wake of them)
++  kWakeWriter,   // hand the lock to one waiting writer (set writer_event)
++};
++
++// Lock is X_ERWLOCK (or a struct with the same members): lock_count (-1 when free, else
++// holders + waiters - 1), writers_waiting_count, readers_waiting_count, readers_entry_count
++// (the readers that hold it; 0 while a writer holds it). Before canary e1d024bac1 the release
++// by an exclusive owner with no waiting reader fell through to --readers_entry_count, which
++// took that count from 0 to 0xFFFFFFFF and returned: the waiting writer was never woken and
++// the lock stayed claimed by a phantom reader.
++template <typename Lock>
++RwLockRelease ReleaseReadWriteLock(Lock& lock, uint32_t* readers_to_wake) {
++  *readers_to_wake = 0;
++  const int32_t lock_count = --lock.lock_count;
++  if (lock_count < 0) {
++    lock.readers_entry_count = 0;
++    return RwLockRelease::kNoWaiters;
++  }
++  if (!lock.readers_entry_count) {
++    // The exclusive owner is releasing, so hand the lock to the waiting readers, or else to a
++    // waiting writer.
++    const uint32_t readers_waiting_count = lock.readers_waiting_count;
++    if (readers_waiting_count) {
++      lock.readers_waiting_count = 0;
++      lock.readers_entry_count = readers_waiting_count;
++      *readers_to_wake = readers_waiting_count;
++      return RwLockRelease::kWakeReaders;
++    }
++  } else if (--lock.readers_entry_count) {
++    // Other readers still hold the lock.
++    return RwLockRelease::kStillShared;
++  }
++  lock.writers_waiting_count--;
++  return RwLockRelease::kWakeWriter;
++}
++
++// ---- KeDelayExecutionThread with an absolute time (canary 391816907b) -----------------------
++// A positive interval is an absolute system time (100 ns since 1601). XThread::Delay asserted
++// on it and waited 0 ms, so a title that sleeps until a time spun instead. Now it waits for the
++// time left until then, in ms, or returns at once (0) when that time has passed.
++inline uint32_t AbsoluteDelayMs(uint64_t due, uint64_t now) {
++  return due > now ? static_cast<uint32_t>((due - now) / 10000) : 0;
++}
++
++// ---- NtAllocateEncryptedMemory / NtFreeEncryptedMemory (canary e8f4be2c86) ------------------
++// The encrypted 64 KiB XEX pages they allocate from: the system's 16 MiB at 0x8C000000 and the
++// title's 48 MiB at 0x8D000000.
++struct EncryptedMemoryRegion {
++  uint32_t base;
++  uint32_t size;
++  bool Contains(uint32_t address) const { return address - base < size; }
++};
++constexpr uint32_t kProcessTypeTitle = 1;   // X_PROCTYPE_TITLE
++constexpr uint32_t kProcessTypeSystem = 2;  // X_PROCTYPE_SYSTEM
++constexpr EncryptedMemoryRegion kSystemEncryptedMemoryRegion = {0x8C000000u, 0x01000000u};
++constexpr EncryptedMemoryRegion kTitleEncryptedMemoryRegion = {0x8D000000u, 0x03000000u};
++
++// region_type 0 is the calling process's type; anything above X_PROCTYPE_SYSTEM is refused by
++// the caller before this.
++inline const EncryptedMemoryRegion& EncryptedRegionFor(uint32_t region_type,
++                                                       uint32_t current_process_type) {
++  return (region_type ? region_type : current_process_type) == kProcessTypeTitle
++             ? kTitleEncryptedMemoryRegion
++             : kSystemEncryptedMemoryRegion;
++}
++
++// ---- Overlapped completion (canary ad0d1875e4) ----------------------------------------------
++// An XOVERLAPPED with a completion routine is completed through that routine (an APC on the
++// requesting thread), and its hEvent is left alone, as on the console. When no APC can be
++// queued (no routine, or its context is not a thread), the event is signalled as before.
++inline bool SignalOverlappedEvent(uint32_t event_handle, bool completion_apc_queued) {
++  return event_handle != 0 && !completion_apc_queued;
++}
++
++}  // namespace kernel_small
++}  // namespace xbox360ps5
++
++#endif  // XBOX360PS5_KERNEL_UPSTREAM_SMALL_HPP_
+diff --git a/.deps/xenia-canary/src/xenia/apu/xma_decoder.cc b/.deps/xenia-canary/src/xenia/apu/xma_decoder.cc
+index 59eaa10..078e29f 100644
+--- a/.deps/xenia-canary/src/xenia/apu/xma_decoder.cc
++++ b/.deps/xenia-canary/src/xenia/apu/xma_decoder.cc
+@@ -304,6 +304,11 @@ void XmaDecoder::ReleaseContext(uint32_t guest_ptr) {
+ bool XmaDecoder::BlockOnContext(uint32_t guest_ptr, bool poll) {
+   auto context_id = GetContextId(guest_ptr);
+   assert_true(context_id >= 0);
++  if (context_id < 0) {
++    // Fix 225: not one of our contexts (XMABlockWhileInUse now comes here too), so nothing of
++    // ours decodes it; contexts_[-1] would be read otherwise.
++    return true;
++  }
+ 
+   XmaContext& context = *contexts_[context_id];
+   return context.Block(poll);
+diff --git a/.deps/xenia-canary/src/xenia/kernel/kernel_state.cc b/.deps/xenia-canary/src/xenia/kernel/kernel_state.cc
+index 6125dfc..eb73544 100644
+--- a/.deps/xenia-canary/src/xenia/kernel/kernel_state.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/kernel_state.cc
+@@ -28,6 +28,7 @@
+ #include "xenia/kernel/xobject.h"
+ #include "xenia/kernel/xthread.h"
+ #include "xenia/ui/imgui_host_notification.h"
++#include "xbox360ps5/kernel_upstream_small.hpp"  // fix 225
+ #if XE_PLATFORM_PS5
+ #include "xbox360ps5/hang_watch.hpp"  // fix 47: the title ends
+ #include "xbox360ps5/exception_loop_entry.hpp"  // fix 147
+@@ -1420,22 +1421,27 @@ void KernelState::SetOverlappedCompletion(uint32_t overlapped_ptr,
+   XOverlappedSetResult(ptr, result);
+   XOverlappedSetExtendedError(ptr, extended_error);
+   XOverlappedSetLength(ptr, length);
++  // Fix 225 (canary ad0d1875e4): with a completion routine the operation completes through that
++  // routine and the event is left unsignaled, as on the console. The event is still signalled
++  // when no APC can be queued (no routine, or its context is not a thread), as before.
++  const uint32_t routine = XOverlappedGetCompletionRoutine(ptr);
++  object_ref<XThread> thread;
++  if (routine) {
++    X_HANDLE thread_handle = XOverlappedGetContext(ptr);
++    thread = object_table()->LookupObject<XThread>(thread_handle);
++  }
+   X_HANDLE event_handle = XOverlappedGetEvent(ptr);
+-  if (event_handle) {
++  if (xbox360ps5::kernel_small::SignalOverlappedEvent(event_handle,
++                                                      bool(thread))) {
+     auto ev = object_table()->LookupObject<XEvent>(event_handle);
+     assert_not_null(ev);
+     if (ev) {
+       ev->Set(0, false);
+     }
+   }
+-  if (XOverlappedGetCompletionRoutine(ptr)) {
+-    X_HANDLE thread_handle = XOverlappedGetContext(ptr);
+-    auto thread = object_table()->LookupObject<XThread>(thread_handle);
+-    if (thread) {
+-      // Queue APC on the thread that requested the overlapped operation.
+-      uint32_t routine = XOverlappedGetCompletionRoutine(ptr);
+-      thread->EnqueueApc(routine, result, length, overlapped_ptr);
+-    }
++  if (thread) {
++    // Queue APC on the thread that requested the overlapped operation.
++    thread->EnqueueApc(routine, result, length, overlapped_ptr);
+   }
+ }
+ 
+diff --git a/.deps/xenia-canary/src/xenia/kernel/util/shim_utils.h b/.deps/xenia-canary/src/xenia/kernel/util/shim_utils.h
+index cc8a3ff..9307205 100644
+--- a/.deps/xenia-canary/src/xenia/kernel/util/shim_utils.h
++++ b/.deps/xenia-canary/src/xenia/kernel/util/shim_utils.h
+@@ -35,15 +35,22 @@ namespace kernel {
+ using PPCContext = xe::cpu::ppc::PPCContext;
+ 
+ namespace util {
++// Fix 225 (canary 5fce020fa6): arguments past r10 take a big-endian doubleword each from
++// r1 + 0x50, and narrower ones sit in its low bytes. Every argument was read at + 0x54, so a
++// 64-bit one (get_arg_64, the sprintf exports' stack arguments) came 4 bytes late and a 32-bit
++// value read through it came from the next doubleword.
++template <typename T>
+ inline uint32_t get_arg_stack_ptr(PPCContext* ppc_context, uint8_t index) {
+-  return ((uint32_t)ppc_context->r[1]) + 0x54 + index * 8;
++  static_assert(sizeof(T) <= 8);
++  return uint32_t(ppc_context->r[1]) + 0x50 + index * 8 + (8 - sizeof(T));
+ }
+ 
+ inline uint8_t get_arg_8(PPCContext* ppc_context, uint8_t index) {
+   if (index <= 7) {
+     return (uint8_t)ppc_context->r[3 + index];
+   }
+-  const uint32_t stack_address = get_arg_stack_ptr(ppc_context, index - 8);
++  const uint32_t stack_address =
++      get_arg_stack_ptr<uint8_t>(ppc_context, index - 8);
+   return xe::load_and_swap<uint8_t>(
+       ppc_context->TranslateVirtual(stack_address));
+ }
+@@ -52,7 +59,8 @@ inline uint16_t get_arg_16(PPCContext* ppc_context, uint8_t index) {
+   if (index <= 7) {
+     return (uint16_t)ppc_context->r[3 + index];
+   }
+-  const uint32_t stack_address = get_arg_stack_ptr(ppc_context, index - 8);
++  const uint32_t stack_address =
++      get_arg_stack_ptr<uint16_t>(ppc_context, index - 8);
+   return xe::load_and_swap<uint16_t>(
+       ppc_context->TranslateVirtual(stack_address));
+ }
+@@ -61,7 +69,8 @@ inline uint32_t get_arg_32(PPCContext* ppc_context, uint8_t index) {
+   if (index <= 7) {
+     return (uint32_t)ppc_context->r[3 + index];
+   }
+-  const uint32_t stack_address = get_arg_stack_ptr(ppc_context, index - 8);
++  const uint32_t stack_address =
++      get_arg_stack_ptr<uint32_t>(ppc_context, index - 8);
+   return xe::load_and_swap<uint32_t>(
+       ppc_context->TranslateVirtual(stack_address));
+ }
+@@ -70,7 +79,8 @@ inline uint64_t get_arg_64(PPCContext* ppc_context, uint8_t index) {
+   if (index <= 7) {
+     return ppc_context->r[3 + index];
+   }
+-  const uint32_t stack_address = get_arg_stack_ptr(ppc_context, index - 8);
++  const uint32_t stack_address =
++      get_arg_stack_ptr<uint64_t>(ppc_context, index - 8);
+   return xe::load_and_swap<uint64_t>(
+       ppc_context->TranslateVirtual(stack_address));
+ }
+@@ -149,8 +159,8 @@ class Param {
+     if (ordinal_ <= 7) {
+       *out_value = V(init.ppc_context->r[3 + ordinal_]);
+     } else {
+-      uint32_t stack_ptr =
+-          uint32_t(init.ppc_context->r[1]) + 0x54 + (ordinal_ - 8) * 8;
++      const uint32_t stack_ptr =
++          util::get_arg_stack_ptr<V>(init.ppc_context, ordinal_ - 8);  // fix 225
+       *out_value =
+           xe::load_and_swap<V>(init.ppc_context->TranslateVirtual(stack_ptr));
+     }
+@@ -158,14 +168,16 @@ class Param {
+ 
+   int ordinal_;
+ };
++// Fix 225 (canary 5fce020fa6): the first float argument is f1 (float_ordinal starts at 0); it
++// was read from f2.
+ template <>
+ inline void Param::LoadValue<float>(Param::Init& init, float* out_value) {
+   *out_value =
+-      static_cast<float>(init.ppc_context->f[1 + ++init.float_ordinal]);
++      static_cast<float>(init.ppc_context->f[1 + init.float_ordinal++]);
+ }
+ template <>
+ inline void Param::LoadValue<double>(Param::Init& init, double* out_value) {
+-  *out_value = init.ppc_context->f[1 + ++init.float_ordinal];
++  *out_value = init.ppc_context->f[1 + init.float_ordinal++];
+ }
+ template <typename T>
+ class ParamBase : public Param {
+@@ -346,7 +358,13 @@ class ResultBase : public Result {
+  public:
+   ResultBase(T value) : value_(value) {}
+   void Store(PPCContext* ppc_context) {
+-    ppc_context->r[3] = uint64_t(int32_t(value_));
++    // Fix 225 (canary 892064b92b): a qword_result_t export returns all 64 bits; every result
++    // was cut to its low 32 bits, sign-extended (KeQueryInterruptTime's high half was lost).
++    if constexpr (sizeof(T) == sizeof(uint64_t)) {
++      ppc_context->r[3] = uint64_t(value_);
++    } else {
++      ppc_context->r[3] = uint64_t(int32_t(value_));
++    }
+   }
+   ResultBase() = delete;
+   ResultBase& operator=(const ResultBase&) = delete;
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_audio_xma.cc b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_audio_xma.cc
+index e5aa6c8..f90050e 100644
+--- a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_audio_xma.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_audio_xma.cc
+@@ -376,17 +376,13 @@ dword_result_t XMADisableContext_entry(lpvoid_t context_ptr, dword_t wait) {
+ DECLARE_XBOXKRNL_EXPORT2(XMADisableContext, kAudio, kImplemented,
+                          kHighFrequency);
+ 
++// Fix 225 (canary 057f66e57d): wait only for the decoding in flight, on the context's lock, as
++// XMADisableContext does. The loop waited until both input buffers were invalidated, which
++// never happens to a disabled context's buffers, so the title hung here (4D5307D2, canary
++// issue #1367).
+ dword_result_t XMABlockWhileInUse_entry(lpvoid_t context_ptr) {
+-  do {
+-    XMA_CONTEXT_DATA context(context_ptr);
+-    if (!context.input_buffer_0_valid && !context.input_buffer_1_valid) {
+-      break;
+-    }
+-    if (!context.work_buffer_ptr) {
+-      break;
+-    }
+-    xe::threading::Sleep(std::chrono::milliseconds(1));
+-  } while (true);
++  kernel_state()->emulator()->audio_system()->xma_decoder()->BlockOnContext(
++      context_ptr, false);
+   return 0;
+ }
+ DECLARE_XBOXKRNL_EXPORT2(XMABlockWhileInUse, kAudio, kImplemented,
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_io.cc b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_io.cc
+index 4426e09..6a661f5 100644
+--- a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_io.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_io.cc
+@@ -546,14 +546,17 @@ dword_result_t NtRemoveIoCompletion_entry(
+   auto port =
+       kernel_state()->object_table()->LookupObject<XIOCompletion>(handle);
+   if (!port) {
+-    status = X_STATUS_INVALID_HANDLE;
++    // Fix 225 (canary 48d364e7fd): an invalid handle went on to wait on the null port.
++    return X_STATUS_INVALID_HANDLE;
+   }
+ 
+-  uint64_t timeout_ticks =
+-      timeout ? static_cast<uint32_t>(*timeout)
+-              : static_cast<uint64_t>(std::numeric_limits<int64_t>::min());
++  // Fix 225 (canary 48d364e7fd): the whole 64-bit timeout. It was cut to 32 bits, so a relative
++  // 50 ms (-500000) became 0xFFF85EE0, read as a positive count of ms: about 49 days. No
++  // timeout waits forever (it went through the same conversion).
++  uint64_t timeout_ticks = timeout ? static_cast<uint64_t>(*timeout) : 0;
+   XIOCompletion::IONotification notification;
+-  if (port->WaitForNotification(timeout_ticks, &notification)) {
++  if (port->WaitForNotification(timeout ? &timeout_ticks : nullptr,
++                                &notification)) {
+     if (key_context) {
+       *key_context = notification.key_context;
+     }
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_memory.cc b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_memory.cc
+index e70d3b1..d16b899 100644
+--- a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_memory.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_memory.cc
+@@ -18,6 +18,8 @@
+ #include "xenia/xbox.h"
+ #include "xenia/kernel/xthread.h"  // fix 61: the calling thread's handle
+ #include "xbox360ps5/title_memory_stats.hpp"  // fix 188: free pages without a wrap
++#include "xenia/kernel/xboxkrnl/xboxkrnl_threading.h"  // fix 225: xeKeGetCurrentProcessType
++#include "xbox360ps5/kernel_upstream_small.hpp"        // fix 225: encrypted memory regions
+ #if XE_PLATFORM_PS5
+ #include "xbox360ps5/hang_watch.hpp"  // fix 47: big and failed allocations
+ #endif
+@@ -400,30 +402,44 @@ dword_result_t NtQueryVirtualMemory_entry(
+ }
+ DECLARE_XBOXKRNL_EXPORT1(NtQueryVirtualMemory, kMemory, kImplemented);
+ 
+-dword_result_t NtAllocateEncryptedMemory_entry(dword_t unk, dword_t region_size,
+-                                               lpdword_t base_addr_ptr) {
+-  if (!region_size) {
++// Fix 225 (canary e8f4be2c86, ported by hand): NtAllocateEncryptedMemory allocates from the
++// title's region (0x8D000000, 48 MiB) or the system's (0x8C000000, 16 MiB) by its region type
++// (0: the calling process's type), and NtFreeEncryptedMemory takes the base by value. The free
++// read its second argument as a pointer to a page index, so the first free released whatever
++// that computed address was (or crashed); a title that frees encrypted memory now frees it.
++#ifndef X_STATUS_FREE_VM_NOT_AT_BASE
++#define X_STATUS_FREE_VM_NOT_AT_BASE ((X_STATUS)0xC000009FL)
++#endif
++
++dword_result_t NtAllocateEncryptedMemory_entry(dword_t region_type,
++                                               dword_t region_size,
++                                               lpdword_t base_addr_ptr,
++                                               const ppc_context_t& context) {
++  if (region_type > X_PROCTYPE_SYSTEM) {
+     return X_STATUS_INVALID_PARAMETER;
+   }
+ 
++  const auto& region = xbox360ps5::kernel_small::EncryptedRegionFor(
++      region_type, xeKeGetCurrentProcessType(context));
++
++  auto heap = kernel_memory()->LookupHeap(region.base);
+   const uint32_t region_size_adjusted =
+-      xe::round_up(region_size, 64 * 1024, true);
++      xe::round_up(uint32_t(region_size), heap->page_size(), false);
+ 
+-  if (region_size_adjusted > 16 * 1024 * 1024) {
++  if (!region_size_adjusted || region_size_adjusted > region.size) {
+     return X_STATUS_INVALID_PARAMETER;
+   }
+ 
+   uint32_t out_address = 0;
+-  auto heap = kernel_memory()->LookupHeap(0x8C000000);
+-  const bool result =
+-      heap->AllocRange(0x8C000000, 0x8FFFFFFF, region_size_adjusted, 64 * 1024,
+-                       MemoryAllocationFlag::kMemoryAllocationCommit,
+-                       MemoryProtectFlag::kMemoryProtectRead |
+-                           MemoryProtectFlag::kMemoryProtectWrite,
+-                       false, &out_address);
++  const bool result = heap->AllocRange(
++      region.base, region.base + region.size - 1, region_size_adjusted,
++      heap->page_size(), MemoryAllocationFlag::kMemoryAllocationCommit,
++      MemoryProtectFlag::kMemoryProtectRead |
++          MemoryProtectFlag::kMemoryProtectWrite,
++      false, &out_address);
+ 
+   if (!result) {
+-    return X_STATUS_UNSUCCESSFUL;
++    return X_STATUS_NO_MEMORY;
+   }
+ 
+   XELOGD("NtAllocateEncryptedMemory = {:08X}", out_address);
+@@ -433,22 +449,37 @@ dword_result_t NtAllocateEncryptedMemory_entry(dword_t unk, dword_t region_size,
+ DECLARE_XBOXKRNL_EXPORT1(NtAllocateEncryptedMemory, kMemory, kImplemented);
+ 
+ dword_result_t NtFreeEncryptedMemory_entry(dword_t region_type,
+-                                           lpdword_t base_address_ptr) {
+-  if (!base_address_ptr) {
++                                           dword_t base_address,
++                                           const ppc_context_t& context) {
++  if (region_type > X_PROCTYPE_SYSTEM) {
+     return X_STATUS_INVALID_PARAMETER;
+   }
+ 
+-  auto heap = kernel_state()->memory()->LookupHeap(0x80000000);
+-  const uint32_t encrypt_address =
+-      heap->heap_base() + heap->page_size() * (*base_address_ptr);
++  const auto& region = xbox360ps5::kernel_small::EncryptedRegionFor(
++      region_type, xeKeGetCurrentProcessType(context));
+ 
+-  auto encrypt_heap = kernel_state()->memory()->LookupHeap(encrypt_address);
++  if (!region.Contains(base_address)) {
++    return X_STATUS_INVALID_PARAMETER;
++  }
++
++  auto heap = kernel_memory()->LookupHeap(region.base);
+ 
+-  if (encrypt_heap->heap_type() != HeapType::kGuestXex) {
++  // The page the address rounds up to has to start an allocation.
++  const uint32_t page_address =
++      xe::round_up(uint32_t(base_address), heap->page_size());
++  HeapAllocationInfo info;
++
++  if (!region.Contains(page_address) ||
++      !heap->QueryRegionInfo(page_address, &info) || !info.state ||
++      info.allocation_base != page_address) {
+     return X_STATUS_INVALID_PARAMETER;
+   }
+ 
+-  kernel_state()->memory()->SystemHeapFree(encrypt_address);
++  if (base_address != page_address) {
++    return X_STATUS_FREE_VM_NOT_AT_BASE;
++  }
++
++  heap->Release(page_address);
+ 
+   return X_STATUS_SUCCESS;
+ }
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc
+index 1dea408..90ff556 100644
+--- a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc
+@@ -24,6 +24,7 @@
+ #include "xenia/kernel/xtimer.h"
+ #include "xenia/xbox.h"
+ #include "xbox360ps5/hang_watch.hpp"  // fix 61: stack switches
++#include "xbox360ps5/kernel_upstream_small.hpp"  // fix 225
+ 
+ namespace xe {
+ namespace kernel {
+@@ -244,17 +245,18 @@ dword_result_t NtResumeThread_entry(dword_t handle,
+ }
+ DECLARE_XBOXKRNL_EXPORT1(NtResumeThread, kThreading, kImplemented);
+ 
++// Fix 225 (canary 4b544a5594): KeResumeThread returns the thread's previous suspend count, as
++// on the console. It returned a status, so a caller always saw 0 (or 0xC0000008). The count
++// itself never drops below 0 (fix 151); a thread that was not suspended gives 0.
+ dword_result_t KeResumeThread_entry(pointer_t<X_KTHREAD> thread_ptr) {
+-  X_STATUS result = X_STATUS_SUCCESS;
++  uint32_t previous_suspend_count = 0;
+   auto thread = XObject::GetNativeObject<XThread>(kernel_state(), thread_ptr,
+                                                   ThreadObject);
+   if (thread) {
+-    result = thread->Resume();
+-  } else {
+-    result = X_STATUS_INVALID_HANDLE;
++    thread->Resume(&previous_suspend_count);
+   }
+ 
+-  return result;
++  return previous_suspend_count;
+ }
+ DECLARE_XBOXKRNL_EXPORT1(KeResumeThread, kThreading, kImplemented);
+ 
+@@ -2037,35 +2039,27 @@ void ExReleaseReadWriteLock_entry(pointer_t<X_ERWLOCK> lock_ptr,
+                                   const ppc_context_t& ppc_context) {
+   auto old_irql = xeKeKfAcquireSpinLock(ppc_context, &lock_ptr->spin_lock);
+ 
+-  int32_t lock_count = --lock_ptr->lock_count;
+-
+-  if (lock_count < 0) {
+-    lock_ptr->readers_entry_count = 0;
+-    xeKeKfReleaseSpinLock(ppc_context, &lock_ptr->spin_lock, old_irql);
+-    return;
+-  }
+-
+-  if (!lock_ptr->readers_entry_count) {
+-    auto readers_waiting_count = lock_ptr->readers_waiting_count;
+-    if (readers_waiting_count) {
+-      lock_ptr->readers_waiting_count = 0;
+-      lock_ptr->readers_entry_count = readers_waiting_count;
+-      xeKeKfReleaseSpinLock(ppc_context, &lock_ptr->spin_lock, old_irql);
+-      xeKeReleaseSemaphore(&lock_ptr->reader_semaphore, 1,
+-                           readers_waiting_count, 0);
+-      return;
+-    }
+-  }
+-
+-  auto readers_entry_count = --lock_ptr->readers_entry_count;
+-  if (readers_entry_count) {
+-    xeKeKfReleaseSpinLock(ppc_context, &lock_ptr->spin_lock, old_irql);
+-    return;
+-  }
+-
+-  lock_ptr->writers_waiting_count--;
++  // Fix 225 (canary e1d024bac1): an exclusive owner's release with no waiting reader now wakes
++  // the waiting writer. It fell through to --readers_entry_count (0 -> 0xFFFFFFFF) and
++  // returned, so the writer waited forever (xbox360ps5/kernel_upstream_small.hpp).
++  namespace ks = xbox360ps5::kernel_small;
++  uint32_t readers_to_wake = 0;
++  const ks::RwLockRelease release =
++      ks::ReleaseReadWriteLock(*static_cast<X_ERWLOCK*>(lock_ptr),
++                               &readers_to_wake);
+   xeKeKfReleaseSpinLock(ppc_context, &lock_ptr->spin_lock, old_irql);
+-  xeKeSetEvent(&lock_ptr->writer_event, 1, 0);
++  switch (release) {
++    case ks::RwLockRelease::kWakeReaders:
++      xeKeReleaseSemaphore(&lock_ptr->reader_semaphore, 1, readers_to_wake,
++                           0);
++      break;
++    case ks::RwLockRelease::kWakeWriter:
++      xeKeSetEvent(&lock_ptr->writer_event, 1, 0);
++      break;
++    case ks::RwLockRelease::kNoWaiters:
++    case ks::RwLockRelease::kStillShared:
++      break;
++  }
+ }
+ DECLARE_XBOXKRNL_EXPORT1(ExReleaseReadWriteLock, kThreading, kImplemented);
+ 
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xiocompletion.cc b/.deps/xenia-canary/src/xenia/kernel/xiocompletion.cc
+index 9f0411b..c249ca4 100644
+--- a/.deps/xenia-canary/src/xenia/kernel/xiocompletion.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xiocompletion.cc
+@@ -27,9 +27,11 @@ void XIOCompletion::QueueNotification(IONotification& notification) {
+   notification_semaphore_->Release(1, nullptr);
+ }
+ 
+-bool XIOCompletion::WaitForNotification(uint64_t wait_ticks,
++// Fix 225 (canary 48d364e7fd): a null timeout waits forever.
++bool XIOCompletion::WaitForNotification(const uint64_t* timeout,
+                                         IONotification* notify) {
+-  auto ms = std::chrono::milliseconds(TimeoutTicksToMs(wait_ticks));
++  auto ms = timeout ? std::chrono::milliseconds(TimeoutTicksToMs(*timeout))
++                    : std::chrono::milliseconds::max();
+   auto res = threading::Wait(notification_semaphore_.get(), false, ms);
+   if (res == threading::WaitResult::kSuccess) {
+     std::unique_lock<std::mutex> lock(notification_lock_);
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xiocompletion.h b/.deps/xenia-canary/src/xenia/kernel/xiocompletion.h
+index 8a5a5ec..4f9fa27 100644
+--- a/.deps/xenia-canary/src/xenia/kernel/xiocompletion.h
++++ b/.deps/xenia-canary/src/xenia/kernel/xiocompletion.h
+@@ -35,8 +35,9 @@ class XIOCompletion : public XObject {
+ 
+   void QueueNotification(IONotification& notification);
+ 
+-  // Returns true if the wait ended because a notification was received.
+-  bool WaitForNotification(uint64_t wait_ticks, IONotification* notify);
++  // Returns true if the wait ended because a notification was received. A null
++  // timeout waits forever (fix 225, canary 48d364e7fd).
++  bool WaitForNotification(const uint64_t* timeout, IONotification* notify);
+ 
+  private:
+   static constexpr uint32_t kMaxNotifications = 1024;
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xthread.cc b/.deps/xenia-canary/src/xenia/kernel/xthread.cc
+index af8f9c6..69e2fb1 100644
+--- a/.deps/xenia-canary/src/xenia/kernel/xthread.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xthread.cc
+@@ -32,6 +32,7 @@
+ #include "xenia/kernel/xmutant.h"  // fix 24: mutants a thread still owns as it ends
+ #include "xenia/kernel/user_module.h"
+ #include "xenia/kernel/xboxkrnl/xboxkrnl_threading.h"
++#include "xbox360ps5/kernel_upstream_small.hpp"  // fix 225: AbsoluteDelayMs
+ 
+ DEFINE_bool(ignore_thread_priorities, false,
+             "Ignores game-specified thread priorities.", "Kernel");
+@@ -1285,10 +1286,10 @@ X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable,
+   int64_t timeout_ticks = interval;
+   uint32_t timeout_ms;
+   if (timeout_ticks > 0) {
+-    // Absolute time, based on January 1, 1601.
+-    // TODO(benvanik): convert time to relative time.
+-    assert_always();
+-    timeout_ms = 0;
++    // Absolute time, based on January 1, 1601. Fix 225 (canary 391816907b): wait for the time
++    // left until then; a time that has passed returns at once. It asserted and waited 0 ms.
++    timeout_ms = xbox360ps5::kernel_small::AbsoluteDelayMs(
++        static_cast<uint64_t>(timeout_ticks), Clock::QueryGuestSystemTime());
+   } else if (timeout_ticks < 0) {
+     // Relative time.
+     timeout_ms = uint32_t(-timeout_ticks / 10000);  // Ticks -> MS
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xthread.h b/.deps/xenia-canary/src/xenia/kernel/xthread.h
+index 0708a24..8b65215 100644
+--- a/.deps/xenia-canary/src/xenia/kernel/xthread.h
++++ b/.deps/xenia-canary/src/xenia/kernel/xthread.h
+@@ -94,7 +94,7 @@ struct XAPC {
+   // KAPC is 0x28(40) bytes? (what's passed to ExAllocatePoolWithTag)
+   // This is 4b shorter than NT - looks like the reserved dword at +4 is gone.
+   // NOTE: stored in guest memory.
+-  uint16_t type;                     // +0
++  xe::be<uint16_t> type;             // +0 (fix 225, canary b666d9c7fb: big-endian)
+   uint8_t apc_mode;                  // +2
+   uint8_t enqueued;                  // +3
+   xe::be<uint32_t> thread_ptr;       // +4
+@@ -303,7 +303,7 @@ struct X_KTHREAD {
+   uint8_t wait_reason;                            // 0xA7
+   TypedGuestPointer<X_KWAIT_BLOCK> wait_blocks;   // 0xA8
+   uint8_t unk_AC[4];                              // 0xAC
+-  int32_t apc_disable_count;                      // 0xB0
++  xe::be<int32_t> apc_disable_count;              // 0xB0 (fix 225, canary 802341310d)
+   xe::be<int32_t> quantum;                        // 0xB4
+   uint8_t saturation_increment;                   // 0xB8
+   uint8_t base_priority;                          // 0xB9
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xtimer.cc b/.deps/xenia-canary/src/xenia/kernel/xtimer.cc
+index a024208..d7c94c2 100644
+--- a/.deps/xenia-canary/src/xenia/kernel/xtimer.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xtimer.cc
+@@ -9,6 +9,8 @@
+ 
+ #include "xenia/kernel/xtimer.h"
+ 
++#include <algorithm>  // fix 225: std::max
++
+ #include "xenia/base/logging.h"
+ #include "xenia/kernel/kernel_state.h"  // fix 97: QueueApcFromHost
+ #include "xenia/kernel/xthread.h"
+@@ -34,8 +36,10 @@ xe::chrono::WinSystemClock::time_point GuestDueTime(int64_t due_time) {
+     auto after = xe::chrono::hundrednanoseconds(-due_time);
+     return date::clock_cast<WinSystemClock>(XSystemClock::now() + after);
+   }
+-  return date::clock_cast<WinSystemClock>(
+-      XSystemClock::from_file_time(due_time));
++  // Fix 225 (canary 3cd22b4f4a): an absolute due time that has passed (0, or long ago) is due
++  // now, so the timer fires at once instead of from a time point centuries back.
++  const auto due = XSystemClock::from_file_time(due_time);
++  return date::clock_cast<WinSystemClock>(std::max(due, XSystemClock::now()));
+ }
+ }  // namespace
+ 
