@@ -206,7 +206,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .deps/references/PS5_Vulkan/.deps/native
-          key: radv-native-${{ env.PS5_VULKAN_REV }}-${{ env.PS5_MESA_REV }}-${{ env.PS5_PAYLOAD_SDK_REV }}-${{ hashFiles('tools/build-radv-platform.sh') }}
+          key: radv-native-${{ env.PS5_VULKAN_REV }}-${{ env.PS5_MESA_REV }}-${{ env.PS5_PAYLOAD_SDK_REV }}-${{ hashFiles('tools/build-radv-platform.sh', 'tools/repin-radv-recipe.sh') }}
 
       - name: Install build dependencies (compile only)
         if: steps.radv.outputs.cache-hit == 'true'
