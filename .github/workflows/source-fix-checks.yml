@@ -119,6 +119,8 @@ on:
       - 'tools/check-kinect-camera-picture.cpp'
       - 'tools/check-file-sector.cpp'
       - 'tools/check-kinect-camera-picture.mjs'
+      - 'tools/check-camera-picture-smooth.cpp'
+      - 'tools/check-camera-picture-smooth.mjs'
       - 'tools/check-avatar-skeleton.cpp'
       - 'tools/source-1.0.2/fixtures/kinect-1.0.2/**'
       - 'tools/check-suspend-trace.cpp'

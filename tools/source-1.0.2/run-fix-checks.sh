@@ -159,6 +159,7 @@ checks=(
   check-swap-pacing.cpp            # fix 116
   check-nui-hud-check.cpp          # fix 118
   check-kinect-camera-picture.cpp  # fix 119
+  check-camera-picture-smooth.cpp  # fix 214
   check-dynamic-constants.cpp      # fix 120
   check-file-sector.cpp            # fix 121
   check-content-checked.cpp        # fixes 125 and 216
@@ -409,6 +410,7 @@ declare -A fix_of=(
   [check-guide-counter.cpp]=115d
   [check-guide-measure.cpp]=115e
   [check-kinect-camera-picture.cpp]=119
+  [check-camera-picture-smooth.cpp]=214
   [check-dynamic-constants.cpp]=120
   [check-file-sector.cpp]=121
   [check-content-checked.cpp]=125  # fix 216 too, detected by its header when left out
@@ -914,6 +916,16 @@ elif node "$repo/tools/check-kinect-camera-picture.mjs" "$tree"; then
   echo "pass check-kinect-camera-picture.mjs"
 else
   echo "FAIL check-kinect-camera-picture.mjs"
+  status=1
+fi
+# Fix 214: the phone page's pictures drawn and encoded one at a time, every wait bounded, with node.
+echo "=== check-camera-picture-smooth.mjs"
+if [[ " $skipped_fixes " == *" 214 "* ]]; then
+  echo "skip check-camera-picture-smooth.mjs (fix 214 left out of this build)"
+elif node "$repo/tools/check-camera-picture-smooth.mjs" "$tree"; then
+  echo "pass check-camera-picture-smooth.mjs"
+else
+  echo "FAIL check-camera-picture-smooth.mjs"
   status=1
 fi
 # Fix 169: the phone page's steadier pose frames and its tolerance of one failed request, with node.
