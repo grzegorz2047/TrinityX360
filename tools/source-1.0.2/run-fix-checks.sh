@@ -267,6 +267,7 @@ checks=(
   check-picture-features.cpp       # fix 213
   check-swapchain-pipeline-reuse.cpp  # fix 218
   check-web-upload.cpp             # fix 212
+  check-scan-timing-diag.cpp       # fix 229 (TEST ONLY)
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -508,6 +509,7 @@ declare -A fix_of=(
   [check-picture-features.cpp]=213
   [check-swapchain-pipeline-reuse.cpp]=218
   [check-web-upload.cpp]=212
+  [check-scan-timing-diag.cpp]=229
 )
 skipped_fixes=$("$python" -I -c 'import json, sys, os
 report = json.load(open(sys.argv[1], encoding="utf-8"))

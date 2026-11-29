@@ -1,0 +1,575 @@
+TEST ONLY - fix 229 (scan-timing-diag): a diagnostic for one test image, never for a candidate,
+the 1.0.8 line or a release. It lives only on test/scan-timing-229 (label 1.0.8-work-scan229);
+tools/check-scan-timing-diag.cpp fails when the tree's VERSION is a candidate or release label.
+
+Why: on 1.0.8-work-pr-combo the launcher's library scan (boot.log 'library scan' to 'library
+scanned') takes about 2.4 s against about 0.75 s on the 1.0.8 line images. This writes
+'BOOT timing: scan229 #N <stage> at +T ms (<stage ms>; <counts>)' lines to boot.log for every
+Launcher::Scan() (the game folders one by one, folder reads, is-folder checks, ISO roots, STFS
+headers, title ID reads, the library cache, cover reads/decodes/textures with the slowest cover,
+the disc drive, recent list, play time (fix 206), disc sets, copies, favorites (fix 207), the
+sort, groups, filter, selection, library signature, DLC folders, web page requests during the
+scan), and 'BOOT timing: scan229 ...' lines in main() for the web page server's start, the steps
+between 'presenter ready' and 'library scan' (sounds, web state, profiles, hooks, loader data,
+the first scan) and the library's first painted frames. It changes no behaviour. It applies with
+and without fixes 206 and 207 (their parts are under __has_include).
+
+diff --git a/include/xbox360ps5/scan_timing.hpp b/include/xbox360ps5/scan_timing.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/scan_timing.hpp
+@@ -0,0 +1,171 @@
++#pragma once
++// Fix 229 (TEST ONLY: a diagnostic for one test image; never in a candidate or a release).
++// Where a library scan's time goes. Each Launcher::Scan() writes lines to boot.log of the form
++//   BOOT timing: scan229 #<scan> <stage> at +<ms since main> ms (<ms of the stage> ms; <counts>)
++// on the clock of fix 93c's BootTiming lines (main() starts BootMs() right after
++// BootTiming("main entered")), so they sort in with "library scan" and "library scanned".
++// Scan runs on the UI thread only; the sums are not shared with other threads.
++#include <chrono>
++#include <cstddef>
++#include <cstdio>
++#include <filesystem>
++#include <string>
++#include <system_error>
++
++namespace xbox360ps5 {
++void StageBlock(const char* const* lines, size_t count, bool sync);  // crash_report.hpp
++namespace scan229 {
++using Clock = std::chrono::steady_clock;
++
++// Milliseconds since the first call (main() makes it next to BootTiming("main entered")).
++inline long long BootMs() {
++  static const auto start = Clock::now();
++  return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
++}
++inline double MsSince(Clock::time_point from) {
++  return std::chrono::duration<double, std::milli>(Clock::now() - from).count();
++}
++inline std::string Ms(double ms) {
++  char text[32];
++  std::snprintf(text, sizeof(text), "%.1f ms", ms);
++  return text;
++}
++
++// The sums of one scan's repeated steps.
++struct Sums {
++  unsigned directories = 0;  // folders read below the game folders
++  size_t entries = 0;        // their entries
++  double list_ms = 0;        // reading the folders (directory_iterator)
++  double stat_ms = 0;        // the entries' is-folder checks
++  unsigned disc_groups = 0;  // fix 89: InspectExtractedDiscGroup calls
++  double disc_group_ms = 0;
++  unsigned iso_roots = 0;    // fix 112e: ReadDiscRoot (an ISO's root folder, a header read)
++  double iso_root_ms = 0;
++  unsigned packages = 0, package_games = 0;  // ReadPackage (STFS/GOD headers) and the games among them
++  double package_ms = 0;
++  unsigned added = 0;  // games handed to add(), duplicates included
++  double add_ms = 0;   // add() in all, the cover lookups included
++  unsigned cache_hits = 0;  // library/<key>.txt with a name (the first launch's)
++  double cache_ms = 0;
++  unsigned id_reads = 0;  // ReadXexTitleId / ReadIsoTitleId
++  double id_ms = 0;
++  unsigned covers = 0;  // games that got a cover
++  double cover_ms = 0;  // the cover lookups: file reads, decodes and textures
++  unsigned decodes = 0, failed = 0;  // LoadCover with bytes; of them without a texture
++  double decode_ms = 0, texture_ms = 0, slowest_ms = 0;
++  std::string slowest;  // the slowest cover: its game, bytes, picture size and times
++  std::string game;     // the game add() looks at now
++  unsigned group_headers = 0;  // fix 89: ReadGameXexHeader for the disc sets
++  double group_header_ms = 0;
++};
++inline Sums& Now() {
++  static Sums sums;
++  return sums;
++}
++inline unsigned& Count() {
++  static unsigned count = 0;
++  return count;
++}
++
++// Adds the time of a scope to a sum.
++struct Timer {
++  double& sink;
++  Clock::time_point start = Clock::now();
++  explicit Timer(double& to) : sink(to) {}
++  ~Timer() { sink += MsSince(start); }
++  Timer(const Timer&) = delete;
++  Timer& operator=(const Timer&) = delete;
++};
++// A Timer that counts one call and can end before its scope does (Stop; a second Stop or the
++// destructor adds nothing more).
++class Span {
++ public:
++  Span(double& ms, unsigned& count) : ms_(&ms) { ++count; }
++  ~Span() { Stop(); }
++  void Stop() {
++    if (!ms_) return;
++    *ms_ += MsSince(start_);
++    ms_ = nullptr;
++  }
++  Span(const Span&) = delete;
++  Span& operator=(const Span&) = delete;
++
++ private:
++  double* ms_;
++  Clock::time_point start_ = Clock::now();
++};
++
++// One LoadCover with bytes: the decode (and halving) and the texture's creation.
++inline void NoteCover(Sums& sums, double decode_ms, double texture_ms, size_t bytes, int width, int height, bool made) {
++  ++sums.decodes;
++  if (!made) ++sums.failed;
++  sums.decode_ms += decode_ms;
++  sums.texture_ms += texture_ms;
++  if (decode_ms + texture_ms > sums.slowest_ms || sums.slowest.empty()) {
++    sums.slowest_ms = decode_ms + texture_ms;
++    char text[128];
++    std::snprintf(text, sizeof(text), " (%zu B, %dx%d, decode %.1f ms, texture %.1f ms%s)", bytes, width, height,
++                  decode_ms, texture_ms, made ? "" : ", no texture");
++    sums.slowest = (sums.game.empty() ? std::string("?") : sums.game) + text;
++  }
++}
++
++inline std::string FileSize(const std::filesystem::path& file) {
++  std::error_code error;
++  const auto bytes = std::filesystem::file_size(file, error);
++  return error ? std::string("none") : std::to_string(bytes) + " B";
++}
++
++// "BOOT timing: scan229 #<scan> <stage> at +<at> ms (<ms>; <detail>)"
++inline std::string StageLine(unsigned scan, const std::string& stage, long long at_ms, double ms,
++                             const std::string& detail) {
++  return "BOOT timing: scan229 #" + std::to_string(scan) + " " + stage + " at +" + std::to_string(at_ms) + " ms (" +
++         Ms(ms) + (detail.empty() ? std::string() : "; " + detail) + ")";
++}
++
++// What the folders read between two snapshots cost and found.
++inline std::string FolderDetail(const Sums& a, const Sums& b) {
++  char text[512];
++  std::snprintf(text, sizeof(text),
++                "%u folders, %zu entries (read %.1f ms, is-folder checks %.1f ms), %u games (add %.1f ms), "
++                "%u ISO roots read (%.1f ms), %u packages read (%.1f ms, %u games), %u title IDs from headers "
++                "(%.1f ms), covers %u (%.1f ms; decode %.1f ms, textures %.1f ms)",
++                b.directories - a.directories, b.entries - a.entries, b.list_ms - a.list_ms, b.stat_ms - a.stat_ms,
++                b.added - a.added, b.add_ms - a.add_ms, b.iso_roots - a.iso_roots, b.iso_root_ms - a.iso_root_ms,
++                b.packages - a.packages, b.package_ms - a.package_ms, b.package_games - a.package_games,
++                b.id_reads - a.id_reads, b.id_ms - a.id_ms, b.covers - a.covers, b.cover_ms - a.cover_ms,
++                b.decode_ms - a.decode_ms, b.texture_ms - a.texture_ms);
++  return text;
++}
++
++// The whole scan's sums.
++inline std::string TotalsDetail(const Sums& s) {
++  char text[512];
++  std::snprintf(text, sizeof(text),
++                "%u games added; disc groups checked %u (%.1f ms); names from the library cache %u (%.1f ms); "
++                "covers found %u, %u decoded (%u without a texture), decode %.1f ms, textures %.1f ms, "
++                "lookups and reads %.1f ms",
++                s.added, s.disc_groups, s.disc_group_ms, s.cache_hits, s.cache_ms, s.covers, s.decodes, s.failed,
++                s.decode_ms, s.texture_ms, s.cover_ms - s.decode_ms - s.texture_ms);
++  return std::string(text) + (s.slowest.empty() ? std::string() : "; slowest cover " + s.slowest);
++}
++
++// One scan's stages: each Mark writes the time since the previous one (or since the start).
++class Stages {
++ public:
++  explicit Stages(unsigned scan) : scan_(scan) {}
++  void Mark(const std::string& stage, const std::string& detail = std::string()) {
++    const std::string line = StageLine(scan_, stage, BootMs(), MsSince(last_), detail);
++    const char* const lines[] = {line.c_str()};
++    StageBlock(lines, 1, false);
++    last_ = Clock::now();  // the line's own write is not counted in the next stage
++  }
++  double TotalMs() const { return MsSince(start_); }
++  unsigned scan() const { return scan_; }
++
++ private:
++  unsigned scan_;
++  Clock::time_point start_ = Clock::now(), last_ = start_;
++};
++}  // namespace scan229
++}  // namespace xbox360ps5
+diff --git a/src/launcher.cpp b/src/launcher.cpp
+--- a/src/launcher.cpp
++++ b/src/launcher.cpp
+@@ -122,2 +122,3 @@ extern "C" int sceSystemServiceParamGetInt(int parameter_id, int* value);
+ #include "xbox360ps5/game_info.hpp"
++#include "xbox360ps5/scan_timing.hpp"  // fix 229 (TEST ONLY): the library scan's stages in boot.log
+ #include "xbox360ps5/tab_bar.hpp"  // fix 109d: the tab bar shared with the in-game guide (fix 115c)
+@@ -1182,7 +1183,15 @@ Launcher::Fonts Launcher::LoadFonts(ImGuiIO& io) {
+ 
++// Fix 229 (TEST ONLY): the settings page's answered requests (web_settings.cpp), for the scan's lines.
++unsigned WebSettingsRequestCount();
++
+ int Launcher::LoadCover(const std::vector<uint8_t>& bytes) {
+   if (!drawer_ || bytes.empty()) return -1;
++  const auto decode_start229 = scan229::Clock::now();  // fix 229
+   int width = 0, height = 0, channels = 0;
+   stbi_uc* pixels = stbi_load_from_memory(bytes.data(), int(bytes.size()), &width, &height, &channels, 4);
+-  if (!pixels) return -1;
++  if (!pixels) {
++    scan229::NoteCover(scan229::Now(), scan229::MsSince(decode_start229), 0.0, bytes.size(), 0, 0, false);  // fix 229
++    return -1;
++  }
++  const int source_width229 = width, source_height229 = height;  // fix 229
+   std::vector<uint8_t> image(pixels, pixels + size_t(width) * height * 4);
+@@ -1211,4 +1220,8 @@ int Launcher::LoadCover(const std::vector<uint8_t>& bytes) {
+   }
++  const double decoded229 = scan229::MsSince(decode_start229);  // fix 229
++  const auto texture_start229 = scan229::Clock::now();
+   auto texture = drawer_->CreateTexture(uint32_t(width), uint32_t(height),
+                                         xe::ui::ImmediateTextureFilter::kLinear, false, image.data());
++  scan229::NoteCover(scan229::Now(), decoded229, scan229::MsSince(texture_start229), bytes.size(), source_width229,
++                     source_height229, bool(texture));  // fix 229
+   if (!texture) return -1;
+@@ -1366,3 +1379,20 @@ static void ImportContentFolder() {
+ void Launcher::Scan() {
++  // Fix 229 (TEST ONLY): this scan's stages in boot.log (scan_timing.hpp).
++  scan229::Now() = scan229::Sums{};
++  scan229::Stages stages229(++scan229::Count());
++  const unsigned web_requests229 = WebSettingsRequestCount();
++  {
++    std::string detail = std::to_string(games_.size()) + " games and " + std::to_string(textures_.size()) +
++                         " covers before; web page requests so far " + std::to_string(web_requests229);
++    for (const char* name : {"recent.txt", "play-stats.txt", "favorites.txt", "kinect-cache.txt"})
++      detail += std::string(", ") + name + " " + scan229::FileSize(UserData() / name);
++#if __has_include("xbox360ps5/favorites.hpp")
++    detail += KinectCheckRunning() ? ", a Requires Kinect check is running" : ", no Requires Kinect check running";
++#else
++    detail += ", no fix 207 in this build";
++#endif
++    stages229.Mark("begin", detail);
++  }
+   ImportContentFolder();
++  stages229.Mark("content folder imported");  // fix 229
+   // The game that is selected stays selected when the list is rebuilt. It is
+@@ -1372,4 +1402,7 @@ void Launcher::Scan() {
+   games_.clear();
++  stages229.Mark("old list cleared");  // fix 229
++  const size_t textures229 = textures_.size();
+   textures_.clear();
+   arts_.clear();
++  stages229.Mark("old covers freed", std::to_string(textures229) + " textures");  // fix 229
+   std::set<std::string> seen_games, seen_roots;
+@@ -1380,2 +1413,4 @@ void Launcher::Scan() {
+   const auto add = [&](GameEntry game, const std::vector<uint8_t>& embedded_cover) {
++    scan229::Timer add_timer229(scan229::Now().add_ms);  // fix 229
++    ++scan229::Now().added;
+     // All scan paths are absolute. Keep the complete lexical path as the
+@@ -1391,2 +1426,3 @@ void Launcher::Scan() {
+     const fs::path cache = kStorage / "library" / CacheKey(game.path.string());
++    const auto cache_start229 = scan229::Clock::now();  // fix 229
+     std::ifstream info(cache.string() + ".txt");
+@@ -1396,5 +1432,10 @@ void Launcher::Scan() {
+     if (std::getline(info, hash) && !hash.empty()) game.hash = std::strtoull(hash.c_str(), nullptr, 16);
++    scan229::Now().cache_ms += scan229::MsSince(cache_start229);  // fix 229
++    if (!title.empty()) ++scan229::Now().cache_hits;
+     // Before the first launch the id comes from the game's own header.
+-    if (game.title_id.empty() || game.title_id == "00000000")
++    if (game.title_id.empty() || game.title_id == "00000000") {
++      scan229::Timer id_timer229(scan229::Now().id_ms);  // fix 229
++      ++scan229::Now().id_reads;
+       game.title_id = game.kind == "XEX" ? ReadXexTitleId(game.path) : game.kind == "ISO" ? ReadIsoTitleId(game.path) : game.title_id;
++    }
+     // Grouped entries retain the original Disc 1 path/cache identity.
+@@ -1403,2 +1444,4 @@ void Launcher::Scan() {
+       game.name = fs::path(game.folder).filename().string();
++      scan229::Timer id_timer229(scan229::Now().id_ms);  // fix 229
++      ++scan229::Now().id_reads;
+       game.title_id = ReadXexTitleId(game.path);  // Do not inherit a stale cached ID.
+@@ -1413,2 +1456,4 @@ void Launcher::Scan() {
+     // game's cached icon, or the thumbnail inside a package.
++    const auto cover_start229 = scan229::Clock::now();  // fix 229
++    scan229::Now().game = game.path.string();
+     std::vector<uint8_t> bytes;
+@@ -1432,2 +1477,4 @@ void Launcher::Scan() {
+     if (game.cover < 0) game.cover = LoadCover(embedded_cover);
++    scan229::Now().cover_ms += scan229::MsSince(cover_start229);  // fix 229
++    if (game.cover >= 0) ++scan229::Now().covers;
+     games_.push_back(std::move(game));
+@@ -1438,3 +1485,8 @@ void Launcher::Scan() {
+     std::vector<fs::directory_entry> entries;
++    scan229::Sums& s229 = scan229::Now();  // fix 229
++    const auto list_start229 = scan229::Clock::now();
+     for (fs::directory_iterator at(directory, error), end; !error && at != end; at.increment(error)) entries.push_back(*at);
++    s229.list_ms += scan229::MsSince(list_start229);  // fix 229
++    ++s229.directories;
++    s229.entries += entries.size();
+     XELOGI("LAUNCHER directory {} entries {} error {}", directory.string(), entries.size(), error.value());
+@@ -1456,3 +1508,6 @@ void Launcher::Scan() {
+     std::string disc_error;
+-    if (const auto group = multidisc::InspectExtractedDiscGroup(directory, disc_error)) {
++    scan229::Span group_span229(s229.disc_group_ms, s229.disc_groups);  // fix 229
++    auto group229 = multidisc::InspectExtractedDiscGroup(directory, disc_error);
++    group_span229.Stop();
++    if (const auto group = std::move(group229)) {
+       // Fix 89: each disc of the checked set is listed (named after the set's folder, Disc 1's
+@@ -1468,3 +1523,6 @@ void Launcher::Scan() {
+       const std::string extension = Lower(path.extension().string());
+-      if (entry.is_directory(error)) {
++      const auto stat_start229 = scan229::Clock::now();  // fix 229
++      const bool directory229 = entry.is_directory(error);
++      s229.stat_ms += scan229::MsSince(stat_start229);
++      if (directory229) {
+         // A package's data folder sits beside its header file.
+@@ -1472,2 +1530,3 @@ void Launcher::Scan() {
+       } else if (extension == ".iso") {
++        scan229::Span iso229(s229.iso_root_ms, s229.iso_roots);
+         // Fix 112e: an original Xbox game (default.xbe at the disc's root, no default.xex) is left out.
+@@ -1477,3 +1536,4 @@ void Launcher::Scan() {
+         }
+-        GameEntry game{path.stem().string(), path, "ISO", directory.string()};
++        iso229.Stop();
++        GameEntry game{path.stem().string(), path, "ISO", directory.string()};  // fix 229: its root read timed above
+         game.size = SizeText(entry.file_size(error));
+@@ -1483,2 +1543,3 @@ void Launcher::Scan() {
+         Package package;
++        scan229::Span package229(s229.package_ms, s229.packages);  // fix 229: until its header is read
+         // Fix 112d: a title update's, DLC's or other non-game content type folder is not read.
+@@ -1486,2 +1547,4 @@ void Launcher::Scan() {
+         if (!ReadPackage(path, package) || !package.game) continue;
++        package229.Stop();  // fix 229
++        ++s229.package_games;
+         GameEntry game{package.name.empty() ? path.filename().string() : package.name, path, "GOD/STFS", directory.string()};
+@@ -1495,2 +1558,3 @@ void Launcher::Scan() {
+   for (const auto& configured : settings_.game_paths) {
++    const scan229::Sums before229 = scan229::Now();  // fix 229
+     const fs::path root(configured);
+@@ -1507,4 +1571,7 @@ void Launcher::Scan() {
+     if (visible) scan(root, 0, root);
++    stages229.Mark("game folder read", root.string() + (visible ? "" : " (not visible)") + ": " +
++                                           scan229::FolderDetail(before229, scan229::Now()));  // fix 229
+   }
+   scanning_root.clear();
++  stages229.Mark("game folders read", scan229::FolderDetail(scan229::Sums{}, scan229::Now()));  // fix 229
+   // Games on a disc in a drive: a burned Xbox 360 game, or .iso files on a data DVD.
+@@ -1524,2 +1591,3 @@ void Launcher::Scan() {
+   }
++  stages229.Mark("disc drive checked", std::to_string(games_.size()) + " games so far");  // fix 229
+   recents_.clear();
+@@ -1527,2 +1595,3 @@ void Launcher::Scan() {
+   for (std::string line; std::getline(input, line);) if (!line.empty()) recents_.push_back(line);
++  stages229.Mark("recent list read", std::to_string(recents_.size()) + " entries");  // fix 229
+   recents_loaded_ = true;  // fix 181
+@@ -1532,2 +1601,7 @@ void Launcher::Scan() {
+   std::map<std::string, std::string> disc_headers;
++#if __has_include("xbox360ps5/play_stats.hpp")  // fix 229: RefreshPlayStats (fix 206) just above
++  stages229.Mark("play time read", std::to_string(PlayStatsMap().size()) + " titles");
++#else
++  stages229.Mark("play time read", "no fix 206 in this build");
++#endif
+   // Fix 89: the discs of one game become one entry. Its disc is the one last started from the
+@@ -1547,3 +1621,6 @@ void Launcher::Scan() {
+     const auto sets = multidisc::GroupLibraryDiscs(found, [&](size_t n) -> std::optional<ps5x360_disc::ExecutionInfo> {
++      const auto header_start229 = scan229::Clock::now();  // fix 229
+       const auto header = ReadGameXexHeader(games_[n].path);
++      scan229::Now().group_header_ms += scan229::MsSince(header_start229);
++      ++scan229::Now().group_headers;
+       const auto parsed = ps5x360_disc::ParseXexExecutionInfo(header.data(), header.size());
+@@ -1595,2 +1672,5 @@ void Launcher::Scan() {
+   }
++  stages229.Mark("disc sets made", std::to_string(scan229::Now().group_headers) + " headers read (" +
++                                       scan229::Ms(scan229::Now().group_header_ms) + "), " +
++                                       std::to_string(games_.size()) + " entries");  // fix 229
+   // Fix 112f: copies of one game (the same title ID and size) on two drives are one tile: the copy on
+@@ -1620,2 +1700,3 @@ void Launcher::Scan() {
+     }
++    stages229.Mark("copies merged", std::to_string(kept.size()) + " entries");  // fix 229
+     games_ = std::move(kept);
+@@ -1633,2 +1714,8 @@ void Launcher::Scan() {
+   // Recently played first, in that order; the rest by name. A set: its most recent disc.
++#if __has_include("xbox360ps5/favorites.hpp")  // fix 229: favorites::LoadOrRecover (fix 207) just above
++  stages229.Mark("favorites read", std::to_string(FavoritesSet().size()) + " favorites, list " +
++                                       (FavoritesReadable() ? "readable" : "not readable"));
++#else
++  stages229.Mark("favorites read", "no fix 207 in this build");
++#endif
+   const auto recency = [&](const GameEntry& game) {
+@@ -1643,2 +1730,3 @@ void Launcher::Scan() {
+   });
++  stages229.Mark("sorted", std::to_string(games_.size()) + " entries");  // fix 229
+   // Fix 112: the player's folders become groups. An entry's folders: those below its game
+@@ -1731,3 +1819,10 @@ void Launcher::Scan() {
+   }
++  stages229.Mark("groups made", std::to_string(g_groups.groups.size()) + " groups");  // fix 229
+   ApplyFilter();
++#if __has_include("xbox360ps5/favorites.hpp")
++  stages229.Mark("filter applied", std::to_string(view_.size()) + " shown, filter " + std::to_string(filter_) +
++                                       (KinectCheckRunning() ? ", a Requires Kinect check is running" : ""));  // fix 229
++#else
++  stages229.Mark("filter applied", std::to_string(view_.size()) + " shown, filter " + std::to_string(filter_));  // fix 229
++#endif
+   if (const int kept = FindKept(view_, games_, keep); kept >= 0) selected_ = kept;
+@@ -1736,3 +1831,5 @@ void Launcher::Scan() {
+   if (mode_ == Mode::settings && settings_tab_ == 1) RefreshPerGame();
++  stages229.Mark("selection loaded", std::to_string(patch_files_.size()) + " patch files");  // fix 229
+   watch_.Known(settings_.game_paths, LibrarySignature(settings_.game_paths));
++  stages229.Mark("library signature taken");  // fix 229
+   XELOGW("LAUNCHER found {} games", games_.size());
+@@ -1745,3 +1842,7 @@ void Launcher::Scan() {
+     fs::create_directories(fs::path("/app0/assets/updates") / folder, made);
+-  }
++  }  // fix 229: then the DLC folders' and the scan's end lines
++  stages229.Mark("DLC and update folders made");
++  stages229.Mark("end", "scan " + scan229::Ms(stages229.TotalMs()) + "; " + std::to_string(games_.size()) +
++                           " entries; " + scan229::TotalsDetail(scan229::Now()) + "; web page requests during the scan " +
++                           std::to_string(WebSettingsRequestCount() - web_requests229));  // fix 229
+ }
+diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
+--- a/src/canary_game_main.cpp
++++ b/src/canary_game_main.cpp
+@@ -19,6 +19,7 @@
+ #include "xbox360ps5/renderer.hpp"
+ #include "xbox360ps5/title_switch.hpp"  // fix 51: XamSwapDisc looks beside the launched image
+ #include "xbox360ps5/covers.hpp"  // fix 162f: GameRequiresKinect
++#include "xbox360ps5/scan_timing.hpp"  // fix 229 (TEST ONLY): the start's and the library scan's stages
+ namespace xbox360ps5 {
+ void SelectOpenGLDriver(bool opengl);  // radv_dispatch.cpp
+ }
+@@ -2839,6 +2840,7 @@ int main(int argc, char** argv) {
+   using xbox360ps5::Stage;
+   Stage("BOOT main entered");
+   BootTiming("main entered");  // fix 93c
++  xbox360ps5::scan229::BootMs();  // fix 229 (TEST ONLY): the scan's lines on the same clock
+   // Fix 93c: what the previous process showed as it restarted (leaving_notice.hpp), shown again
+   // from this one's first frame; and how long the restart took.
+   const xbox360ps5::leaving_notice::Remembered boot_notice = xbox360ps5::leaving_notice::Take(
+@@ -3096,8 +3098,13 @@ int main(int argc, char** argv) {
+   XELOGW("Logging: {} (level {}), platform stdout disabled", settings.detailed_logs ? "detailed" : "normal", cvars::log_level);
+   // The settings page for a phone on the same network. Its key is shown on
+   // screen only: it does not go to the logs, which are shared.
+-  if (global.web_page && log_ready)
++  if (global.web_page && log_ready) {
++    BootTiming("scan229 web page server starting");  // fix 229 (TEST ONLY)
+     XELOGW("Web settings: {}", xbox360ps5::StartWebSettings(log_root) ? "page server started" : "the page server could not start");
++    BootTiming("scan229 web page server start returned");  // fix 229
++  } else {
++    BootTiming("scan229 web page server off");  // fix 229
++  }
+   if (log_ready && log_root == storage / "LOGS")
+     XELOGW("Installation folder is not writable; desktop log downloader exports sessions to " XBOX360PS5_DATA_ROOT "/logs");
+   std::filesystem::path game;
+@@ -3489,6 +3496,7 @@ int main(int argc, char** argv) {
+       xbox360ps5::StartUiSounds();
+       // Achievements a game unlocks show as console notifications.
+       xbox360ps5::StartNotifier(pad.user);
++      BootTiming("scan229 sounds and notifier started");  // fix 229 (TEST ONLY)
+       xbox360ps5::achievement_earned = [&settings, &emulator](const xbox360ps5::EarnedAchievement& earned) {
+         XELOGW("Achievement: '{}' ({}G) earned in {:08X}", earned.name, earned.gamerscore, earned.title_id);
+         if (!settings.achievement_toasts) return;
+@@ -3570,6 +3578,7 @@ int main(int argc, char** argv) {
+         return true;
+       };
+       publish_web("", "");
++      BootTiming("scan229 web page state published");  // fix 229
+       emulator.on_exit.AddListener([&context] { context.RequestDeferredQuit(); });
+       bool launched = false;
+       xbox360ps5::GameEntry chosen;
+@@ -3671,6 +3680,7 @@ int main(int argc, char** argv) {
+       unsigned active_profiles = 0;
+       for (uint8_t slot = 0; slot < 4; ++slot) active_profiles += profiles->GetProfile(slot) != nullptr;
+       XELOGW("Profile: primary {}, {} signed in, {} stored accounts", profile_name.empty() ? "none" : profile_name, active_profiles, profiles->GetAccountCount());
++      BootTiming("scan229 profiles signed in");  // fix 229
+       xbox360ps5::ProfileHooks profile_hooks;
+       profile_hooks.list = [profiles] {
+         std::vector<xbox360ps5::ProfileEntry> entries;
+@@ -3731,6 +3741,7 @@ int main(int argc, char** argv) {
+         [&dlc_installer] { return dlc_installer.Status(); }
+       });
+       launcher.SetProfiles(std::move(profile_hooks));
++      BootTiming("scan229 launcher hooks set");  // fix 229
+       // A game that starts another executable (a collection's menu) or goes back
+       // to the dashboard: Canary saves what to run next in launch_data.bin (in
+       // the working folder) and this restarts the title, which carries on from it.
+@@ -3761,6 +3772,7 @@ int main(int argc, char** argv) {
+         XELOGE("Title switch: restart refused {:08X}", unsigned(refused));
+       };
+       xam->LoadLoaderData();
++      BootTiming("scan229 loader data read");  // fix 229
+       // The forwarder's game, found the way the library lists games (forward.hpp Pick).
+       if (game.empty() && !forward_request.empty()) {
+         launcher.Scan();
+@@ -3793,12 +3805,14 @@ int main(int argc, char** argv) {
+       }
+       if (game.empty()) {
+         paint_boot_notice();  // fix 93c
++        BootTiming("scan229 first scan (the autotest's list)");  // fix 229
+         launcher.Scan();
+         const auto paths = launcher.GamePaths();
+         if (autotest.Begin(paths)) {
+           game = paths[size_t(autotest.index)];
+           chosen = {game.parent_path().filename().string(), game, "XEX", game.parent_path().string()};
+         }
++        BootTiming("scan229 autotest checked");  // fix 229
+       }
+       // No game was asked for: open the original dashboard only when selected.
+       const bool dashboard = game.empty() && !switched && DashboardWanted(storage);
+@@ -3859,6 +3873,10 @@ int main(int argc, char** argv) {
+           launcher.Scan();
+           BootTiming("library scanned");
+           dialog = new xbox360ps5::LauncherDialog(&drawer, launcher);
++          // Fix 229 (TEST ONLY): the library's first frames, and its slow ones among the first 600.
++          unsigned frames229 = 0, slow_frames229 = 0;
++          double slowest_frame229 = 0.0;
++          auto frame_start229 = std::chrono::steady_clock::now();
+           uint32_t held = ~0u;  // Buttons already down when the screen opens do not count.
+           auto repeat_at = std::chrono::steady_clock::now();
+           while (!launcher.TakeLaunch(chosen) && !context.HasQuitFromUIThread()) {
+@@ -3920,6 +3938,25 @@ int main(int argc, char** argv) {
+             if (apply_web(false) || ++web_tick % 90 == 0) { show_web_address(); publish_web("", ""); }
+             context.Tick(); window.Paint();
+             end_boot_notice("first launcher frame");  // fix 93c
++            if (frames229 < 600) {  // fix 229 (TEST ONLY)
++              const double frame_ms = std::chrono::duration<double, std::milli>(
++                  std::chrono::steady_clock::now() - frame_start229).count();
++              ++frames229;
++              if (frame_ms >= 100.0) ++slow_frames229;
++              slowest_frame229 = std::max(slowest_frame229, frame_ms);
++              char frame_text229[128];
++              if (frames229 <= 3) {
++                std::snprintf(frame_text229, sizeof(frame_text229), "scan229 library frame %u painted (%.1f ms)",
++                              frames229, frame_ms);
++                BootTiming(frame_text229);
++              } else if (frames229 == 600) {
++                std::snprintf(frame_text229, sizeof(frame_text229),
++                              "scan229 600 library frames: %u of 100 ms or more, the slowest %.1f ms", slow_frames229,
++                              slowest_frame229);
++                BootTiming(frame_text229);
++              }
++              frame_start229 = std::chrono::steady_clock::now();
++            }
+           }
+           if (restart || context.HasQuitFromUIThread()) { dialog->Dismiss(); break; }
+           game = chosen.path;
+diff --git a/platform/ps5/web_settings.cpp b/platform/ps5/web_settings.cpp
+--- a/platform/ps5/web_settings.cpp
++++ b/platform/ps5/web_settings.cpp
+@@ -737,12 +737,18 @@ void Answer(int client) {
+     Send(client, "404 Not Found", "text/plain", "not found");
+   }
+ }
++// Fix 229 (TEST ONLY): the requests answered, for the library scan's timing lines.
++std::atomic<unsigned>& Requests229() {
++  static std::atomic<unsigned> requests{0};
++  return requests;
++}
+ void* Serve(void*) {
+   for (;;) {
+     const int client = accept(listener, nullptr, nullptr);
+     if (client < 0) { usleep(100000); continue; }
+     Answer(client);
+     close(client);
++    Requests229().fetch_add(1, std::memory_order_relaxed);  // fix 229
+   }
+   return nullptr;
+ }
+@@ -777,6 +783,8 @@ std::string JsonText(const std::string& text) {
+   }
+   return out + "\"";
+ }
++// Fix 229 (TEST ONLY): the requests the page server has answered since the start.
++unsigned WebSettingsRequestCount() { return Requests229().load(std::memory_order_relaxed); }
+ bool StartWebSettings(const fs::path& logs) {
+   if (listener >= 0) return true;
+   log_folder = logs;
