@@ -754,6 +754,15 @@ else
   echo "FAIL check-core-commit.py"
   status=1
 fi
+# The mihawk-99 reference pins (PS5_Mesa/PS5_PayloadSDK by their ids since the 2026-10-05 history
+# rewrite) and tools/repin-radv-recipe.sh, which points PS5_Vulkan's recipe at them.
+echo "=== check-reference-pins.py"
+if "$python" -I "$repo/tools/check-reference-pins.py"; then
+  echo "pass check-reference-pins.py"
+else
+  echo "FAIL check-reference-pins.py"
+  status=1
+fi
 echo "=== check-title-id.py"
 if [[ " $skipped_fixes " == *" 46 "* || " $skipped_fixes " == *" 199 "* ]]; then
   echo "skip check-title-id.py (fix 46 or the TrinityX360 rename left out of this build)"
