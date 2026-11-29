@@ -257,6 +257,7 @@ on:
       - 'tools/check-sims-async-preset.cpp'
       - 'tools/check-auto-scale-gpu.cpp'
       - 'tools/check-indirection-slot.cpp'
+      - 'tools/check-xex-load-headers.cpp'
       - 'assets/patches/**'
       - 'tools/check-nui-device-status.cpp'
       - 'tools/check-kernel-timer.cpp'
