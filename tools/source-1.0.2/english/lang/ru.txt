@@ -452,6 +452,7 @@ Or\sa\sburned\sdisc\sin\sthe\sUSB\sDVD\sdrive\s(a\sburned\sgame,\sor\sa\sDVD\swi
 Original\sXbox\s360\sdisc\sin\sthe\sdrive:\sa\sregular\sdrive\scannot\sread\sthe\sgame.\sUse\sa\sburned\sdisc. = Оригинальный\sдиск\sXbox\s360\sв\sприводе:\sобычный\sпривод\sне\sдаёт\sдоступа\sк\sигре.\sИспользуйте\sзаписанный\sдиск.
 Original\sdashboard = Оригинальная\sпанель
 Other\scharacters = Другие\sсимволы
+Output = Вывод
 Overscan\scrop = Обрезка\sоверскана
 Package\scopy\sfailed. = Не\sудалось\sскопировать\sпакет.
 Patches = Патчи
@@ -509,6 +510,7 @@ Remove\sDLC? = Удалить\sDLC?
 Remove\sfrom\sfavorites = Убрать\sиз\sизбранного
 Remove\sprofile = Удалить\sпрофиль
 Removing\sa\slocation\sdoes\snot\sdelete\sgames.\sLogs:\s/download0/xbox360ps5/LOGS = Удаление\sместа\sне\sудаляет\sигры.\sЖурналы:\s/download0/xbox360ps5/LOGS
+Render = Отрисовка
 Renderer = Рендерер
 Renderer\sand\saccuracy = Рендерер\sи\sточность
 Rendering = Отрисовка

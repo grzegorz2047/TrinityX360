@@ -452,6 +452,7 @@ Or\sa\sburned\sdisc\sin\sthe\sUSB\sDVD\sdrive\s(a\sburned\sgame,\sor\sa\sDVD\swi
 Original\sXbox\s360\sdisc\sin\sthe\sdrive:\sa\sregular\sdrive\scannot\sread\sthe\sgame.\sUse\sa\sburned\sdisc. = 드라이브에\sXbox\s360\s정품\s디스크:\s일반\s드라이브로는\s게임을\s읽을\s수\s없습니다.\s구운\s디스크를\s사용하세요.
 Original\sdashboard = 원래\s대시보드
 Other\scharacters = 기타\s문자
+Output = 출력
 Overscan\scrop = 오버스캔\s자르기
 Package\scopy\sfailed. = 패키지\s복사에\s실패했습니다.
 Patches = 패치
@@ -509,6 +510,7 @@ Remove\sDLC? = DLC를\s제거할까요?
 Remove\sfrom\sfavorites = 즐겨찾기에서\s제거
 Remove\sprofile = 프로필\s제거
 Removing\sa\slocation\sdoes\snot\sdelete\sgames.\sLogs:\s/download0/xbox360ps5/LOGS = 위치를\s제거해도\s게임은\s삭제되지\s않습니다.\s로그:\s/download0/xbox360ps5/LOGS
+Render = 렌더링
 Renderer = 렌더러
 Renderer\sand\saccuracy = 렌더러\s및\s정확도
 Rendering = 렌더링

@@ -438,6 +438,7 @@ Or\sa\sburned\sdisc\sin\sthe\sUSB\sDVD\sdrive\s(a\sburned\sgame,\sor\sa\sDVD\swi
 Original\sXbox\s360\sdisc\sin\sthe\sdrive:\sa\sregular\sdrive\scannot\sread\sthe\sgame.\sUse\sa\sburned\sdisc. = Disco\soriginal\sde\sXbox\s360\sen\sel\slector:\sun\slector\snormal\sno\sda\sacceso\sal\sjuego.\sUsa\sun\sdisco\sgrabado.
 Original\sdashboard = Panel\soriginal
 Other\scharacters = Otros\scaracteres
+Output = Salida
 Overscan\scrop = Recorte\sde\soverscan
 Package\scopy\sfailed. = Error\sal\scopiar\sel\spaquete.
 Patches = Parches
@@ -490,6 +491,7 @@ Remove\sDLC? = ¿Quitar\sel\sDLC?
 Remove\sfrom\sfavorites = Quitar\sde\sfavoritos
 Remove\sprofile = Eliminar\sperfil
 Removing\sa\slocation\sdoes\snot\sdelete\sgames.\sLogs:\s/download0/xbox360ps5/LOGS = Quitar\suna\subicación\sno\selimina\sjuegos.\sLogs:\s/download0/xbox360ps5/LOGS
+Render = Renderizado
 Renderer = Renderizador
 Renderer\sand\saccuracy = Renderizador\sy\sprecisión
 Requires\sKinect = Requiere\sKinect
