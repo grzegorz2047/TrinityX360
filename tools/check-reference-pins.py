@@ -3,17 +3,24 @@
     python3 -I tools/check-reference-pins.py
 
 On 2026-10-05 mihawk-99 rewrote the history of PS5_Mesa and PS5_PayloadSDK (same trees, new
-commit ids), and the old ids we pinned are no longer on any branch. This checks:
+commit ids), and the old ids are no longer on any branch. PS5_Vulkan fde9e379 is the first commit
+whose RADV recipe names the new ids itself (Mesa 7b59ef27c1b, SDK b83202be73e9), so the build
+fetches exactly what the recipe names and rewrites nothing. This checks:
 
 - build-source-1.0.2.yml (env PS5_*_REV), build-ps5.yml (fetch_pinned) and
-  tools/build-radv-platform.sh name the same three commits, and none of them names a retired id;
-- build-radv-platform.sh checks the Mesa and SDK commits by their tree ids and runs
-  tools/repin-radv-recipe.sh before the recipe's setup-native-dependencies.sh and build-radv.sh;
-- tools/repin-radv-recipe.sh, run with bash on a fake PS5_Vulkan checkout: it rewrites only the
-  two pin lines of PS5_Vulkan 3f3ee69 (every other byte stays), a second run changes nothing, and
-  a recipe whose pin line is something else (as on PS5_Vulkan main), a duplicated line or a bad id
-  makes it fail without touching the files. The bash part is skipped with a notice when no bash
-  is found (CI has it).
+  tools/build-radv-platform.sh name the same three commits, and none of them names a retired or
+  superseded id (the pre-rewrite ids, PS5_Vulkan 3f3ee69 and Mesa 504adad of the re-pin);
+- build-radv-platform.sh checks the PS5_Vulkan, Mesa and SDK commits by their tree ids, then that
+  the fetched recipe names the same Mesa and SDK commits, before it runs the recipe's
+  setup-native-dependencies.sh and build-radv.sh;
+- that recipe check (recipe_pin, taken from build-radv-platform.sh and run with bash on fake
+  PS5_Vulkan checkouts): PS5_Vulkan fde9e379's two lines pass; 3f3ee69's old ids, PS5_Vulkan
+  main's environment override, a second assignment, an indented one, another id and a missing
+  file each fail with a message. The bash part is skipped with a notice when no bash is found
+  (CI has it);
+- the RADV cache key of build-source-1.0.2.yml changes with each of the three pins and with
+  build-radv-platform.sh, and tools/repin-radv-recipe.sh (the rewrite the previous pin needed)
+  is gone and named nowhere.
 """
 import os
 import re
@@ -28,14 +35,18 @@ SOURCE_WF = REPO / '.github/workflows/build-source-1.0.2.yml'
 PS5_WF = REPO / '.github/workflows/build-ps5.yml'
 PLATFORM = REPO / 'tools/build-radv-platform.sh'
 REPIN = REPO / 'tools/repin-radv-recipe.sh'
+NAMERS = (REPO / '.github/workflows/source-fix-checks.yml', REPO / '.github/workflows/release-source.yml',
+          REPO / 'tools/source-1.0.2/run-fix-checks.sh', SOURCE_WF, PS5_WF, PLATFORM)
 
-VULKAN = '3f3ee69607013b345d2baa6d6a37c86745649a08'
-MESA = '504adad77f969258b6deffd4ae85902fb66135aa'
-MESA_TREE = 'b401dd617673a9846b77e8b91ab21670ca686869'
+VULKAN = 'fde9e3798c2ec1d8fccc90d5067cd6060490607f'
+VULKAN_TREE = 'd93ef18209196da8e8bc203882be96d95f79d956'
+MESA = '7b59ef27c1b09b9671bc4153c41940c3155c3af2'
+MESA_TREE = '35f9144adb13cc7e06ef0eb60f50d69d03225e98'
 SDK = 'b83202be73e930050e00de0f1b4d9ec46c0391bf'
 SDK_TREE = '4030745bd5a0ffabc3e16f6dbeb98e8c8d8bd5fa'
-OLD_MESA = '0b2d6d1a61d9bbf89cf8beb88a696144f67c61f8'
-OLD_SDK = '95c08f27386fc698f6bbe21dde3030140a41d10b'
+# Before the rewrite (Mesa, SDK), and the pins of the re-pin that PS5_Vulkan fde9e379 replaced.
+RETIRED = ('0b2d6d1a61d9bbf89cf8beb88a696144f67c61f8', '95c08f27386fc698f6bbe21dde3030140a41d10b',
+           '3f3ee69607013b345d2baa6d6a37c86745649a08', '504adad77f969258b6deffd4ae85902fb66135aa')
 
 
 def read(path):
@@ -60,29 +71,46 @@ def check_pins():
         assert one(rf'^\s*fetch_pinned {repo} ([0-9a-f]{{40}})$', ps5, repo) == rev, repo
     platform = read(PLATFORM)
     assert one(r'^expected_reference=([0-9a-f]{40})$', platform, 'vulkan') == VULKAN
+    assert one(r'^reference_tree=([0-9a-f]{40})$', platform, 'vulkan tree') == VULKAN_TREE
     assert one(r'^mesa_revision=([0-9a-f]{40})$', platform, 'mesa') == MESA
     assert one(r'^mesa_tree=([0-9a-f]{40})$', platform, 'mesa tree') == MESA_TREE
     assert one(r'^sdk_revision=([0-9a-f]{40})$', platform, 'sdk') == SDK
     assert one(r'^sdk_tree=([0-9a-f]{40})$', platform, 'sdk tree') == SDK_TREE
     for path, text in ((SOURCE_WF, source), (PS5_WF, ps5), (PLATFORM, platform)):
-        for old in (OLD_MESA, OLD_SDK):
+        for old in RETIRED:
             assert old not in text, f'{path.name} still names the retired id {old}'
-    # The tree checks and the re-pin come before the recipe runs.
+    # The tree checks and the recipe's pins come before the recipe runs.
     lines = platform.splitlines()
 
     def at(needle):
         hits = [i for i, line in enumerate(lines) if needle in line]
         assert len(hits) == 1, (needle, hits)
         return hits[0]
+    vulkan_check = at('rev-parse HEAD) == "$expected_reference"')
+    vulkan_tree = at('"HEAD^{tree}") == "$reference_tree"')
     mesa_check = at('"$mesa_revision^{tree}") == "$mesa_tree"')
     sdk_check = at('"$sdk_revision^{tree}") == "$sdk_tree"')
-    repin = at('bash "$root/tools/repin-radv-recipe.sh" "$reference" "$mesa_revision" "$sdk_revision"')
+    mesa_pin = at('recipe_pin tools/build-radv.sh mesa_revision "$mesa_revision"')
+    sdk_pin = at('recipe_pin tools/setup-native-dependencies.sh sdk_revision "$sdk_revision"')
     setup = at('bash "$reference/tools/setup-native-dependencies.sh"')
     build = at('bash "$reference/tools/build-radv.sh" release')
-    assert mesa_check < repin and sdk_check < repin < setup < build, (mesa_check, sdk_check, repin, setup, build)
-    repin_text = read(REPIN)
-    assert f'old_mesa={OLD_MESA}\n' in repin_text and f'old_sdk={OLD_SDK}\n' in repin_text
-    print('  pins: workflows and build-radv-platform.sh agree, no retired id, tree checks and re-pin first')
+    assert max(vulkan_check, vulkan_tree, mesa_check, sdk_check) < min(mesa_pin, sdk_pin), lines
+    assert max(mesa_pin, sdk_pin) < setup < build, (mesa_pin, sdk_pin, setup, build)
+    print('  pins: workflows and build-radv-platform.sh agree, no retired id, tree and recipe checks first')
+    return platform
+
+
+def check_cache_key_and_repin():
+    source = read(SOURCE_WF)
+    key = one(r'^\s*key: (radv-native-.*)$', source, 'radv cache key')
+    for part in ('${{ env.PS5_VULKAN_REV }}', '${{ env.PS5_MESA_REV }}', '${{ env.PS5_PAYLOAD_SDK_REV }}'):
+        assert part in key, (part, key)
+    hashed = re.findall(r"hashFiles\(([^)]*)\)", key)
+    assert hashed == ["'tools/build-radv-platform.sh'"], hashed
+    assert not REPIN.exists(), f'{REPIN.name} is back; the recipe at {VULKAN[:12]} needs no rewrite'
+    for path in NAMERS:
+        assert 'repin-radv-recipe' not in read(path), f'{path.name} still names repin-radv-recipe.sh'
+    print('  cache key: the three pins and build-radv-platform.sh; repin-radv-recipe.sh gone')
 
 
 def find_bash():
@@ -100,82 +128,78 @@ def find_bash():
     return shutil.which('bash')
 
 
-# The two files as PS5_Vulkan 3f3ee69 has them, cut down to the lines around the pins.
+# The two files as PS5_Vulkan fde9e379 has them, cut down to the lines around the pins.
 RADV_SH = ('#!/usr/bin/env bash\n'
            '# PS5 Vulkan - build RADV from my Mesa fork at its pinned revision.\n'
            'mesa_fork="${PS5_MESA_FORK:-$root/../PS5_Mesa}"\n'
-           f'mesa_revision={OLD_MESA}\n'
+           f'mesa_revision={MESA}\n'
+           'variant=${1:-debug}\n'
            'git -C "$mesa_fork" cat-file -e "$mesa_revision^{commit}" 2>/dev/null ||\n'
-           f'# mesa_revision={OLD_MESA} in a comment stays\n')
+           f'# mesa_revision={RETIRED[0]} in a comment does not count\n'
+           '    -Dradv-build-id="$mesa_revision"\n')
 SETUP_SH = ('#!/usr/bin/env bash\n'
             'sdk_fork="${PS5_PAYLOAD_SDK_FORK:-$root/../PS5_PayloadSDK}"\n'
-            f'sdk_revision={OLD_SDK}\n'
+            f'sdk_revision={SDK}\n'
             'zlib_hash="bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16"\n')
 
 
-def make_reference(root, radv=RADV_SH, setup=SETUP_SH):
-    tools = root / 'tools'
-    tools.mkdir(parents=True, exist_ok=True)
-    (tools / 'build-radv.sh').write_bytes(radv.encode())
-    (tools / 'setup-native-dependencies.sh').write_bytes(setup.encode())
-    return root
+def recipe_function(platform):
+    match = re.search(r'^recipe_pin\(\) \{\n.*?^\}\n', platform, re.M | re.S)
+    assert match, 'build-radv-platform.sh: no recipe_pin function'
+    return match.group(0)
 
 
-def contents(root):
-    return ((root / 'tools/build-radv.sh').read_bytes().decode(),
-            (root / 'tools/setup-native-dependencies.sh').read_bytes().decode())
-
-
-def run(bash, root, mesa=MESA, sdk=SDK):
-    return subprocess.run([bash, str(REPIN), root.as_posix(), mesa, sdk],
-                          capture_output=True, text=True, timeout=60)
-
-
-def check_repin(scratch):
+def check_recipe_pin(platform, scratch):
     bash = find_bash()
     if not bash:
-        print('  notice: no bash found, repin-radv-recipe.sh not run (CI runs it)')
+        print('  notice: no bash found, recipe_pin not run (CI runs it)')
         return
-    ref = make_reference(scratch / 'ok')
-    result = run(bash, ref)
-    assert result.returncode == 0, result
-    radv, setup = contents(ref)
-    assert radv == RADV_SH.replace(f'\nmesa_revision={OLD_MESA}\n', f'\nmesa_revision={MESA}\n'), radv
-    assert setup == SETUP_SH.replace(f'sdk_revision={OLD_SDK}', f'sdk_revision={SDK}'), setup
-    assert result.stdout.count('==> [repin]') == 2, result.stdout
-    # A second run (a rerun of the CI step on the same checkout) changes nothing.
-    again = run(bash, ref)
-    assert again.returncode == 0 and '[repin]' not in again.stdout, again
-    assert contents(ref) == (radv, setup)
+    function = recipe_function(platform)
 
-    def refused(name, radv_text=RADV_SH, setup_text=SETUP_SH, mesa=MESA, sdk=SDK):
-        bad = make_reference(scratch / name, radv_text, setup_text)
-        before = contents(bad)
-        result = run(bash, bad, mesa, sdk)
-        assert result.returncode != 0, (name, result)
-        assert contents(bad) == before, name
-        return result.stderr
-    # PS5_Vulkan main lets the environment choose: not this recipe, so no mapping.
-    main_line = 'mesa_revision=${PS5_MESA_REVISION:-1ba9874f478657ccf6da72ce55f0260164cc0bd0}'
-    assert 'expected exactly one line' in refused(
-        'main', RADV_SH.replace(f'mesa_revision={OLD_MESA}\n', main_line + '\n', 1))
-    assert 'found 2' in refused('twice', RADV_SH + f'mesa_revision={OLD_MESA}\n')
-    assert 'found 0' in refused('other-sdk', setup_text=SETUP_SH.replace(OLD_SDK, '1' * 40))
-    assert 'not a 40-hex' in refused('short', mesa=MESA[:12])
-    assert 'not a 40-hex' in refused('upper', sdk=SDK.upper())
-    assert 'found 0' in refused('blank-setup', setup_text='')
-    empty = scratch / 'empty'
-    (empty / 'tools').mkdir(parents=True)
-    result = run(bash, empty)
-    assert result.returncode != 0 and 'missing' in result.stderr, result
-    print('  repin-radv-recipe.sh: only the two pin lines change, a rerun is a no-op, any other recipe fails')
+    def run(name, radv=RADV_SH, setup=SETUP_SH):
+        root = scratch / name
+        (root / 'tools').mkdir(parents=True)
+        if radv is not None:
+            (root / 'tools/build-radv.sh').write_bytes(radv.encode())
+        if setup is not None:
+            (root / 'tools/setup-native-dependencies.sh').write_bytes(setup.encode())
+        script = ('set -euo pipefail\n' + function +
+                  f'reference={root.as_posix()}\n'
+                  f'recipe_pin tools/build-radv.sh mesa_revision {MESA}\n'
+                  f'recipe_pin tools/setup-native-dependencies.sh sdk_revision {SDK}\n'
+                  'echo recipe-ok\n')
+        return subprocess.run([bash, '-c', script], capture_output=True, text=True, timeout=60)
+
+    ok = run('ok')
+    assert ok.returncode == 0 and ok.stdout.strip() == 'recipe-ok', ok
+
+    def refused(name, needle, **files):
+        result = run(name, **files)
+        assert result.returncode != 0 and 'recipe-ok' not in result.stdout, (name, result)
+        assert needle in result.stderr, (name, result.stderr)
+    mesa_line = f'mesa_revision={MESA}\n'
+    # PS5_Vulkan 3f3ee69: the ids from before the rewrite.
+    refused('old-mesa', f"it says: mesa_revision={RETIRED[0]}",
+            radv=RADV_SH.replace(mesa_line, f'mesa_revision={RETIRED[0]}\n', 1))
+    refused('old-sdk', f"it says: sdk_revision={RETIRED[1]}", setup=SETUP_SH.replace(SDK, RETIRED[1]))
+    # PS5_Vulkan f410e67 to main: the environment chooses, with another default.
+    refused('override', 'PS5_MESA_REVISION', radv=RADV_SH.replace(
+        mesa_line, 'mesa_revision=${PS5_MESA_REVISION:-1ba9874f478657ccf6da72ce55f0260164cc0bd0}\n', 1))
+    refused('other', 'mesa_revision=47e9eb61ee7e', radv=RADV_SH.replace(
+        mesa_line, 'mesa_revision=47e9eb61ee7e1112194557e1e047178562827bc6\n', 1))
+    refused('twice', 'once', radv=RADV_SH + mesa_line)
+    refused('indented', 'once', radv=RADV_SH + '    ' + mesa_line)
+    refused('blank-setup', 'it says: nothing', setup='')
+    refused('no-recipe', 'tools/build-radv.sh: missing', radv=None)
+    print('  recipe_pin: fde9e379 passes; old ids, an override, another id, a second line or no file fail')
 
 
 def main():
-    check_pins()
+    platform = check_pins()
+    check_cache_key_and_repin()
     with tempfile.TemporaryDirectory() as scratch:
-        check_repin(Path(scratch))
-    print('PASS: the reference pins name the current PS5_Mesa and PS5_PayloadSDK commits')
+        check_recipe_pin(platform, Path(scratch))
+    print('PASS: PS5_Vulkan fde9e379 and the PS5_Mesa and PS5_PayloadSDK commits its recipe names')
 
 
 if __name__ == '__main__':
