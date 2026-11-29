@@ -159,6 +159,7 @@ checks=(
   check-swap-pacing.cpp            # fix 116
   check-nui-hud-check.cpp          # fix 118
   check-kinect-camera-picture.cpp  # fix 119
+  check-camera-picture-smooth.cpp  # fix 214
   check-dynamic-constants.cpp      # fix 120
   check-file-sector.cpp            # fix 121
   check-content-checked.cpp        # fixes 125 and 216
@@ -257,6 +258,7 @@ checks=(
   check-jit-thunk-align.cpp        # fix 200
   check-sims-async-preset.cpp      # fix 215
   check-auto-scale-gpu.cpp         # fix 217
+  check-swapchain-pipeline-reuse.cpp  # fix 218
   check-indirection-slot.cpp       # fix 219
   check-log-rotation.cpp           # fix 204
   check-log-prune-background.cpp   # fix 204b
@@ -274,6 +276,10 @@ checks=(
   check-vulkan-tess-control-points.cpp # fix 224b
   check-kernel-upstream-small.cpp  # fix 225
   check-xam-net-upstream-small.cpp # fix 226
+  check-null-device-cluster.cpp    # fix 226d
+  check-display-request.cpp        # fix 227
+  check-xex-load-headers.cpp       # fix 230
+  check-cover-cache.cpp            # fix 231
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -409,6 +415,7 @@ declare -A fix_of=(
   [check-guide-counter.cpp]=115d
   [check-guide-measure.cpp]=115e
   [check-kinect-camera-picture.cpp]=119
+  [check-camera-picture-smooth.cpp]=214
   [check-dynamic-constants.cpp]=120
   [check-file-sector.cpp]=121
   [check-content-checked.cpp]=125  # fix 216 too, detected by its header when left out
@@ -505,6 +512,7 @@ declare -A fix_of=(
   [check-jit-thunk-align.cpp]=200
   [check-sims-async-preset.cpp]=215
   [check-auto-scale-gpu.cpp]=217
+  [check-swapchain-pipeline-reuse.cpp]=218
   [check-indirection-slot.cpp]="191 219"
   [check-log-rotation.cpp]=204
   [check-log-prune-background.cpp]="204 204b"
@@ -523,6 +531,15 @@ declare -A fix_of=(
   # check-kernel-upstream-small.cpp: no entry; its 225, 225b and 225c parts each skip
   # themselves when that fix is left out, so the other two are still checked.
   [check-xam-net-upstream-small.cpp]=226
+  [check-null-device-cluster.cpp]=226d
+  [check-display-request.cpp]=227
+  [check-xex-load-headers.cpp]="230"
+  [check-cover-cache.cpp]=231
+)
+# Include roots a check needs beyond the common ones (paths from the tree's root), one per
+# line in build/fix-checks/<check>.includes for compile-one.sh.
+declare -A include_dirs=(
+  [check-display-request.cpp]=".deps/xenia-canary/third_party/Vulkan-Headers/include"  # fix 227
 )
 skipped_fixes=$("$python" -I -c 'import json, sys, os
 report = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -542,10 +559,15 @@ log="$FIX_CHECKS_TREE/build/fix-checks/build-logs/${name%.cpp}.log"
 rc_file="$FIX_CHECKS_TREE/build/fix-checks/build-logs/${name%.cpp}.rc"
 read -r -a launcher_arr <<< "${FIX_CHECKS_LAUNCHER:-}"
 read -r -a ldflag_arr <<< "${FIX_CHECKS_LDFLAG:-}"
+include_arr=()
+if [[ -f "$exe.includes" ]]; then
+  mapfile -t include_dirs < "$exe.includes"
+  for dir in "${include_dirs[@]}"; do include_arr+=(-I"$dir"); done
+fi
 if (cd "$FIX_CHECKS_TREE" &&
     ${launcher_arr[@]+"${launcher_arr[@]}"} "$FIX_CHECKS_CXX" -std=c++20 -O1 -g -pthread -march=znver2 \
       -Wall -Wno-unused-function -Iinclude -Ireconstructed \
-      -I.deps/xenia-canary/src -I.deps/xenia-canary \
+      -I.deps/xenia-canary/src -I.deps/xenia-canary ${include_arr[@]+"${include_arr[@]}"} \
       -c "tools/$name" -o "$exe.o" &&
     "$FIX_CHECKS_CXX" -O1 -g -pthread ${ldflag_arr[@]+"${ldflag_arr[@]}"} "$exe.o" -o "$exe" &&
     rm -f "$exe.o") > "$log" 2>&1; then
@@ -569,6 +591,9 @@ for name in "${checks[@]}"; do
     continue
   fi
   cp "$repo/tools/$name" "$tree/tools/$name"
+  includes_file="$tree/build/fix-checks/${name%.cpp}.includes"
+  rm -f "$includes_file"
+  for dir in ${include_dirs[$name]:-}; do printf '%s\n' "$dir" >> "$includes_file"; done
   printf '%s\n' "$name" >> "$compile_queue"
 done
 
@@ -824,8 +849,8 @@ else
   echo "FAIL check-core-commit.py"
   status=1
 fi
-# The mihawk-99 reference pins (PS5_Mesa/PS5_PayloadSDK by their ids since the 2026-10-05 history
-# rewrite) and tools/repin-radv-recipe.sh, which points PS5_Vulkan's recipe at them.
+# The mihawk-99 reference pins: PS5_Vulkan fde9e379 and the PS5_Mesa and PS5_PayloadSDK commits its
+# recipe names (their ids since the 2026-10-05 history rewrite), checked by build-radv-platform.sh.
 echo "=== check-reference-pins.py"
 if "$python" -I "$repo/tools/check-reference-pins.py"; then
   echo "pass check-reference-pins.py"
@@ -914,6 +939,16 @@ elif node "$repo/tools/check-kinect-camera-picture.mjs" "$tree"; then
   echo "pass check-kinect-camera-picture.mjs"
 else
   echo "FAIL check-kinect-camera-picture.mjs"
+  status=1
+fi
+# Fix 214: the phone page's pictures drawn and encoded one at a time, every wait bounded, with node.
+echo "=== check-camera-picture-smooth.mjs"
+if [[ " $skipped_fixes " == *" 214 "* ]]; then
+  echo "skip check-camera-picture-smooth.mjs (fix 214 left out of this build)"
+elif node "$repo/tools/check-camera-picture-smooth.mjs" "$tree"; then
+  echo "pass check-camera-picture-smooth.mjs"
+else
+  echo "FAIL check-camera-picture-smooth.mjs"
   status=1
 fi
 # Fix 169: the phone page's steadier pose frames and its tolerance of one failed request, with node.

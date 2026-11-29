@@ -1,0 +1,164 @@
+Fix 230: XexLoadImageHeaders hands back security_offset as the address of the security info in
+the caller's buffer, as the kernel does.
+
+What went wrong: Tekken Tag Tournament 2 (4E4D0859) crashed at start ("read at
+0x00000010000001E0") once it mounted its utility drive. The mount starts the XDK's DvdCache, which
+calls XexLoadImageHeaders("game:\default.xex") and reads header->security_offset (+0x10) as a
+pointer to the security info, then the media id at +0x140. Xenia copied the headers as they are
+in the file, so the field held the file offset 0xA0 and the title read guest 0xA0 + 0x140 = 0x1E0.
+Whether the title mounts the drive depends on the console's state, not on the build, which is why
+the same image once ran and later crashed.
+
+The change: after a successful call, xex_load_headers::RelocateSecurityInfo (a new header-only
+helper) writes buffer + security_offset into the field when the security info up to and including
+the media id (0x150 bytes) lies inside the bytes the call copied, after the fixed 0x18-byte header,
+and below 4 GiB; otherwise the field stays as it was. The call logs which one happened. XeniOS
+relocates the same field and nothing else; no other header field is a pointer after the call.
+
+Host check: tools/check-xex-load-headers.cpp.
+
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_modules.cc b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_modules.cc
+index c5e6e51..e748797 100644
+--- a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_modules.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_modules.cc
+@@ -8,12 +8,16 @@
+  */
+ 
+ #include "xenia/kernel/xboxkrnl/xboxkrnl_modules.h"
++
++#include <algorithm>
++
+ #include "xenia/base/logging.h"
+ #include "xenia/cpu/processor.h"
+ #include "xenia/kernel/kernel_state.h"
+ #include "xenia/kernel/user_module.h"
+ #include "xenia/kernel/util/shim_utils.h"
+ #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
++#include "xenia/kernel/xboxkrnl/xex_load_headers.h"
+ #include "xenia/xbox.h"
+ 
+ namespace xe {
+@@ -333,6 +337,8 @@ dword_result_t XexLoadImageHeaders_entry(pointer_t<X_ANSI_STRING> path,
+     vfs_file->Destroy();
+     return result_status;
+   }
++  // Fix 230: the bytes of the headers this call put in the buffer.
++  uint64_t bytes_copied = bytes_read;
+ 
+   if (header->magic != 'XEX2') {
+     vfs_file->Destroy();
+@@ -354,6 +360,7 @@ dword_result_t XexLoadImageHeaders_entry(pointer_t<X_ANSI_STRING> path,
+           2048, &bytes_read);
+       if (result_status >= X_STATUS_SUCCESS) {
+         result_status = X_STATUS_SUCCESS;
++        bytes_copied += bytes_read;
+       }
+     }
+ 
+@@ -361,6 +368,28 @@ dword_result_t XexLoadImageHeaders_entry(pointer_t<X_ANSI_STRING> path,
+     result_status = X_STATUS_BUFFER_TOO_SMALL;
+   }
+ 
++  // Fix 230: like the kernel, hand back security_offset as the address of the
++  // security info in the caller's buffer (titles read it as a pointer).
++  if (result_status == X_STATUS_SUCCESS) {
++    const uint32_t security_offset = header->security_offset;
++    if (xex_load_headers::RelocateSecurityInfo(
++            reinterpret_cast<uint8_t*>(header.host_address()),
++            header.guest_address(),
++            std::min<uint64_t>(bytes_copied, header_size))) {
++      XELOGI(
++          "XexLoadImageHeaders({}): security info at {:08X} (offset {:X}, "
++          "{:X} bytes of headers)",
++          target_path, uint32_t(header->security_offset), security_offset,
++          header_size);
++    } else {
++      XELOGW(
++          "XexLoadImageHeaders({}): security offset {:X} left as is ({:X} "
++          "bytes of headers copied)",
++          target_path, security_offset,
++          std::min<uint64_t>(bytes_copied, header_size));
++    }
++  }
++
+   vfs_file->Destroy();
+   return result_status;
+ }
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xex_load_headers.h b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xex_load_headers.h
+new file mode 100644
+index 0000000..197caab
+--- /dev/null
++++ b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xex_load_headers.h
+@@ -0,0 +1,72 @@
++/**
++ ******************************************************************************
++ * Xenia : Xbox 360 Emulator Research Project                                 *
++ ******************************************************************************
++ * Released under the BSD license - see LICENSE in the root for more details. *
++ ******************************************************************************
++ */
++
++#ifndef XENIA_KERNEL_XBOXKRNL_XEX_LOAD_HEADERS_H_
++#define XENIA_KERNEL_XBOXKRNL_XEX_LOAD_HEADERS_H_
++
++#include <cstdint>
++
++// Fix 230: what XexLoadImageHeaders hands back. The kernel copies an image's
++// headers into the caller's buffer and turns the header's security_offset
++// (+0x10, a file offset in the image) into the guest address of the security
++// info inside that buffer, which is how titles reach it. The XDK's DvdCache
++// (started when a title mounts its utility drive) reads
++// header->security_offset as a pointer and then the media id at +0x140; with
++// the raw offset it read guest 0xA0 + 0x140 and faulted (Tekken Tag Tournament
++// 2). Header-only so the host check drives this very code.
++namespace xe {
++namespace kernel {
++namespace xboxkrnl {
++namespace xex_load_headers {
++
++constexpr uint32_t kSecurityOffsetField = 0x10;  // xex2_header::security_offset
++constexpr uint32_t kFixedHeaderSize = 0x18;      // up to header_count
++// xex2_security_info up to and including xgd2_media_id (0x140 + 0x10).
++constexpr uint32_t kSecurityInfoThroughMediaId = 0x150;
++
++inline uint32_t LoadBE32(const uint8_t* p) {
++  return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) |
++         (uint32_t(p[2]) << 8) | uint32_t(p[3]);
++}
++inline void StoreBE32(uint8_t* p, uint32_t value) {
++  p[0] = uint8_t(value >> 24);
++  p[1] = uint8_t(value >> 16);
++  p[2] = uint8_t(value >> 8);
++  p[3] = uint8_t(value);
++}
++
++// buffer: the caller's buffer (host view), buffer_guest: its guest address,
++// bytes_copied: how many bytes of the image's headers the call put there.
++// Writes buffer_guest + security_offset into the field and returns true when
++// the security info up to and including the media id lies inside the copied
++// bytes (and after the fixed header); otherwise leaves the field as it is
++// and returns false.
++inline bool RelocateSecurityInfo(uint8_t* buffer, uint32_t buffer_guest,
++                                 uint64_t bytes_copied) {
++  if (!buffer || bytes_copied < kFixedHeaderSize) {
++    return false;
++  }
++  const uint32_t offset = LoadBE32(buffer + kSecurityOffsetField);
++  if (offset < kFixedHeaderSize ||
++      uint64_t(offset) + kSecurityInfoThroughMediaId > bytes_copied) {
++    return false;
++  }
++  const uint64_t address = uint64_t(buffer_guest) + offset;
++  if (address + kSecurityInfoThroughMediaId > 0x100000000ull) {
++    return false;
++  }
++  StoreBE32(buffer + kSecurityOffsetField, uint32_t(address));
++  return true;
++}
++
++}  // namespace xex_load_headers
++}  // namespace xboxkrnl
++}  // namespace kernel
++}  // namespace xe
++
++#endif  // XENIA_KERNEL_XBOXKRNL_XEX_LOAD_HEADERS_H_

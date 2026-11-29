@@ -68,8 +68,8 @@ jobs:
             test "$(git -C "$dir" rev-parse HEAD)" = "$revision"
           }
           mkdir -p .deps/references
-          fetch_pinned PS5_Vulkan 3f3ee69607013b345d2baa6d6a37c86745649a08
-          fetch_pinned PS5_Mesa 504adad77f969258b6deffd4ae85902fb66135aa
+          fetch_pinned PS5_Vulkan fde9e3798c2ec1d8fccc90d5067cd6060490607f
+          fetch_pinned PS5_Mesa 7b59ef27c1b09b9671bc4153c41940c3155c3af2
           fetch_pinned PS5_PayloadSDK b83202be73e930050e00de0f1b4d9ec46c0391bf
           # zlib.net intermittently serves CI runners something other than the
           # pinned archive. Seed the identical tarball from zlib's GitHub release
