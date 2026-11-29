@@ -44,5 +44,11 @@
   "deployment": {
     "model": "The eboot streams /app0/lapy.elf to the local elfldr (127.0.0.1:9021) at startup only when the setting \"Unlimited write speed (root)\" (unlimited_write=1, off by default) or the developer switch file elevate-probe.txt asks for it. On any failure the app runs at UID 1.",
     "status": "EXPERIMENTAL on the user's firmware (FW 13.60). Elevation changes kernel credentials; the stability risk is the user's to accept. On any failure the app runs at UID 1 and is never closed."
+  },
+  "modifications": {
+    "port/vendor/lapy/lapy_elevation_client.c": [
+      "2026-11-26 to 2026-11-27, fix 186: POSIX sockets in place of prospero-win's sceNet wrappers, no ps5log, an interface of its own",
+      "2026-11-28, fix 210: status_errno() gives LAPY_ELEVATION_APPLY_FAILED as EBUSY instead of EACCES"
+    ]
   }
 }

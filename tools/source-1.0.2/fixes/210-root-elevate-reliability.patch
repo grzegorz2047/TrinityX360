@@ -1,0 +1,273 @@
+diff --git a/include/xbox360ps5/elevate_probe.hpp b/include/xbox360ps5/elevate_probe.hpp
+index 5591c5e..d7bacf6 100644
+--- a/include/xbox360ps5/elevate_probe.hpp
++++ b/include/xbox360ps5/elevate_probe.hpp
+@@ -53,6 +53,17 @@ constexpr int kMaxAttemptsCeiling = 8;
+ constexpr int kTimeoutMsDefault = 8000;
+ constexpr int kTimeoutMsCeiling = 20000;
+ constexpr int kPollStepMs = 100;
++// Fix 210 (#94): about 1 start in 4 the helper's preflight found the app's second thread without its
++// credential reference yet (target_state threads=2 cred_refs=2, error=16) and refused; the client
++// gives that status (APPLY_FAILED) as EBUSY. Only EBUSY is asked again, after 150 then 300 ms, and
++// only while the first request is less than kRetryBudgetMs old: a timeout (ETIMEDOUT, EAGAIN) or a
++// refusal is never repeated, so a hung or missing helper costs no more than before. After a failed
++// request nothing is waited for (the old wait polled up to timeout_ms, 8 s, before the launcher);
++// after a confirmed one at most kSettleCapMs.
++constexpr int kMaxRequests = 3;
++constexpr int kRetryBudgetMs = 1500;
++inline constexpr int kRetryDelaysMs[] = {150, 300};
++constexpr int kSettleCapMs = 2000;
+ 
+ enum class Outcome { kOff, kCapped, kNotElevated, kElevated };
+ enum class Backend { kNone, kLapyElfldr, kAlready };
+@@ -107,6 +118,15 @@ inline Config Parse(const std::string& text) {
+   }
+   return c;
+ }
++// Fix 210: the one error asked again (the preflight race), and how long to wait for euid 0 after.
++inline bool RetryAfter(int err) { return err == EBUSY; }
++inline int RetryDelayMs(int failed_requests) {
++  return kRetryDelaysMs[failed_requests <= 1 ? 0 : 1];
++}
++inline int SettleLimitMs(bool helper_ok, int timeout_ms) {
++  if (!helper_ok || timeout_ms <= 0) return 0;
++  return timeout_ms < kSettleCapMs ? timeout_ms : kSettleCapMs;
++}
+ inline std::string DataProbeFile(const std::string& data_root, long pid) {
+   return data_root + "/.elevate-probe-write." + std::to_string(pid);
+ }
+@@ -145,6 +165,8 @@ struct Result {
+   bool helper_completed = false;  // the ELV1 client returned success
+   int helper_errno = 0;
+   int attempts = 0;
++  int requests = 0;   // fix 210: ELV1 requests made in this attempt (1 + retries)
++  int request_ms = 0; // fix 210: from the first request to the last answer
+   int waited_ms = 0, settled_ms = 0;
+ 
+   std::string Line() const {
+@@ -152,11 +174,12 @@ struct Result {
+     std::snprintf(buf, sizeof(buf),
+                   "Elevate probe (fix 186): result=%s backend=%s attempts=%d uid_before=%u "
+                   "euid_before=%u data_before=%d elevated_before=%d helper_completed=%d "
+-                  "helper_errno=%d waited_ms=%d uid_after=%u euid_after=%u data_after=%d "
+-                  "elevated_after=%d settled_ms=%d",
++                  "helper_errno=%d requests=%d request_ms=%d waited_ms=%d uid_after=%u euid_after=%u "
++                  "data_after=%d elevated_after=%d settled_ms=%d",
+                   OutcomeName(outcome), BackendName(backend), attempts, uid_before, euid_before,
+-                  (int)data_before, (int)elevated_before, (int)helper_completed, helper_errno,
+-                  waited_ms, uid_after, euid_after, (int)data_after, (int)elevated_after, settled_ms);
++                  (int)data_before, (int)elevated_before, (int)helper_completed, helper_errno, requests,
++                  request_ms, waited_ms, uid_after, euid_after, (int)data_after, (int)elevated_after,
++                  settled_ms);
+     return buf;
+   }
+ };
+@@ -207,6 +230,88 @@ Result Run(Ops& ops, const std::string& data_root, long pid) {
+   return r;
+ }
+ 
++// Fix 210 (#94): what AttemptEarly runs, host-testable. Ops: read_text(path), geteuid(), data_write(path),
++// elevate_request(pid) -> ElevateResult (the ELV1/elfldr client), sleep_ms(ms), now_ms() (a steady clock).
++// The gate is the developer switch file or the "Unlimited write speed (root)" setting (settings.txt in
++// the data folder, or the pre-fix-165 one); uid is taken as euid (186f).
++template <class Ops>
++Result RunReliable(Ops& ops, const std::string& data_root, long pid) {
++  Result r;
++  r.pid = pid;
++  const auto slurp = [&ops](const std::string& path) { return ops.read_text(path); };
++  r.config = Parse(slurp(SwitchFile(data_root)));  // the developer override (also sets attempts/timeout)
++  bool want = r.config.on;
++  if (!want) want = SettingsWantElevation(slurp(SettingsFile(data_root)));
++  if (!want) want = SettingsWantElevation(slurp(std::string(kInternalStorage) + "/settings.txt"));
++  if (!want) { r.outcome = Outcome::kOff; return r; }  // silent no-op: no setting, no switch
++  r.attempts = AttemptCounter().fetch_add(1) + 1;
++  if (r.attempts > r.config.max_attempts) { r.outcome = Outcome::kCapped; return r; }
++  r.euid_before = ops.geteuid();
++  r.uid_before = r.euid_before;
++  r.elevated_before = r.euid_before == 0;
++  if (r.elevated_before) {
++    r.backend = Backend::kAlready;
++    r.uid_after = r.euid_after = r.euid_before;
++    r.elevated_after = true;
++    r.outcome = Outcome::kElevated;
++    return r;
++  }
++  r.data_before = ops.data_write(DataProbeFile(data_root, pid));
++  const int64_t first = ops.now_ms();
++  bool root = false;
++  for (;;) {
++    const ElevateResult e = ops.elevate_request(pid);
++    ++r.requests;
++    r.helper_completed = e.ok;
++    r.helper_errno = e.ok ? 0 : (e.err ? e.err : EIO);
++    r.request_ms = int(ops.now_ms() - first);
++    root = ops.geteuid() == 0;  // between requests: a lost answer after a granted request
++    if (e.ok || root || !RetryAfter(r.helper_errno) || r.requests >= kMaxRequests) break;
++    const int delay = RetryDelayMs(r.requests);
++    if (r.request_ms + delay >= kRetryBudgetMs) break;
++    ops.sleep_ms(delay);
++  }
++  int waited = 0;
++  const int settle_limit = SettleLimitMs(r.helper_completed, r.config.timeout_ms);
++  while (!root && waited < settle_limit) {
++    ops.sleep_ms(kPollStepMs);
++    waited += kPollStepMs;
++    root = ops.geteuid() == 0;
++  }
++  r.waited_ms = waited;
++  r.euid_after = ops.geteuid();
++  r.uid_after = r.euid_after;
++  r.elevated_after = r.euid_after == 0;
++  r.data_after = ops.data_write(DataProbeFile(data_root, pid));
++  r.backend = r.elevated_after ? Backend::kLapyElfldr : Backend::kNone;
++  r.outcome = r.elevated_after ? Outcome::kElevated : Outcome::kNotElevated;
++  return r;
++}
++
++// Fix 210: AttemptEarly's one boot.log line for a result (empty for off and capped: silent).
++// errno values are the console's (FreeBSD): 16 EBUSY = the helper was busy (asked again), 13 EACCES =
++// the helper refused, 61 ECONNREFUSED = no root backend on 127.0.0.1:9021, 60 ETIMEDOUT = no answer.
++inline std::string OutcomeLine(const Result& r) {
++  char msg[288];
++  if (r.outcome == Outcome::kOff || r.outcome == Outcome::kCapped) return {};
++  if (r.backend == Backend::kAlready) {
++    return "Unlimited write speed (fix 186): already running as root (euid 0).";
++  }
++  if (r.elevated_after) {
++    std::snprintf(msg, sizeof(msg),
++                  "Unlimited write speed (fix 186): root granted (euid 0, %d request%s in %d ms, waited %d ms); "
++                  "the per-app write limit is lifted.",
++                  r.requests, r.requests == 1 ? "" : "s", r.request_ms, r.waited_ms);
++    return msg;
++  }
++  std::snprintf(msg, sizeof(msg),
++                "Unlimited write speed (fix 186): could not elevate (client errno=%d, %d request%s in %d ms; "
++                "16 = the helper was busy, 13 = it refused, a connect refusal = no root backend on "
++                "127.0.0.1:9021); running normally at UID 1.",
++                r.helper_errno, r.requests, r.requests == 1 ? "" : "s", r.request_ms);
++  return msg;
++}
++
+ #ifndef XBOX360PS5_ELEVATE_PROBE_NO_SYSTEM
+ // The one log sink the caller sets: boot.log (and the game log once it is up). AttemptEarly runs at
+ // the earliest single-threaded point, so this is the only channel for its one outcome line. 186f:
+@@ -245,70 +350,39 @@ inline bool DataWrite(const std::string& path) {
+ // or without a jailbreak backend sees nothing. On any failure it logs one calm line and carries on
+ // at UID 1 -- the app is never closed. The actual elevation is the isolated LGPL ELV1/elfldr client,
+ // called with no progress callback so it stays silent in release.
+-inline Result AttemptEarly(const std::string& data_root, void (*log)(const char*) = nullptr) {
+-  LogCb() = log;
+-  Result r;
+-  const long pid = (long)::getpid();
+-  r.pid = pid;
+-  const auto slurp = [](const std::string& path) {
++// Fix 210: the operations RunReliable takes, on the console. std:: file I/O, getpid()/geteuid() and the
++// LGPL client only, as before (186f).
++struct SystemOps {
++  std::string read_text(const std::string& path) {
+     std::ifstream f(path, std::ios::binary);
+     std::ostringstream s;
+     s << f.rdbuf();
+     return s.str();
+-  };
+-  r.config = Parse(slurp(SwitchFile(data_root)));  // the developer override (also sets attempts/timeout)
+-  // The gate: the setting (the player-facing toggle) or the developer switch file.
+-  bool want = r.config.on;
+-  if (!want) want = SettingsWantElevation(slurp(SettingsFile(data_root)));
+-  if (!want) want = SettingsWantElevation(slurp(std::string(kInternalStorage) + "/settings.txt"));
+-  if (!want) { r.outcome = Outcome::kOff; return r; }  // silent no-op: no setting, no switch
+-  if (AttemptCounter().fetch_add(1) + 1 > r.config.max_attempts) { r.outcome = Outcome::kCapped; return r; }
+-
+-  // 186f: euid is what matters for issue #80; getuid() was not probed by the toolchain, so skip it.
+-  r.euid_before = (unsigned)::geteuid();
+-  r.uid_before = r.euid_before;
+-  r.elevated_before = r.euid_before == 0;
+-
+-  if (r.elevated_before) {
+-    r.backend = Backend::kAlready;
+-    r.uid_after = r.euid_after = r.euid_before;
+-    r.elevated_after = true;
+-    r.outcome = Outcome::kElevated;
+-    Log("Unlimited write speed (fix 186): already running as root (euid 0).");
+-    return r;
+   }
+-
+-  r.data_before = DataWrite(DataProbeFile(data_root, pid));
+-  errno = 0;
+-  const int rc = lapy_elevation_request((int32_t)pid, kHelperPath, nullptr);  // silent client
+-  r.helper_completed = rc == 0;
+-  r.helper_errno = rc == 0 ? 0 : (errno ? errno : EIO);
+-
+-  int waited = 0;
+-  while ((unsigned)::geteuid() != 0 && waited < r.config.timeout_ms) {
+-    std::this_thread::sleep_for(std::chrono::milliseconds(kPollStepMs));
+-    waited += kPollStepMs;
++  unsigned geteuid() { return (unsigned)::geteuid(); }
++  bool data_write(const std::string& path) { return DataWrite(path); }
++  ElevateResult elevate_request(long pid) {
++    ElevateResult e;
++    e.attempted = true;
++    errno = 0;
++    const int rc = lapy_elevation_request((int32_t)pid, kHelperPath, nullptr);  // silent client
++    e.ok = rc == 0;
++    e.err = rc == 0 ? 0 : (errno ? errno : EIO);
++    return e;
+   }
+-  r.waited_ms = waited;
+-  r.euid_after = (unsigned)::geteuid();
+-  r.uid_after = r.euid_after;
+-  r.elevated_after = r.euid_after == 0;
+-  r.data_after = DataWrite(DataProbeFile(data_root, pid));
+-  r.backend = r.elevated_after ? Backend::kLapyElfldr : Backend::kNone;
+-  r.outcome = r.elevated_after ? Outcome::kElevated : Outcome::kNotElevated;
+-  if (r.elevated_after) {
+-    Log("Unlimited write speed (fix 186): root granted (euid 0); the per-app write limit is lifted.");
+-  } else {
+-    // One concise, diagnosable line: the client's errno tells the stage -- a connect refusal
+-    // (ECONNREFUSED) means no root backend is listening on 127.0.0.1:9021, EACCES/EPROTO mean the
+-    // handshake was reached but rejected. Still no scary multi-line trace for ordinary users.
+-    char msg[192];
+-    std::snprintf(msg, sizeof(msg),
+-                  "Unlimited write speed (fix 186): could not elevate (client errno=%d; a connect "
+-                  "refusal = no root backend on 127.0.0.1:9021); running normally at UID 1.",
+-                  r.helper_errno);
+-    Log(msg);
++  void sleep_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
++  int64_t now_ms() {
++    return std::chrono::duration_cast<std::chrono::milliseconds>(
++               std::chrono::steady_clock::now().time_since_epoch()).count();
+   }
++};
++
++inline Result AttemptEarly(const std::string& data_root, void (*log)(const char*) = nullptr) {
++  LogCb() = log;
++  SystemOps ops;
++  const Result r = RunReliable(ops, data_root, (long)::getpid());
++  const std::string line = OutcomeLine(r);
++  if (!line.empty()) Log(line.c_str());
+   return r;
+ }
+ #endif  // XBOX360PS5_ELEVATE_PROBE_NO_SYSTEM
+diff --git a/port/vendor/lapy/lapy_elevation_client.c b/port/vendor/lapy/lapy_elevation_client.c
+index af722a3..fa7232c 100644
+--- a/port/vendor/lapy/lapy_elevation_client.c
++++ b/port/vendor/lapy/lapy_elevation_client.c
+@@ -1,6 +1,9 @@
+ /* SPDX-License-Identifier: LGPL-2.1-or-later */
+ /* Modified by the TrinityX360 contributors, 2026-11-26 to 2026-11-27 (fix 186): POSIX sockets in
+- * place of prospero-win's sceNet wrappers, no ps5log, and an interface of its own. */
++ * place of prospero-win's sceNet wrappers, no ps5log, and an interface of its own.
++ * Modified by the TrinityX360 contributors, 2026-11-28 (fix 210): status_errno() gives
++ * LAPY_ELEVATION_APPLY_FAILED (the helper's preflight or apply failed; a failed rollback has a status
++ * of its own) as EBUSY instead of EACCES, so the caller can tell it from the other refusals. */
+ /* Isolated LGPL-2.1 elevation client. The ELV1 handshake and the "stream the one-shot ELF to the
+  * local elfldr, then REQUEST/PREPARE/seteuid/PREPARED/RESPONSE" sequence are adapted from
+  * prospero-win (mpereiraesaa, tag v0.3.0, rev 404cac6ebbb236d2486d2796fd28b9bd39f2caa6)
+@@ -69,6 +72,7 @@ static int status_errno(uint32_t status) {
+     case LAPY_ELEVATION_TARGET_MISMATCH: return ESRCH;
+     case LAPY_ELEVATION_UNAVAILABLE: return ENOENT;
+     case LAPY_ELEVATION_PREPARE_FAILED: return EPERM;
++    case LAPY_ELEVATION_APPLY_FAILED: return EBUSY;
+     case LAPY_ELEVATION_TRANSPORT_ERROR: return ETIMEDOUT;
+     case LAPY_ELEVATION_OK: return 0;
+     default: return EACCES;
