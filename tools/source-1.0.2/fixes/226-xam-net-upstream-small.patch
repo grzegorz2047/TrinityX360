@@ -1,0 +1,320 @@
+Fix 226 (issue #89, 1.0.8 upstream pack): four small XAM, network and VFS fixes from
+AdrianCassar/xenia-canary (Xenia Canary netplay; BSD-3-Clause, Xenia authors).
+
+1. Raw cache partitions report the cluster size a title formatted them with
+   (71307c70c0, "[VFS] Report FATX cluster size written to NullDevice cache partitions",
+   branch netplay_canary_experimental_utility_drive).
+   What went wrong: \Device\Harddisk0\Partition0, Cache0 and Cache1 are one NullDevice that
+   swallows all I/O and always reported 0x80 sectors per allocation unit (64 KiB clusters).
+   A title that formats a cache partition for XMountUtilityDrive (XapiFormatFATVolumeEx writes
+   a FATX "XTAF" header at offset 0) then checks NtQueryVolumeInformationFile's
+   BytesPerSector * SectorsPerAllocationUnit against the cluster size it asked for
+   (XapiValidateDiskPartitionEx; Titanfall asks for 0x1000), so any title asking for clusters
+   other than 64 KiB failed its utility drive mount.
+   What changes: NullFile::WriteSync reads SectorsPerCluster (big-endian, byte 8) from an XTAF
+   header written at offset 0 and the device reports it from then on. Unlike upstream the
+   value is kept in a std::atomic (written by the formatting thread, read by any other) and
+   only a non-zero power of two is taken (NullDevice::FormattedSectorsPerCluster). Until a
+   title formats a partition, and for every title that formats with 64 KiB clusters, the
+   answer stays 0x80 as before; the device is made anew at each launch (CompleteLaunch), so the
+   value does not carry over to the next game. Our utility cache (utility_cache.hpp, fixes
+   150c-150g and 172) mounts \CACHE0, \CACHE1 and \CACHE as host or memory devices and is not
+   touched: only the raw null partitions change.
+
+2. XamGetCountry reads the country as one byte (ecbb5c4458, "[XAM] Read XamGetCountry as a
+   single byte").
+   What went wrong: XCONFIG_USER_COUNTRY is a 1-byte setting and XConfig::ReadSetting<T>
+   returns 0 when sizeof(T) differs from the field size; XamGetCountry read it as uint32_t,
+   so every title saw country 0. Every other read of the setting already uses uint8_t.
+
+3. getsockname/getpeername accept a null length (a29f664b99, "[NET] Ignore the guest's
+   namelen in getsockname and getpeername").
+   What went wrong: both read *addrlen_ptr before the call; a title passing a null length made
+   the host read guest address 0. Now the host call always gets sizeof(XSOCKADDR_IN) (the
+   address written back is always an XSOCKADDR_IN) and the length is written back only when
+   the pointer is not null.
+
+4. XNet peer cache under a lock, no empty entries (e38dcae7c3, "[XNet] Avoid caching empty
+   lookups in XNetInAddrToXnAddr").
+   What went wrong: XLiveAPI::macAddressCache and sessionIdCache (static std::maps) were read
+   and written by XNetInAddrToXnAddr from several guest threads and cleared by
+   clearXnaddrCache with no lock (a data race on a std::map: heap corruption or a crash in
+   online/system-link titles), and operator[] reads inserted empty entries, so a peer looked up
+   before the server knew it was never looked up again.
+   What changes: both maps are used under the new XLiveAPI::xnaddrCacheMutex (the FindPlayer
+   request itself runs without it), lookups use find() and answer 0 when the peer is not
+   cached. A peer without a cached MAC address is now asked of the server again on the next
+   call, as upstream does.
+
+Regular games: titles that never format a raw cache partition, never call XamGetCountry, pass a
+length to getsockname/getpeername and do not use XNet peer lookups behave exactly as before.
+Titles that call XamGetCountry now see the console's configured country instead of 0.
+
+Host check: tools/check-xam-net-upstream-small.cpp (the real NullDevice/NullEntry/NullFile and
+XConfig code, plus the changed sources).
+
+diff --git a/.deps/xenia-canary/src/xenia/kernel/XLiveAPI.cpp b/.deps/xenia-canary/src/xenia/kernel/XLiveAPI.cpp
+--- a/.deps/xenia-canary/src/xenia/kernel/XLiveAPI.cpp
++++ b/.deps/xenia-canary/src/xenia/kernel/XLiveAPI.cpp
+@@ -457,6 +457,7 @@ uint16_t XLiveAPI::GetPlayerPort() const { return 36000; }
+ int8_t XLiveAPI::GetVersionStatus() const { return version_status_; }
+ 
+ void XLiveAPI::clearXnaddrCache() {
++  std::lock_guard lock(xnaddrCacheMutex);  // fix 226
+   sessionIdCache.clear();
+   macAddressCache.clear();
+ }
+diff --git a/.deps/xenia-canary/src/xenia/kernel/XLiveAPI.h b/.deps/xenia-canary/src/xenia/kernel/XLiveAPI.h
+--- a/.deps/xenia-canary/src/xenia/kernel/XLiveAPI.h
++++ b/.deps/xenia-canary/src/xenia/kernel/XLiveAPI.h
+@@ -11,6 +11,7 @@
+ #define XENIA_KERNEL_XLIVEAPI_H_
+ 
+ #include <future>
++#include <mutex>  // fix 226
+ #include <span>
+ #include <thread>
+ #include <unordered_set>
+@@ -289,6 +290,8 @@ class XLiveAPI {
+ 
+   inline static std::map<uint32_t, uint64_t> sessionIdCache = {};
+   inline static std::map<uint32_t, uint64_t> macAddressCache = {};
++  // Fix 226 (from AdrianCassar/xenia-canary e38dcae7c3): guards both caches.
++  inline static std::mutex xnaddrCacheMutex;
+ 
+  private:
+   const std::string default_local_server_ = "192.168.0.1:36000/";
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xam/xam_locale.cc b/.deps/xenia-canary/src/xenia/kernel/xam/xam_locale.cc
+--- a/.deps/xenia-canary/src/xenia/kernel/xam/xam_locale.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xam/xam_locale.cc
+@@ -674,8 +674,11 @@ pointer_result_t XamGetLanguageTypefacePatch_entry(dword_t language) {
+ }
+ DECLARE_XAM_EXPORT1(XamGetLanguageTypefacePatch, kNone, kSketchy);
+ 
++// Xbox360PS5, fix 226 (from AdrianCassar/xenia-canary ecbb5c4458): the
++// country is a 1-byte setting, and ReadSetting returns 0 for a type of another
++// size, so this always answered country 0.
+ dword_result_t XamGetCountry_entry() {
+-  return kernel_state()->xconfig()->ReadSetting<uint32_t>(
++  return kernel_state()->xconfig()->ReadSetting<uint8_t>(
+       XCONFIG_USER_CATEGORY,
+       XCONFIG_USER_CATEGORY_ENTRIES::XCONFIG_USER_COUNTRY);
+ }
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xam/xam_net.cc b/.deps/xenia-canary/src/xenia/kernel/xam/xam_net.cc
+--- a/.deps/xenia-canary/src/xenia/kernel/xam/xam_net.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xam/xam_net.cc
+@@ -979,24 +979,36 @@ dword_result_t NetDll_XNetInAddrToXnAddr_entry(dword_t caller, dword_t in_addr,
+   const uint64_t cached_session_id =
+       kernel_state()->GetXboxLiveAPI()->GetSystemlinkID();
+ 
++  const uint32_t online_ip = xn_addr->inaOnline.s_addr;
++
++  // Xbox360PS5, fix 226 (from AdrianCassar/xenia-canary e38dcae7c3): the
++  // caches are shared by every guest thread, so they are used under
++  // xnaddrCacheMutex, and a lookup no longer inserts an empty entry
++  // (operator[]). Lookups return 0 when not cached.
++  auto get_cached = [](const std::map<uint32_t, uint64_t>& cache,
++                       uint32_t ip) -> uint64_t {
++    std::lock_guard lock(XLiveAPI::xnaddrCacheMutex);
++    const auto it = cache.find(ip);
++    return it != cache.end() ? it->second : 0;
++  };
++
+   // Find cached online IP?
+-  if (XLiveAPI::macAddressCache.find(xn_addr->inaOnline.s_addr) ==
+-      XLiveAPI::macAddressCache.end()) {
++  if (!get_cached(XLiveAPI::macAddressCache, online_ip)) {
+     const auto player = kernel_state()->GetXboxLiveAPI()->FindPlayer(
+         ip_to_string(xn_addr->inaOnline));
+ 
++    std::lock_guard lock(XLiveAPI::xnaddrCacheMutex);
++
+     // FIXME
+     if (!cached_session_id || EXPLICIT_XBOXLIVE_KEY) {
+       IsValidXNKID(player->SessionID());
+ 
+       if (player->SessionID()) {
+-        XLiveAPI::sessionIdCache[xn_addr->inaOnline.s_addr] =
+-            player->SessionID();
++        XLiveAPI::sessionIdCache[online_ip] = player->SessionID();
+       }
+ 
+       if (player->MacAddress()) {
+-        XLiveAPI::macAddressCache[xn_addr->inaOnline.s_addr] =
+-            player->MacAddress();
++        XLiveAPI::macAddressCache[online_ip] = player->MacAddress();
+       }
+     } else {
+       // Remote mac missing for systemlink!
+@@ -1004,19 +1016,13 @@ dword_result_t NetDll_XNetInAddrToXnAddr_entry(dword_t caller, dword_t in_addr,
+       //
+       // If we're connected to server then use it
+       if (player->MacAddress()) {
+-        XLiveAPI::macAddressCache[xn_addr->inaOnline.s_addr] =
+-            player->MacAddress();
++        XLiveAPI::macAddressCache[online_ip] = player->MacAddress();
+       }
+     }
+   }
+ 
+-  const uint64_t remote_mac =
+-      XLiveAPI::macAddressCache[xn_addr->inaOnline.s_addr];
+-  MacAddress mac = MacAddress(static_cast<uint64_t>(0));
+-
+-  if (remote_mac) {
+-    mac = MacAddress(XLiveAPI::macAddressCache[xn_addr->inaOnline.s_addr]);
+-  }
++  const MacAddress mac =
++      MacAddress(get_cached(XLiveAPI::macAddressCache, online_ip));
+ 
+   std::memcpy(xn_addr->abEnet, mac.raw(), MacAddress::MacAddressSize);
+ 
+@@ -1028,7 +1034,7 @@ dword_result_t NetDll_XNetInAddrToXnAddr_entry(dword_t caller, dword_t in_addr,
+     if (cached_session_id) {
+       session_id = cached_session_id;
+     } else {
+-      session_id = XLiveAPI::sessionIdCache[xn_addr->inaOnline.s_addr];
++      session_id = get_cached(XLiveAPI::sessionIdCache, online_ip);
+     }
+ 
+     memcpy(sessionId_ptr, &session_id, sizeof(uint64_t));
+@@ -2635,14 +2641,19 @@ dword_result_t NetDll_getpeername_entry(dword_t caller, dword_t socket_handle,
+     return -1;
+   }
+ 
+-  socklen_t native_len = *addrlen_ptr;
++  // The guest's length is ignored and may be null, the whole address is
++  // always written. Xbox360PS5, fix 226 (from AdrianCassar/xenia-canary
++  // a29f664b99): a null length read guest address 0.
++  socklen_t native_len = sizeof(XSOCKADDR_IN);
+   X_STATUS status = socket->GetPeerName(addr_ptr, &native_len);
+   if (XFAILED(status)) {
+     XThread::SetLastError(socket->XWSAGetLastError());
+     return -1;
+   }
+ 
+-  *addrlen_ptr = native_len;
++  if (addrlen_ptr) {
++    *addrlen_ptr = native_len;
++  }
+   return 0;
+ }
+ DECLARE_XAM_EXPORT1(NetDll_getpeername, kNetworking, kImplemented);
+@@ -2664,14 +2675,19 @@ dword_result_t NetDll_getsockname_entry(dword_t caller, dword_t socket_handle,
+     return -1;
+   }
+ 
+-  socklen_t native_len = *addrlen_ptr;
++  // The guest's length is ignored and may be null, the whole address is
++  // always written. Xbox360PS5, fix 226 (from AdrianCassar/xenia-canary
++  // a29f664b99): a null length read guest address 0.
++  socklen_t native_len = sizeof(XSOCKADDR_IN);
+   X_STATUS status = socket->GetSockName(addr_ptr, &native_len);
+   if (XFAILED(status)) {
+     XThread::SetLastError(socket->XWSAGetLastError());
+     return -1;
+   }
+ 
+-  *addrlen_ptr = native_len;
++  if (addrlen_ptr) {
++    *addrlen_ptr = native_len;
++  }
+   return 0;
+ }
+ DECLARE_XAM_EXPORT1(NetDll_getsockname, kNetworking, kImplemented);
+diff --git a/.deps/xenia-canary/src/xenia/vfs/devices/null_device.h b/.deps/xenia-canary/src/xenia/vfs/devices/null_device.h
+--- a/.deps/xenia-canary/src/xenia/vfs/devices/null_device.h
++++ b/.deps/xenia-canary/src/xenia/vfs/devices/null_device.h
+@@ -10,8 +10,10 @@
+ #ifndef XENIA_VFS_DEVICES_NULL_DEVICE_H_
+ #define XENIA_VFS_DEVICES_NULL_DEVICE_H_
+ 
++#include <atomic>
+ #include <string>
+ 
++#include "xenia/base/memory.h"
+ #include "xenia/vfs/device.h"
+ 
+ namespace xe {
+@@ -39,8 +41,23 @@ class NullDevice : public Device {
+   uint32_t available_allocation_units() const override { return 0x10; }
+ 
+   // STFC/cache code seems to require the product of the next two to equal
+-  // 0x10000
+-  uint32_t sectors_per_allocation_unit() const override { return 0x80; }
++  // 0x10000. XapiValidateDiskPartitionEx (FATX utility drive) instead requires
++  // it to equal the dwBytesPerCluster passed to XMountUtilityDrive, so this is
++  // updated from the SectorsPerCluster the game writes when formatting.
++  // Xbox360PS5, fix 226 (from AdrianCassar/xenia-canary 71307c70c0): until a
++  // game formats a cache partition it stays 0x80 (64 KiB clusters), as before.
++  // Atomic: written by the formatting guest thread, read by any other.
++  uint32_t sectors_per_allocation_unit() const override {
++    return sectors_per_allocation_unit_.load(std::memory_order_relaxed);
++  }
++  void set_sectors_per_allocation_unit(uint32_t value) {
++    sectors_per_allocation_unit_.store(value, std::memory_order_relaxed);
++  }
++  // A FATX ("XTAF") volume header written at offset 0 of a raw partition:
++  // the SectorsPerCluster it gives (big-endian, at byte 8), or 0 when the
++  // write is no such header or the value is not a power of two.
++  static uint32_t FormattedSectorsPerCluster(const uint8_t* data, size_t size,
++                                             size_t byte_offset);
+ 
+   // STFC requires <= 0x1000
+   uint32_t bytes_per_sector() const override { return 0x200; }
+@@ -49,8 +66,25 @@ class NullDevice : public Device {
+   std::string name_;
+   std::unique_ptr<Entry> root_entry_;
+   std::vector<std::string> null_paths_;
++  std::atomic<uint32_t> sectors_per_allocation_unit_{0x80};
+ };
+ 
++inline uint32_t NullDevice::FormattedSectorsPerCluster(const uint8_t* data,
++                                                       size_t size,
++                                                       size_t byte_offset) {
++  constexpr uint32_t kFatxMagic = 0x58544146;  // "XTAF"
++  if (byte_offset != 0 || size < 12 ||
++      xe::load_and_swap<uint32_t>(data) != kFatxMagic) {
++    return 0;
++  }
++  const uint32_t sectors_per_cluster = xe::load_and_swap<uint32_t>(data + 8);
++  if (!sectors_per_cluster ||
++      (sectors_per_cluster & (sectors_per_cluster - 1))) {
++    return 0;
++  }
++  return sectors_per_cluster;
++}
++
+ }  // namespace vfs
+ }  // namespace xe
+ 
+diff --git a/.deps/xenia-canary/src/xenia/vfs/devices/null_file.cc b/.deps/xenia-canary/src/xenia/vfs/devices/null_file.cc
+--- a/.deps/xenia-canary/src/xenia/vfs/devices/null_file.cc
++++ b/.deps/xenia-canary/src/xenia/vfs/devices/null_file.cc
+@@ -9,6 +9,7 @@
+ 
+ #include "xenia/vfs/devices/null_file.h"
+ 
++#include "xenia/vfs/devices/null_device.h"  // fix 226
+ #include "xenia/vfs/devices/null_entry.h"
+ 
+ namespace xe {
+@@ -37,6 +38,18 @@ X_STATUS NullFile::WriteSync(std::span<const uint8_t> buffer,
+     return X_STATUS_ACCESS_DENIED;
+   }
+ 
++  // XapiFormatFATVolumeEx writes a FATX header at offset 0 when formatting a
++  // cache partition. The game then checks NtQueryVolumeInformationFile's
++  // SectorsPerAllocationUnit * BytesPerSector against its requested cluster
++  // size (e.g. Titanfall uses 0x1000), so report back what was written.
++  // Xbox360PS5, fix 226 (from AdrianCassar/xenia-canary 71307c70c0).
++  if (const uint32_t sectors_per_cluster =
++          NullDevice::FormattedSectorsPerCluster(buffer.data(), buffer.size(),
++                                                 byte_offset)) {
++    static_cast<NullDevice*>(entry_->device())
++        ->set_sectors_per_allocation_unit(sectors_per_cluster);
++  }
++
+   return X_STATUS_SUCCESS;
+ }
+ 
