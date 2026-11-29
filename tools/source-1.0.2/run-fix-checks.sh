@@ -264,6 +264,7 @@ checks=(
   check-favorites.cpp              # fix 207
   check-stick-tuning.cpp           # fix 208
   check-picture-features.cpp       # fix 213
+  check-swapchain-pipeline-reuse.cpp  # fix 218
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -501,6 +502,7 @@ declare -A fix_of=(
   [check-favorites.cpp]=207
   [check-stick-tuning.cpp]=208
   [check-picture-features.cpp]=213
+  [check-swapchain-pipeline-reuse.cpp]=218
 )
 skipped_fixes=$("$python" -I -c 'import json, sys, os
 report = json.load(open(sys.argv[1], encoding="utf-8"))
