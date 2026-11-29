@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: MIT
-// Fix 226 (tools/source-1.0.2/fixes/226-xam-net-upstream-small.patch): four small XAM, network and
-// VFS fixes from AdrianCassar/xenia-canary (BSD-3-Clause, Xenia authors):
-//  - 71307c70c0: the raw cache partitions (\Device\Harddisk0\Cache0, Cache1, Partition0, one
-//    NullDevice) always reported 0x80 sectors per allocation unit (64 KiB clusters). A title that
-//    formats a cache partition for XMountUtilityDrive (XapiFormatFATVolumeEx writes an "XTAF" FATX
-//    header at offset 0) then checks BytesPerSector * SectorsPerAllocationUnit against the cluster
-//    size it asked for (Titanfall: 0x1000), so a title asking for anything but 64 KiB failed its
-//    utility drive mount. Now the device reports the SectorsPerCluster the title wrote;
+// Fix 226 (tools/source-1.0.2/fixes/226-xam-net-upstream-small.patch): three small XAM and network
+// fixes from AdrianCassar/xenia-canary (BSD-3-Clause, Xenia authors):
 //  - ecbb5c4458: XamGetCountry read the 1-byte country setting as uint32_t, and XConfig::ReadSetting
 //    answers 0 for a type of another size: every title saw country 0;
 //  - a29f664b99: getsockname/getpeername read the guest's length through a pointer the guest may
@@ -18,14 +12,18 @@
 //    with find(). Ours on top: a peer the server did not know is asked for again only after a
 //    pause (xbox360ps5/xnet_peer_retry.hpp), not on every call, since each ask is a blocking
 //    players/find request.
+// Dropped from the fix after a console test: 71307c70c0 (the raw cache partitions report the
+// SectorsPerCluster a title writes in an XTAF header). It let Tekken Tag Tournament 2 mount its
+// utility drive with 32 KiB clusters, and the disc cache that then started crashed in our
+// XexLoadImageHeaders (fix 230's bug). It may come back only together with fix 230.
 // Here, run from the assembled tree's root:
 //  (a) the REAL NullDevice, NullEntry and NullFile (null_device.cc, null_entry.cc, null_file.cc,
-//      device.cc; the base Entry/File members they use are minimal stand-ins below): the device is
-//      mounted with the emulator's three null paths, a write handle on Cache0 gets an XTAF header
-//      with 8 sectors per cluster, and the device then reports 8 (8 * 0x200 = 0x1000); before any
-//      format, and after writes that are no header (offset not 0, short, other magic, 0 or
-//      not a power of two sectors), it stays 0x80; a read-only handle is denied and changes
-//      nothing; a later format with 0x80 brings 64 KiB back; a fresh device starts at 0x80;
+//      device.cc; the base Entry/File members they use are minimal stand-ins below), mounted with
+//      the emulator's three null paths, still report the fixed 64 KiB cluster (0x80 sectors of
+//      0x200 bytes) before and after XTAF headers with 8, 0x40 and 1 sectors per cluster on
+//      \Cache0, \Cache1 and \Partition0; NullDevice has no set_sectors_per_allocation_unit or
+//      FormattedSectorsPerCluster and null_device.h still answers "return 0x80;", so 71307c70c0
+//      cannot come back unnoticed (it must come with fix 230 and this part changed with it);
 //  (b) the REAL XConfig (xconfig.cc, on a temporary settings file): the country field is one byte,
 //      ReadSetting<uint32_t> of it answers 0 (the old XamGetCountry) and ReadSetting<uint8_t>
 //      answers the country written, for several countries;
@@ -33,9 +31,7 @@
 //      kernel read a type of the field's size; getsockname/getpeername never read *addrlen_ptr and
 //      write it only under "if (addrlen_ptr)", with native_len = sizeof(XSOCKADDR_IN); every use of
 //      macAddressCache/sessionIdCache (member call or subscript) in the kernel sits in a scope that
-//      holds xnaddrCacheMutex, and no subscript of them is read; the volume query still reports
-//      the device's sectors_per_allocation_unit(); the emulator still mounts the NullDevice with
-//      Partition0, Cache0 and Cache1;
+//      holds xnaddrCacheMutex, and no subscript of them is read;
 //  (d) the REAL PeerLookupRetry (xnet_peer_retry.hpp): the pause after a miss (at least 2 s,
 //      four times the request, at most 120 s), a found peer forgotten, at most 256 addresses
 //      (ended pauses dropped first); a title resolving one peer every 16 ms for 60 s against a
@@ -44,11 +40,10 @@
 //      cached-empty answer: never found); a server that never answers (30 s timeout) takes at
 //      most a fifth of the title's time; XNetInAddrToXnAddr asks only when MayAsk says so and
 //      notes every answer, and clearXnaddrCache clears the pauses too.
-// A tree without fix 226 (no NullDevice::set_sectors_per_allocation_unit) is skipped, unless its
-// SOURCES.json lists fix 226 as applied (then it fails); "--run-without-fix" runs it there anyway,
-// and it fails: 0x10000 after a 0x1000-byte-cluster format, XamGetCountry's uint32_t read,
-// getsockname's *addrlen_ptr read, the caches used without a lock and read by subscript, no
-// retry pause.
+// A tree without fix 226 (no xbox360ps5/xnet_peer_retry.hpp) is skipped, unless its SOURCES.json
+// lists fix 226 as applied (then it fails); "--run-without-fix" runs it there anyway, and it
+// fails: XamGetCountry's uint32_t read, getsockname's *addrlen_ptr read, the caches used without a
+// lock and read by subscript, no retry pause (part (a) passes there: the base tree reports 64 KiB).
 #define FMT_HEADER_ONLY
 #undef NDEBUG
 #include <cstddef>
@@ -203,20 +198,26 @@ std::string Hex(uint64_t value) {
   return text;
 }
 
-// ---- (a) the null device -------------------------------------------------------------------
+// ---- (a) the null device keeps 64 KiB clusters ---------------------------------------------
 
-std::vector<uint8_t> FatxHeader(uint32_t sectors_per_cluster, uint32_t magic = 0x58544146) {
+std::string Squeezed(const std::string& text);
+
+std::vector<uint8_t> FatxHeader(uint32_t sectors_per_cluster) {
   std::vector<uint8_t> header(0x1000, 0);
-  xe::store_and_swap<uint32_t>(header.data(), magic);
+  xe::store_and_swap<uint32_t>(header.data(), 0x58544146);  // "XTAF"
   xe::store_and_swap<uint32_t>(header.data() + 4, 0x12345678);  // serial number
   xe::store_and_swap<uint32_t>(header.data() + 8, sectors_per_cluster);
   xe::store_and_swap<uint32_t>(header.data() + 12, 1);  // root directory cluster
   return header;
 }
 
+// What 71307c70c0 (fix 226's dropped part 1) added to NullDevice.
 template <class Device>
-constexpr bool kHasFix226 = requires(Device& device) {
+constexpr bool kReportsFormattedCluster = requires(Device& device) {
   device.set_sectors_per_allocation_unit(8u);
+};
+template <class Device>
+constexpr bool kParsesFatxHeader = requires {
   Device::FormattedSectorsPerCluster(static_cast<const uint8_t*>(nullptr), size_t{0}, size_t{0});
 };
 
@@ -256,76 +257,44 @@ X_STATUS Write(xe::vfs::Entry* entry, uint32_t access, const std::vector<uint8_t
   return status;
 }
 
+// Fix 226 no longer carries 71307c70c0: with it, Tekken Tag Tournament 2 mounted its utility drive
+// (32 KiB clusters), and the disc cache that then started crashed in XexLoadImageHeaders (fix 230's
+// bug). It may come back only together with fix 230, and then this part must change with it.
 template <class Device>
 void CheckNullDevice() {
   using xe::vfs::FileAccess;
   const uint32_t write = FileAccess::kFileReadData | FileAccess::kFileWriteData;
+  Expect(!kReportsFormattedCluster<Device> && !kParsesFatxHeader<Device>,
+         "NullDevice has no set_sectors_per_allocation_unit / FormattedSectorsPerCluster "
+         "(71307c70c0 stays out without fix 230)");
+  const std::string header =
+      Squeezed(Read(".deps/xenia-canary/src/xenia/vfs/devices/null_device.h"));
+  Expect(header.find("uint32_tsectors_per_allocation_unit()constoverride{return0x80;}") !=
+             std::string::npos,
+         "null_device.h still answers sectors_per_allocation_unit() with a fixed 0x80");
+
   Volume volume = Mount();
   if (!volume.cache0) return;
   const auto& device = *volume.device;
-  Expect(device.bytes_per_sector() == 0x200, "512 bytes per sector (XCTD's assert)");
-  Expect(device.sectors_per_allocation_unit() == 0x80,
-         "before a format: 0x80 sectors per allocation unit (64 KiB, the STFC/cache value)");
-
-  // A title formats Cache0 with 4 KiB clusters (Titanfall's XMountUtilityDrive(…, 0x1000, …)).
-  Expect(Write(volume.cache0, write, FatxHeader(8), 0) == X_STATUS_SUCCESS,
-         "the XTAF header write on \\Cache0 succeeds");
-  const uint32_t after_format = ClusterBytes(device);
-  Expect(device.sectors_per_allocation_unit() == 8 && after_format == 0x1000,
-         "after an XTAF header with 8 sectors per cluster: BytesPerSector * SectorsPerAllocationUnit "
-         "= 0x1000 (reported " + Hex(after_format) + ")");
-
-  // Writes that are no FATX header leave the value alone.
-  struct Case {
-    const char* what;
-    std::vector<uint8_t> data;
-    size_t offset;
+  Expect(device.bytes_per_sector() == 0x200 && device.sectors_per_allocation_unit() == 0x80 &&
+             ClusterBytes(device) == 0x10000,
+         "before a format: 0x80 sectors of 0x200 bytes (64 KiB clusters, the STFC/cache value)");
+  // Titanfall formats with 4 KiB clusters (8 sectors), Tekken Tag Tournament 2 with 32 KiB (0x40).
+  struct Format {
+    xe::vfs::Entry* entry;
+    const char* name;
+    uint32_t sectors;
   };
-  const std::vector<uint8_t> header_0x20 = FatxHeader(0x20);
-  std::vector<Case> not_headers = {
-      {"the same header at offset 0x200", FatxHeader(0x20), 0x200},
-      {"another magic (\"FATX\" spelt the other way)", FatxHeader(0x20, 0x46415458), 0},
-      {"0 sectors per cluster", FatxHeader(0), 0},
-      {"3 sectors per cluster (not a power of two)", FatxHeader(3), 0},
-      {"0x30 sectors per cluster (not a power of two)", FatxHeader(0x30), 0},
-      {"a write of 11 bytes", std::vector<uint8_t>(header_0x20.begin(), header_0x20.begin() + 11), 0},
-      {"zeros at offset 0", std::vector<uint8_t>(0x1000, 0), 0},
-      {"an empty write", {}, 0},
-  };
-  for (const Case& c : not_headers) {
-    Write(volume.cache1, write, c.data, c.offset);
-    Expect(device.sectors_per_allocation_unit() == 8, std::string("unchanged by ") + c.what);
-  }
-
-  // A handle without write access is denied and changes nothing.
-  Expect(Write(volume.cache0, FileAccess::kFileReadData, FatxHeader(0x20), 0) ==
-             X_STATUS_ACCESS_DENIED,
-         "a read-only handle's write is denied");
-  Expect(device.sectors_per_allocation_unit() == 8, "and changes nothing");
-
-  // Other cluster sizes, then 64 KiB again.
-  for (uint32_t sectors : {1u, 0x20u, 0x40u, 0x80u}) {
-    Write(volume.cache1, write, FatxHeader(sectors), 0);
-    Expect(device.sectors_per_allocation_unit() == sectors,
-           "a format with " + Hex(sectors) + " sectors per cluster is reported back");
-  }
-  Expect(ClusterBytes(device) == 0x10000, "a 64 KiB format brings the old answer back");
-
-  // Each launch mounts a new device (CompleteLaunch), which starts at 0x80 again.
-  Write(volume.cache0, write, FatxHeader(8), 0);
-  Volume next = Mount();
-  Expect(next.device && next.device->sectors_per_allocation_unit() == 0x80,
-         "a newly mounted device starts at 0x80, whatever the last one was told");
-
-  // The parser itself.
-  if constexpr (kHasFix226<Device>) {
-    const auto header = FatxHeader(0x10);
-    Expect(Device::FormattedSectorsPerCluster(header.data(), header.size(), 0) == 0x10,
-           "FormattedSectorsPerCluster reads byte 8 big-endian");
-    Expect(Device::FormattedSectorsPerCluster(header.data(), 12, 0) == 0x10,
-           "a 12-byte header is enough");
-    Expect(Device::FormattedSectorsPerCluster(header.data(), header.size(), 1) == 0,
-           "offset 1 is no header");
+  for (const Format& format : {Format{volume.cache0, "\\Cache0", 8},
+                               Format{volume.cache1, "\\Cache1", 0x40},
+                               Format{volume.partition0, "\\Partition0", 1}}) {
+    Expect(Write(format.entry, write, FatxHeader(format.sectors), 0) == X_STATUS_SUCCESS,
+           std::string("the XTAF header write on ") + format.name + " succeeds");
+    const uint32_t reported = ClusterBytes(device);
+    Expect(device.sectors_per_allocation_unit() == 0x80 && reported == 0x10000,
+           std::string("after an XTAF header with ") + Hex(format.sectors) +
+               " sectors per cluster on " + format.name +
+               ": still 64 KiB clusters (reported " + Hex(reported) + ")");
   }
 }
 
@@ -498,24 +467,6 @@ void CheckCacheLockSources() {
   Expect(subscript_reads == 0, "no subscript of them is read (no empty entry is cached)");
 }
 
-void CheckWiringSources() {
-  const std::string info = Squeezed(Read(std::string(kKernel) + "/xboxkrnl/xboxkrnl_io_info.cc"));
-  Expect(info.find("info->sectors_per_allocation_unit=device->sectors_per_allocation_unit();") !=
-             std::string::npos,
-         "NtQueryVolumeInformationFile reports the device's sectors_per_allocation_unit()");
-  const std::string emulator = Squeezed(Read(".deps/xenia-canary/src/xenia/emulator.cc"));
-  Expect(emulator.find("std::string(\"\\\\Partition0\"),std::string(\"\\\\Cache0\"),std::string("
-                       "\"\\\\Cache1\")") != std::string::npos &&
-             emulator.find("std::make_unique<vfs::NullDevice>(\"\\\\Device\\\\Harddisk0\",null_paths)") !=
-                 std::string::npos,
-         "the emulator mounts one NullDevice for Partition0, Cache0 and Cache1");
-  const std::string null_file = Squeezed(Read(".deps/xenia-canary/src/xenia/vfs/devices/null_file.cc"));
-  Expect(null_file.find("NullDevice::FormattedSectorsPerCluster(buffer.data(),buffer.size(),byte_offset)") !=
-                 std::string::npos &&
-             null_file.find("set_sectors_per_allocation_unit(sectors_per_cluster)") != std::string::npos,
-         "NullFile::WriteSync passes the header's cluster size to its device");
-}
-
 // ---- (d) the retry pause -------------------------------------------------------------------
 
 #if HAVE_PEER_RETRY
@@ -663,12 +614,12 @@ bool TreeListsFix226() {
 
 template <class Device>
 int Run(bool run_without_fix) {
-  constexpr bool with_fix = kHasFix226<Device>;
+  constexpr bool with_fix = HAVE_PEER_RETRY;
   if constexpr (!with_fix) {
     if (!run_without_fix) {
       if (TreeListsFix226()) {
-        std::printf("FAIL: SOURCES.json lists fix 226 as applied, but null_device.h has no "
-                    "set_sectors_per_allocation_unit / FormattedSectorsPerCluster\n");
+        std::printf("FAIL: SOURCES.json lists fix 226 as applied, but the tree has no "
+                    "xbox360ps5/xnet_peer_retry.hpp\n");
         return 1;
       }
       std::printf("skip check-xam-net-upstream-small (fix 226 left out of this tree)\n");
@@ -680,7 +631,6 @@ int Run(bool run_without_fix) {
   CheckCountrySources();
   CheckSocketNameSources();
   CheckCacheLockSources();
-  CheckWiringSources();
 #if HAVE_PEER_RETRY
   CheckPeerRetry();
 #else
