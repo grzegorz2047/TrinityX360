@@ -261,6 +261,7 @@ checks=(
   check-xna-context-and-xam-wait.cpp  # fix 222
   check-jit-upstream-small.cpp     # fix 223
   check-gpu-upstream-small.cpp     # fix 224
+  check-vulkan-tess-control-points.cpp # fix 224b
   check-kernel-upstream-small.cpp  # fix 225
   check-xam-net-upstream-small.cpp # fix 226
 )
@@ -492,6 +493,7 @@ declare -A fix_of=(
   [check-xna-context-and-xam-wait.cpp]="191 222"
   [check-jit-upstream-small.cpp]=223
   [check-gpu-upstream-small.cpp]=224
+  [check-vulkan-tess-control-points.cpp]=224b
   # check-kernel-upstream-small.cpp: no entry; its 225, 225b and 225c parts each skip
   # themselves when that fix is left out, so the other two are still checked.
   [check-xam-net-upstream-small.cpp]=226

@@ -266,6 +266,7 @@ on:
       - 'tools/check-xna-context-and-xam-wait.cpp'
       - 'tools/check-jit-upstream-small.cpp'
       - 'tools/check-gpu-upstream-small.cpp'
+      - 'tools/check-vulkan-tess-control-points.cpp'
       - 'tools/check-kernel-upstream-small.cpp'
       - 'tools/check-xam-net-upstream-small.cpp'
       - 'assets/patches/**'
