@@ -262,6 +262,7 @@ checks=(
   check-saves-zip.cpp              # fix 205
   check-stick-tuning.cpp           # fix 208
   check-picture-features.cpp       # fix 213
+  check-web-upload.cpp             # fix 212
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -305,6 +306,7 @@ declare -A arguments=(
   [check-saves-zip.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-stick-tuning.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-picture-features.cpp]="$repo/tools/source-1.0.2/english/lang"
+  [check-web-upload.cpp]="$repo/tools/source-1.0.2/english/lang"
 )
 # The fix each of these checks belongs to: when a test build leaves that fix out
 # (assemble.py --skip-fix, SOURCES.json fixes_skipped) its check is not run.
@@ -495,6 +497,7 @@ declare -A fix_of=(
   [check-saves-zip.cpp]=205
   [check-stick-tuning.cpp]=208
   [check-picture-features.cpp]=213
+  [check-web-upload.cpp]=212
 )
 skipped_fixes=$("$python" -I -c 'import json, sys, os
 report = json.load(open(sys.argv[1], encoding="utf-8"))
