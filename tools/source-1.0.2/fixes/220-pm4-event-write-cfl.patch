@@ -1,0 +1,123 @@
+Fix 220: handle the GPU's EVENT_WRITE_CFL packet (PM4 type 3 opcode 0x59) instead of dropping
+the rest of the command buffer with its fence write.
+
+Ported from xenia-canary 28c265ed713cc8ce2bd211d3c5cd036772462fae ("[GPU] Handle
+PM4_EVENT_WRITE_CFL as an EVENT_WRITE_SHD fence write", Xenia Canary authors, BSD-3-Clause).
+
+What went wrong: COMMAND_PROCESSOR::ExecutePacketType3 had no case for PM4_EVENT_WRITE_CFL, the
+cache flush done event. It fell to HitUnimplementedOpcode, which fails the packet, and
+ExecuteIndirectBuffer then stops: everything after the packet in that indirect buffer was dropped,
+together with the packet's own fence write. A title that waits for that fence (or for anything
+later in the buffer) hangs or stays on a black screen.
+
+What changes:
+- pm4_command_processor_implement.h: PM4_EVENT_WRITE_CFL runs through
+  ExecutePacketType3_EVENT_WRITE_SHD. The packet has the same layout (initiator, address, value)
+  and the same fence write (the value, or the counter when bit 31 of the initiator is set).
+- packet_disassembler.cc: the disassembler decodes 0x59 the same way (upstream's change as is).
+- Fix 96's diagnostics (include/xbox360ps5/frame_cost.hpp): EventOpcodeOf knows 0x59 as a fifth
+  opcode, EVENT_WRITE_CFL, with its own name; fix 75's PacketKindOf counts it as an EVENT_WRITE*
+  packet; the SHD handler counts each packet by its own opcode (EventOpcodeOf(packet)), so the
+  summary's events line gives EVENT_WRITE_CFL and EVENT_WRITE_SHD apart. The four older opcodes
+  keep their numbers. fix 24's cp_trace records a CFL fence write as an SHD one (kEventShd).
+
+Only packets with opcode 0x59 behave differently; every other packet, and every game that never
+sends one, runs as before. Possibly related, to check on the console: issues #26 (Fable II, about
+29 s of black screen at start) and #81 (UEFA Champions League 2006-2007, stops before the match);
+not confirmed from their logs.
+
+Needs fix 96 (frame_cost.hpp's event counters) and fix 75 (PacketKindOf). Check:
+tools/check-pm4-event-write-cfl.cpp (and fix 96's tools/check-event-writes.cpp, which now expects
+0x59 to be an event when this fix is in the tree).
+
+diff --git a/include/xbox360ps5/frame_cost.hpp b/include/xbox360ps5/frame_cost.hpp
+--- a/include/xbox360ps5/frame_cost.hpp
++++ b/include/xbox360ps5/frame_cost.hpp
+@@ -624,6 +624,7 @@ inline uint32_t PacketKindOf(uint32_t packet) {
+     case 0x27: case 0x2B: return kPacketImLoad;  // PM4_IM_LOAD, PM4_IM_LOAD_IMMEDIATE
+     case 0x22: case 0x36: return kPacketDraw;    // PM4_DRAW_INDX, PM4_DRAW_INDX_2
+     case 0x46: case 0x58: case 0x5A: case 0x5B: return kPacketEvents;  // EVENT_WRITE, _SHD, _EXT, _ZPD
++    case 0x59: return kPacketEvents;          // PM4_EVENT_WRITE_CFL (fix 220)
+     case 0x3C: return kPacketWaitRegMem;      // PM4_WAIT_REG_MEM
+     case 0x21: case 0x3E: case 0x3D: case 0x45: return kPacketRegMem;  // REG_RMW, REG_TO_MEM, MEM_WRITE, COND_WRITE
+     case 0x64: return kPacketSwap;            // PM4_XE_SWAP
+@@ -637,8 +638,12 @@ inline std::array<std::atomic<uint64_t>, kPacketKinds> packet_ticks{}, packet_co
+ // 233,490 a second (about 1.4 per draw), 64.5 ms/s of the GPU command thread's own time, 0.28 us
+ // each against 0.08 for a register write; Modern Warfare 2 sends 2,400 a second. Every event
+ // packet is counted by opcode and VGT_EVENT_INITIATOR type (the GPU thread's own counters); the
+-// packets fix 75 times give each opcode's own time.
+-enum EventOpcode : uint32_t { kEventWrite = 0, kEventWriteShd, kEventWriteExt, kEventWriteZpd, kEventOpcodes };
++// packets fix 75 times give each opcode's own time. Fix 220: EVENT_WRITE_CFL (0x59, the cache flush
++// done event) runs through the EVENT_WRITE_SHD handler and is counted as its own opcode.
++#define XBOX360PS5_FRAME_COST_EVENT_WRITE_CFL 1  // fix 220
++enum EventOpcode : uint32_t {
++  kEventWrite = 0, kEventWriteShd, kEventWriteExt, kEventWriteZpd, kEventWriteCfl, kEventOpcodes
++};
+ inline constexpr uint32_t kEventTypes = 64;  // VGT_EVENT_INITIATOR & 0x3F
+ inline uint32_t EventOpcodeOf(uint32_t packet) {
+   if (packet >> 30 != 3) return kEventOpcodes;
+@@ -647,11 +652,14 @@ inline uint32_t EventOpcodeOf(uint32_t packet) {
+     case 0x58: return kEventWriteShd;  // PM4_EVENT_WRITE_SHD
+     case 0x5A: return kEventWriteExt;  // PM4_EVENT_WRITE_EXT
+     case 0x5B: return kEventWriteZpd;  // PM4_EVENT_WRITE_ZPD
++    case 0x59: return kEventWriteCfl;  // PM4_EVENT_WRITE_CFL (fix 220)
+     default: return kEventOpcodes;
+   }
+ }
+ inline const char* EventOpcodeName(uint32_t opcode) {
+-  static const char* const names[] = {"EVENT_WRITE", "EVENT_WRITE_SHD", "EVENT_WRITE_EXT", "EVENT_WRITE_ZPD"};
++  static const char* const names[] = {"EVENT_WRITE", "EVENT_WRITE_SHD", "EVENT_WRITE_EXT", "EVENT_WRITE_ZPD",
++                                      "EVENT_WRITE_CFL"};
++  static_assert(sizeof(names) / sizeof(names[0]) == kEventOpcodes, "a name for each opcode");
+   return opcode < kEventOpcodes ? names[opcode] : "?";
+ }
+ // xenos::Event (xenia/gpu/xenos.h); null for a type it does not name.
+diff --git a/.deps/xenia-canary/src/xenia/gpu/pm4_command_processor_implement.h b/.deps/xenia-canary/src/xenia/gpu/pm4_command_processor_implement.h
+--- a/.deps/xenia-canary/src/xenia/gpu/pm4_command_processor_implement.h
++++ b/.deps/xenia-canary/src/xenia/gpu/pm4_command_processor_implement.h
+@@ -466,6 +466,10 @@ bool COMMAND_PROCESSOR::ExecutePacketType3(uint32_t packet) XE_RESTRICT {
+             COMMAND_PROCESSOR::ExecutePacketType3_EVENT_WRITE(packet, count);
+         break;
+       case PM4_EVENT_WRITE_SHD:
++      // Fix 220 (upstream 28c265ed71): the cache flush done event. Same
++      // initiator/address/value layout as SHD and it can carry a fence write;
++      // unhandled, the rest of the indirect buffer was dropped with it.
++      case PM4_EVENT_WRITE_CFL:
+         result = COMMAND_PROCESSOR::ExecutePacketType3_EVENT_WRITE_SHD(packet,
+                                                                        count);
+         break;
+@@ -1003,7 +1007,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_EVENT_WRITE_SHD(
+   // Writeback initiator.
+   COMMAND_PROCESSOR::WriteEventInitiator(initiator & 0x3F);
+ #if XE_PLATFORM_PS5
+-  xbox360ps5::frame_cost::CountEvent(xbox360ps5::frame_cost::kEventWriteShd, initiator);  // fix 96
++  xbox360ps5::frame_cost::CountEvent(xbox360ps5::frame_cost::EventOpcodeOf(packet), initiator);  // fix 96 (220: _SHD or _CFL)
+ #endif
+   uint32_t data_value;
+   if ((initiator >> 31) & 0x1) {
+diff --git a/.deps/xenia-canary/src/xenia/gpu/packet_disassembler.cc b/.deps/xenia-canary/src/xenia/gpu/packet_disassembler.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/packet_disassembler.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/packet_disassembler.cc
+@@ -274,6 +274,22 @@ bool PacketDisassembler::DisasmPacketType3(const uint8_t* base_ptr,
+       out_actions.emplace_back(std::move(evws_action));
+       break;
+     }
++    case PM4_EVENT_WRITE_CFL: {
++      // generate a cache flush done event (same layout as SHD)
++      static constexpr PacketTypeInfo op_info = {PacketCategory::kGeneric,
++                                                 "PM4_EVENT_WRITE_CFL"};
++      out_info->type_info = &op_info;
++      PacketAction evws_action;
++      evws_action.type = Type::kEventWriteSHD;
++      auto& evws = evws_action.event_write_shd;
++
++      evws.initiator = xe::load_and_swap<uint32_t>(ptr + 0);
++      evws.address = xe::load_and_swap<uint32_t>(ptr + 4);
++      evws.value = xe::load_and_swap<uint32_t>(ptr + 8);
++
++      out_actions.emplace_back(std::move(evws_action));
++      break;
++    }
+     case PM4_EVENT_WRITE_EXT: {
+       // generate a screen extent event
+       static constexpr PacketTypeInfo op_info = {PacketCategory::kGeneric,
