@@ -77,9 +77,13 @@ The upstream dump points to five imports without a complete implementation: XamS
 RtlUnwind, RtlCaptureContext, ExThreadObjectType and __C_specific_handler. Therefore,
 loading the module does not prove that all services used by the game are ready.
 
-RADV uses Mesa 0b2d6d1a61d9bbf89cf8beb88a696144f67c61f8, PS5_Vulkan reference
+RADV uses Mesa 504adad77f969258b6deffd4ae85902fb66135aa, PS5_Vulkan reference
 3f3ee69607013b345d2baa6d6a37c86745649a08 and SDK fork
-95c08f27386fc698f6bbe21dde3030140a41d10b. Xenia remains at
+b83202be73e930050e00de0f1b4d9ec46c0391bf. Those Mesa and SDK ids are the ones GitHub
+serves since the forks' history rewrite of 2026-10-05; they carry the same trees as the
+earlier ids 0b2d6d1a61d9bbf89cf8beb88a696144f67c61f8 and
+95c08f27386fc698f6bbe21dde3030140a41d10b, which the PS5_Vulkan recipe at that revision still
+names (tools/repin-radv-recipe.sh points it at the new ids). Xenia remains at
 95a5c3ee250f80c3b9d139658649d9ffb6db3eec, FFmpeg at
 15ece0882e8d5875051ff5b73c5a8326f7cee9f5. Recipes do not modify the Xenia checkout.
 

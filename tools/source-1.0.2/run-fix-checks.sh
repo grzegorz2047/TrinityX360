@@ -256,6 +256,14 @@ checks=(
   check-sims-async-preset.cpp      # fix 215
   check-auto-scale-gpu.cpp         # fix 217
   check-indirection-slot.cpp       # fix 219
+  check-pm4-event-write-cfl.cpp    # fix 220
+  check-longjmp-resolve-guards.cpp # fix 221
+  check-xna-context-and-xam-wait.cpp  # fix 222
+  check-jit-upstream-small.cpp     # fix 223
+  check-gpu-upstream-small.cpp     # fix 224
+  check-vulkan-tess-control-points.cpp # fix 224b
+  check-kernel-upstream-small.cpp  # fix 225
+  check-xam-net-upstream-small.cpp # fix 226
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -480,6 +488,15 @@ declare -A fix_of=(
   [check-sims-async-preset.cpp]=215
   [check-auto-scale-gpu.cpp]=217
   [check-indirection-slot.cpp]="191 219"
+  [check-pm4-event-write-cfl.cpp]="75 96 220"
+  [check-longjmp-resolve-guards.cpp]=221
+  [check-xna-context-and-xam-wait.cpp]="191 222"
+  [check-jit-upstream-small.cpp]=223
+  [check-gpu-upstream-small.cpp]=224
+  [check-vulkan-tess-control-points.cpp]=224b
+  # check-kernel-upstream-small.cpp: no entry; its 225, 225b and 225c parts each skip
+  # themselves when that fix is left out, so the other two are still checked.
+  [check-xam-net-upstream-small.cpp]=226
 )
 skipped_fixes=$("$python" -I -c 'import json, sys, os
 report = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -752,6 +769,15 @@ if "$python" -I "$repo/tools/check-core-commit.py"; then
   echo "pass check-core-commit.py"
 else
   echo "FAIL check-core-commit.py"
+  status=1
+fi
+# The mihawk-99 reference pins (PS5_Mesa/PS5_PayloadSDK by their ids since the 2026-10-05 history
+# rewrite) and tools/repin-radv-recipe.sh, which points PS5_Vulkan's recipe at them.
+echo "=== check-reference-pins.py"
+if "$python" -I "$repo/tools/check-reference-pins.py"; then
+  echo "pass check-reference-pins.py"
+else
+  echo "FAIL check-reference-pins.py"
   status=1
 fi
 echo "=== check-title-id.py"

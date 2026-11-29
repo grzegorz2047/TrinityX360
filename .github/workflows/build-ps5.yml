@@ -69,8 +69,8 @@ jobs:
           }
           mkdir -p .deps/references
           fetch_pinned PS5_Vulkan 3f3ee69607013b345d2baa6d6a37c86745649a08
-          fetch_pinned PS5_Mesa 0b2d6d1a61d9bbf89cf8beb88a696144f67c61f8
-          fetch_pinned PS5_PayloadSDK 95c08f27386fc698f6bbe21dde3030140a41d10b
+          fetch_pinned PS5_Mesa 504adad77f969258b6deffd4ae85902fb66135aa
+          fetch_pinned PS5_PayloadSDK b83202be73e930050e00de0f1b4d9ec46c0391bf
           # zlib.net intermittently serves CI runners something other than the
           # pinned archive. Seed the identical tarball from zlib's GitHub release
           # where setup-native-dependencies.sh looks before downloading; it

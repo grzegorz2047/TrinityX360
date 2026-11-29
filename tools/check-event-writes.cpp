@@ -44,9 +44,13 @@ void CheckCounting() {
   Expect(fc::EventOpcodeOf(Type3(0x46, 1)) == fc::kEventWrite && fc::EventOpcodeOf(Type3(0x58, 3)) == fc::kEventWriteShd &&
              fc::EventOpcodeOf(Type3(0x5A, 2)) == fc::kEventWriteExt && fc::EventOpcodeOf(Type3(0x5B, 1)) == fc::kEventWriteZpd,
          "the four EVENT_WRITE opcodes");
-  Expect(fc::EventOpcodeOf(Type3(0x3C, 6)) == fc::kEventOpcodes && fc::EventOpcodeOf(0x00004600u) == fc::kEventOpcodes &&
-             fc::EventOpcodeOf(Type3(0x59, 1)) == fc::kEventOpcodes,
-         "other packets (WAIT_REG_MEM, a type 0 write, EVENT_WRITE_CFL) are not events here");
+  Expect(fc::EventOpcodeOf(Type3(0x3C, 6)) == fc::kEventOpcodes && fc::EventOpcodeOf(0x00004600u) == fc::kEventOpcodes,
+         "other packets (WAIT_REG_MEM, a type 0 write) are not events here");
+#ifdef XBOX360PS5_FRAME_COST_EVENT_WRITE_CFL  // fix 220: EVENT_WRITE_CFL is the fifth opcode
+  Expect(fc::EventOpcodeOf(Type3(0x59, 3)) == fc::kEventWriteCfl, "EVENT_WRITE_CFL is an event opcode (fix 220)");
+#else
+  Expect(fc::EventOpcodeOf(Type3(0x59, 1)) == fc::kEventOpcodes, "EVENT_WRITE_CFL is not an event here (no fix 220)");
+#endif
   Expect(std::string(fc::EventTypeName(22)) == "CACHE_FLUSH_AND_INV_EVENT" && std::string(fc::EventTypeName(21)) == "ZPASS_DONE" &&
              std::string(fc::EventTypeName(7)) == "VIZQUERY_START" && std::string(fc::EventTypeName(27)) == "VS_FETCH_DONE_TS" &&
              fc::EventTypeName(17) == nullptr && fc::EventTypeName(40) == nullptr,
@@ -96,12 +100,19 @@ void CheckTree() {
   const std::string pm4 = Read(".deps/xenia-canary/src/xenia/gpu/pm4_command_processor_implement.h");
   const char* const handlers[] = {"ExecutePacketType3_EVENT_WRITE(", "ExecutePacketType3_EVENT_WRITE_SHD(",
                                   "ExecutePacketType3_EVENT_WRITE_EXT(", "ExecutePacketType3_EVENT_WRITE_ZPD("};
-  const char* const opcodes[] = {"kEventWrite", "kEventWriteShd", "kEventWriteExt", "kEventWriteZpd"};
+#ifdef XBOX360PS5_FRAME_COST_EVENT_WRITE_CFL  // fix 220: the SHD handler also runs EVENT_WRITE_CFL
+  const char* const opcodes[] = {"kEventWrite, initiator);  // fix 96",
+                                 "EventOpcodeOf(packet), initiator);  // fix 96 (220: _SHD or _CFL)",
+                                 "kEventWriteExt, initiator);  // fix 96", "kEventWriteZpd, initiator);  // fix 96"};
+#else
+  const char* const opcodes[] = {"kEventWrite, initiator);  // fix 96", "kEventWriteShd, initiator);  // fix 96",
+                                 "kEventWriteExt, initiator);  // fix 96", "kEventWriteZpd, initiator);  // fix 96"};
+#endif
   for (int i = 0; i < 4; ++i) {
     const size_t fn = pm4.find(std::string("bool COMMAND_PROCESSOR::") + handlers[i]);
     const size_t initiator = pm4.find("COMMAND_PROCESSOR::WriteEventInitiator(initiator & 0x3", fn);
     const size_t counted = pm4.find(std::string("#if XE_PLATFORM_PS5\n  xbox360ps5::frame_cost::CountEvent(xbox360ps5::frame_cost::") +
-                                        opcodes[i] + ", initiator);  // fix 96\n#endif\n",
+                                        opcodes[i] + "\n#endif\n",
                                     initiator);
     const size_t next = pm4.find("\nbool COMMAND_PROCESSOR::", fn + 1);
     Expect(fn != std::string::npos && initiator != std::string::npos && counted != std::string::npos && counted < next &&

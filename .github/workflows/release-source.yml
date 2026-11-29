@@ -205,6 +205,9 @@ jobs:
             rm -rf "$dir/.git"
             echo "$repo  https://github.com/mihawk-99/$repo  commit $rev" >> "$root/PINS.txt"
           done
+          # PS5_Vulkan's recipe names PS5_Mesa and PS5_PayloadSDK by their ids from before the forks'
+          # 2026-10-05 history rewrite (same trees); the build points it at the ids above.
+          echo "note  PS5_Vulkan/tools/build-radv.sh and setup-native-dependencies.sh name the pre-2026-10-05 ids of the same PS5_Mesa and PS5_PayloadSDK trees; tools/repin-radv-recipe.sh maps them to the commits above" >> "$root/PINS.txt"
           # Fix 186: the LGPL-2.1 source of lapy.elf (PS5-Lapy-JB-Daemon) and of the elevation
           # client the eboot's port/vendor/lapy is adapted from (prospero-win), at the commits
           # tools/source-1.0.2/lapy-daemon/manifest.json pins.
