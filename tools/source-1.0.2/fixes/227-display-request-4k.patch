@@ -1,0 +1,56 @@
+diff --git a/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_presenter.cc b/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_presenter.cc
+index 46670a9..d9cef45 100644
+--- a/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_presenter.cc
++++ b/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_presenter.cc
+@@ -29,6 +29,7 @@
+ #define XBOX360PS5_PRESENT_LIMIT 1
+ #endif
+ #if XE_PLATFORM_PS5
++#include "xbox360ps5/display_request.hpp"  // fix 227
+ #include "xbox360ps5/display_surface.hpp"
+ #include "xbox360ps5/vulkan_driver.hpp"
+ #include "xbox360ps5/vulkan_platform.hpp"
+@@ -615,10 +616,14 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
+         // request among those the driver lists is taken, so 59.94 Hz remains the fallback.
+         const uint32_t requested_refresh =
+             FramegenRequestedRefresh(display_surface.refresh());
++        // Fix 227: the size asked for is VideoOut's 3840x2160, not the surface's 1920x1080:
++        // the driver lists 2560x1440 and 1920x1080 modes too since PS5_Mesa 7b59ef27c1b, and
++        // the nearest one would shrink the swapchain to 1080p (display_request.hpp).
+         if (!xbox360ps5::CreateDisplaySurface(
+                 ifn.vkGetInstanceProcAddr, instance,
+-                vulkan_device_->physical_device(), new_surface_width,
+-                new_surface_height, requested_refresh,
++                vulkan_device_->physical_device(),
++                xbox360ps5::kDisplayRequestWidth,
++                xbox360ps5::kDisplayRequestHeight, requested_refresh,
+                 paint_context_.vulkan_surface, selected_extent,
+                 selected_refresh, error)) {
+           XELOGE("PS5 KHR_display: {}", error);
+diff --git a/include/xbox360ps5/display_request.hpp b/include/xbox360ps5/display_request.hpp
+new file mode 100644
+index 0000000..720bf40
+--- /dev/null
++++ b/include/xbox360ps5/display_request.hpp
+@@ -0,0 +1,21 @@
++// SPDX-License-Identifier: MIT
++// Fix 227: the display size the presenter asks VK_KHR_display for.
++//
++// Up to PS5_Mesa 504adad (PS5_Vulkan 3f3ee69), RADV listed one display mode, 3840x2160 (and its
++// 119.88 Hz twin when the title's param.json declares high-frame-rate output), so the size of the
++// request did not matter. Since PS5_Mesa 7b59ef27c1b (PS5_Vulkan fde9e379) it lists a mode for
++// each buffer size VideoOut takes, 3840x2160, 2560x1440 and 1920x1080, and
++// xbox360ps5::CreateDisplaySurface takes the mode whose size is nearest to the request. The
++// window's surface is 1920x1080 (DisplaySurface in canary_game_main.cpp and native_game_main.cpp),
++// so that request would pick the 1080p mode, the swapchain would shrink to it (its surface
++// takes only the mode's size) and VideoOut would upscale a 1080p picture. Asking for VideoOut's
++// own resolution keeps the 4K output of earlier builds on every driver. The refresh asked for
++// (59.94 Hz, or 119.88 Hz when the settings ask for the 120 Hz output) still picks between the
++// modes of that size.
++#pragma once
++#include <cstdint>
++
++namespace xbox360ps5 {
++inline constexpr uint32_t kDisplayRequestWidth = 3840;
++inline constexpr uint32_t kDisplayRequestHeight = 2160;
++}  // namespace xbox360ps5

@@ -267,6 +267,7 @@ on:
       - 'tools/check-gpu-upstream-small.cpp'
       - 'tools/check-kernel-upstream-small.cpp'
       - 'tools/check-xam-net-upstream-small.cpp'
+      - 'tools/check-display-request.cpp'
       - 'assets/patches/**'
       - 'tools/check-nui-device-status.cpp'
       - 'tools/check-kernel-timer.cpp'

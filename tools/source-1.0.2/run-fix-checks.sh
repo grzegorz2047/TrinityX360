@@ -263,6 +263,7 @@ checks=(
   check-gpu-upstream-small.cpp     # fix 224
   check-kernel-upstream-small.cpp  # fix 225
   check-xam-net-upstream-small.cpp # fix 226
+  check-display-request.cpp        # fix 227
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -495,6 +496,12 @@ declare -A fix_of=(
   # check-kernel-upstream-small.cpp: no entry; its 225, 225b and 225c parts each skip
   # themselves when that fix is left out, so the other two are still checked.
   [check-xam-net-upstream-small.cpp]=226
+  [check-display-request.cpp]=227
+)
+# Include roots a check needs beyond the common ones (paths from the tree's root), one per
+# line in build/fix-checks/<check>.includes for compile-one.sh.
+declare -A include_dirs=(
+  [check-display-request.cpp]=".deps/xenia-canary/third_party/Vulkan-Headers/include"  # fix 227
 )
 skipped_fixes=$("$python" -I -c 'import json, sys, os
 report = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -514,10 +521,15 @@ log="$FIX_CHECKS_TREE/build/fix-checks/build-logs/${name%.cpp}.log"
 rc_file="$FIX_CHECKS_TREE/build/fix-checks/build-logs/${name%.cpp}.rc"
 read -r -a launcher_arr <<< "${FIX_CHECKS_LAUNCHER:-}"
 read -r -a ldflag_arr <<< "${FIX_CHECKS_LDFLAG:-}"
+include_arr=()
+if [[ -f "$exe.includes" ]]; then
+  mapfile -t include_dirs < "$exe.includes"
+  for dir in "${include_dirs[@]}"; do include_arr+=(-I"$dir"); done
+fi
 if (cd "$FIX_CHECKS_TREE" &&
     ${launcher_arr[@]+"${launcher_arr[@]}"} "$FIX_CHECKS_CXX" -std=c++20 -O1 -g -pthread -march=znver2 \
       -Wall -Wno-unused-function -Iinclude -Ireconstructed \
-      -I.deps/xenia-canary/src -I.deps/xenia-canary \
+      -I.deps/xenia-canary/src -I.deps/xenia-canary ${include_arr[@]+"${include_arr[@]}"} \
       -c "tools/$name" -o "$exe.o" &&
     "$FIX_CHECKS_CXX" -O1 -g -pthread ${ldflag_arr[@]+"${ldflag_arr[@]}"} "$exe.o" -o "$exe" &&
     rm -f "$exe.o") > "$log" 2>&1; then
@@ -541,6 +553,9 @@ for name in "${checks[@]}"; do
     continue
   fi
   cp "$repo/tools/$name" "$tree/tools/$name"
+  includes_file="$tree/build/fix-checks/${name%.cpp}.includes"
+  rm -f "$includes_file"
+  for dir in ${include_dirs[$name]:-}; do printf '%s\n' "$dir" >> "$includes_file"; done
   printf '%s\n' "$name" >> "$compile_queue"
 done
 
