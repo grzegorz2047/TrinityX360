@@ -21,6 +21,10 @@ says `on` (off by default); the user accepted this auto-invocation on their own 
    `native/ps5log/ps5log_ps5_net.c`, and the LGPL ELV1 header. These files are
    **LGPL-2.1-or-later**. The MIT eboot calls this client only through `lapy_elevation_client.h`
    (LGPL clause 5 — using the library via its header keeps the caller under its own licence).
+   Our changes to it, each also noted in the file's header (LGPL 2.1 section 2a): fix 186
+   (2026-11-26 to 2026-11-27): POSIX sockets in place of the sceNet wrappers, no ps5log, an interface
+   of its own; fix 210 (2026-11-28): `LAPY_ELEVATION_APPLY_FAILED` is given as `EBUSY` instead of
+   `EACCES`.
 
 Full licence text: `licenses/LAPY-LGPL-2.1.txt` (shipped beside the helper as `LAPY-LGPL-2.1.txt`).
 TrinityX360's own `eboot.bin` and the fix-186 orchestration (`elevate_probe.hpp`, the launcher,
