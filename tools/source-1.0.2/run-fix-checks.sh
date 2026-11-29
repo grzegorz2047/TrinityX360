@@ -274,7 +274,9 @@ checks=(
   check-vulkan-tess-control-points.cpp # fix 224b
   check-kernel-upstream-small.cpp  # fix 225
   check-xam-net-upstream-small.cpp # fix 226
+  check-null-device-cluster.cpp    # fix 226d
   check-display-request.cpp        # fix 227
+  check-xex-load-headers.cpp       # fix 230
   check-cover-cache.cpp            # fix 231
 )
 declare -A arguments=(
@@ -525,7 +527,9 @@ declare -A fix_of=(
   # check-kernel-upstream-small.cpp: no entry; its 225, 225b and 225c parts each skip
   # themselves when that fix is left out, so the other two are still checked.
   [check-xam-net-upstream-small.cpp]=226
+  [check-null-device-cluster.cpp]=226d
   [check-display-request.cpp]=227
+  [check-xex-load-headers.cpp]="230"
   [check-cover-cache.cpp]=231
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
