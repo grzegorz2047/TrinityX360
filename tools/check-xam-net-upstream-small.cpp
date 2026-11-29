@@ -15,7 +15,8 @@
 // Dropped from the fix after a console test: 71307c70c0 (the raw cache partitions report the
 // SectorsPerCluster a title writes in an XTAF header). It let Tekken Tag Tournament 2 mount its
 // utility drive with 32 KiB clusters, and the disc cache that then started crashed in our
-// XexLoadImageHeaders (fix 230's bug). It may come back only together with fix 230.
+// XexLoadImageHeaders (fix 230's bug). It came back as fix 226d, together with fix 230: part (a)
+// below skips itself when 226d is in the tree (tools/check-null-device-cluster.cpp checks it then).
 // Here, run from the assembled tree's root:
 //  (a) the REAL NullDevice, NullEntry and NullFile (null_device.cc, null_entry.cc, null_file.cc,
 //      device.cc; the base Entry/File members they use are minimal stand-ins below), mounted with
@@ -23,7 +24,9 @@
 //      0x200 bytes) before and after XTAF headers with 8, 0x40 and 1 sectors per cluster on
 //      \Cache0, \Cache1 and \Partition0; NullDevice has no set_sectors_per_allocation_unit or
 //      FormattedSectorsPerCluster and null_device.h still answers "return 0x80;", so 71307c70c0
-//      cannot come back unnoticed (it must come with fix 230 and this part changed with it);
+//      cannot come back unnoticed. When fix 226d (that change, with fix 230) is applied, its
+//      NullDevice has both members and this part is skipped; a SOURCES.json that lists 226d
+//      for a tree whose NullDevice lacks them fails;
 //  (b) the REAL XConfig (xconfig.cc, on a temporary settings file): the country field is one byte,
 //      ReadSetting<uint32_t> of it answers 0 (the old XamGetCountry) and ReadSetting<uint8_t>
 //      answers the country written, for several countries;
@@ -257,16 +260,32 @@ X_STATUS Write(xe::vfs::Entry* entry, uint32_t access, const std::vector<uint8_t
   return status;
 }
 
+bool TreeListsFix226d() {
+  return Read("SOURCES.json").find("\"tools/source-1.0.2/fixes/226d-null-device-cluster.patch\"") !=
+         std::string::npos;
+}
+
 // Fix 226 no longer carries 71307c70c0: with it, Tekken Tag Tournament 2 mounted its utility drive
 // (32 KiB clusters), and the disc cache that then started crashed in XexLoadImageHeaders (fix 230's
-// bug). It may come back only together with fix 230, and then this part must change with it.
+// bug). It came back as fix 226d together with fix 230: with 226d in the tree the 64 KiB guard
+// below is skipped (check-null-device-cluster.cpp checks the formatted cluster instead).
 template <class Device>
 void CheckNullDevice() {
   using xe::vfs::FileAccess;
   const uint32_t write = FileAccess::kFileReadData | FileAccess::kFileWriteData;
+  if constexpr (kReportsFormattedCluster<Device> || kParsesFatxHeader<Device>) {
+    Expect(kReportsFormattedCluster<Device> && kParsesFatxHeader<Device>,
+           "fix 226d: NullDevice has both set_sectors_per_allocation_unit and "
+           "FormattedSectorsPerCluster");
+    std::puts("skip part (a), the 64 KiB guard: fix 226d is applied "
+              "(check-null-device-cluster.cpp checks the formatted cluster)");
+    return;
+  }
+  Expect(!TreeListsFix226d(),
+         "SOURCES.json does not list fix 226d for a NullDevice without its members");
   Expect(!kReportsFormattedCluster<Device> && !kParsesFatxHeader<Device>,
          "NullDevice has no set_sectors_per_allocation_unit / FormattedSectorsPerCluster "
-         "(71307c70c0 stays out without fix 230)");
+         "(71307c70c0 stays out without fix 226d)");
   const std::string header =
       Squeezed(Read(".deps/xenia-canary/src/xenia/vfs/devices/null_device.h"));
   Expect(header.find("uint32_tsectors_per_allocation_unit()constoverride{return0x80;}") !=

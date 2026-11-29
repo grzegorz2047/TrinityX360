@@ -274,6 +274,7 @@ checks=(
   check-vulkan-tess-control-points.cpp # fix 224b
   check-kernel-upstream-small.cpp  # fix 225
   check-xam-net-upstream-small.cpp # fix 226
+  check-null-device-cluster.cpp    # fix 226d
   check-xex-load-headers.cpp       # fix 230
 )
 declare -A arguments=(
@@ -524,6 +525,7 @@ declare -A fix_of=(
   # check-kernel-upstream-small.cpp: no entry; its 225, 225b and 225c parts each skip
   # themselves when that fix is left out, so the other two are still checked.
   [check-xam-net-upstream-small.cpp]=226
+  [check-null-device-cluster.cpp]=226d
   [check-xex-load-headers.cpp]="230"
 )
 skipped_fixes=$("$python" -I -c 'import json, sys, os
