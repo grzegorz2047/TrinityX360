@@ -175,7 +175,16 @@ void Watches() {
   Expect(drive::CacheInMemory("545407F2", "", 1) && drive::CacheInMemory("4D5308C9", "", 1) &&
              !drive::CacheInMemory("545407F2", "", 2) && !drive::CacheInMemory("4D5308C9", "", 2),
          "fix 150d/150f: GTA IV and Kinect Sports in memory at 1x, on the drive (not watched) at 2x, as before");
+#if __has_include("xbox360ps5/motion_place_log.hpp")  // fix 211 is in the tree
+  // Fix 211: Season Two joins fix 150d's list at 1x only; on the drive (150f's 2x) it keeps fix 172's
+  // watch, so the title asks WatchesChurn only when the cache is not in memory.
+  Expect(drive::CacheInMemory("4D5309D6", "", 1) && !drive::CacheInMemory("4D5309D6", "", 2),
+         "fix 211: Season Two in memory at 1x, on the drive at 2x (150f)");
+  Expect(WatchesChurn("4D5309D6", "") && WatchesChurn("4d5309d6", ""),
+         "fix 211: Season Two on the drive (2x) is still watched: fix 172's pool, as before fix 211");
+#else
   Expect(!drive::CacheInMemory("4D5309D6", "", 1), "Season Two is not in fix 150d's list (the watch decides)");
+#endif
 }
 
 void Sources() {

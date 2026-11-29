@@ -230,6 +230,7 @@ checks=(
   check-nui-speech.cpp             # fix 170
   check-xbox-fitness.cpp           # fix 171
   check-cache-churn.cpp            # fix 172
+  check-ks2-motion-report.cpp      # fix 211
   check-exit-cache-timing.cpp      # fix 173
   check-pipeline-cache-skip.cpp    # fixes 173b and 173c
   check-guest-object-close.cpp     # fix 174
@@ -239,6 +240,7 @@ checks=(
   check-camera-figure.cpp          # fix 185
   check-elevate-probe.cpp          # fix 186
   check-unlimited-write.cpp        # fix 186
+  check-root-elevate-retry.cpp     # fix 210
   check-hp-voice-skip.cpp          # fix 187 (assets/patches)
   check-title-memory-stats.cpp     # fix 188
   check-focus-gate.cpp             # fix 190
@@ -256,6 +258,12 @@ checks=(
   check-sims-async-preset.cpp      # fix 215
   check-auto-scale-gpu.cpp         # fix 217
   check-indirection-slot.cpp       # fix 219
+  check-log-rotation.cpp           # fix 204
+  check-log-prune-background.cpp   # fix 204b
+  check-saves-zip.cpp              # fix 205
+  check-stick-tuning.cpp           # fix 208
+  check-picture-features.cpp       # fix 213
+  check-web-upload.cpp             # fix 212
   check-pm4-event-write-cfl.cpp    # fix 220
   check-longjmp-resolve-guards.cpp # fix 221
   check-xna-context-and-xam-wait.cpp  # fix 222
@@ -304,6 +312,10 @@ declare -A arguments=(
   [check-dlc-remove.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-kinect-camera-picture.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-avatar-skeleton.cpp]="$repo/tools/source-1.0.2/english/lang"
+  [check-saves-zip.cpp]="$repo/tools/source-1.0.2/english/lang"
+  [check-stick-tuning.cpp]="$repo/tools/source-1.0.2/english/lang"
+  [check-picture-features.cpp]="$repo/tools/source-1.0.2/english/lang"
+  [check-web-upload.cpp]="$repo/tools/source-1.0.2/english/lang"
 )
 # The fix each of these checks belongs to: when a test build leaves that fix out
 # (assemble.py --skip-fix, SOURCES.json fixes_skipped) its check is not run.
@@ -464,6 +476,7 @@ declare -A fix_of=(
   [check-nui-speech.cpp]=170
   [check-xbox-fitness.cpp]=171
   [check-cache-churn.cpp]=172
+  [check-ks2-motion-report.cpp]=211
   [check-exit-cache-timing.cpp]=173
   [check-pipeline-cache-skip.cpp]=173b
   [check-guest-object-close.cpp]=174
@@ -473,6 +486,7 @@ declare -A fix_of=(
   [check-camera-figure.cpp]=185
   [check-elevate-probe.cpp]=186
   [check-unlimited-write.cpp]=186
+  [check-root-elevate-retry.cpp]=210
   [check-title-memory-stats.cpp]=188
   [check-focus-gate.cpp]=190
   [check-xna-usermode.cpp]=191
@@ -488,6 +502,12 @@ declare -A fix_of=(
   [check-sims-async-preset.cpp]=215
   [check-auto-scale-gpu.cpp]=217
   [check-indirection-slot.cpp]="191 219"
+  [check-log-rotation.cpp]=204
+  [check-log-prune-background.cpp]="204 204b"
+  [check-saves-zip.cpp]=205
+  [check-stick-tuning.cpp]=208
+  [check-picture-features.cpp]=213
+  [check-web-upload.cpp]=212
   [check-pm4-event-write-cfl.cpp]="75 96 220"
   [check-longjmp-resolve-guards.cpp]=221
   [check-xna-context-and-xam-wait.cpp]="191 222"
@@ -609,6 +629,33 @@ else
     echo "pass fix 137 shaders"
   else
     echo "FAIL fix 137 shaders"
+    status=1
+  fi
+fi
+# Fix 213: UI presenter shaders (integer scaling nearest & post-scale CRT scanlines).
+echo "=== fix 213 UI shaders (glslangValidator)"
+if [[ " $skipped_fixes " == *" 213 "* ]]; then
+  echo "skip fix 213 UI shaders (fix 213 left out of this build)"
+elif ! command -v glslangValidator > /dev/null || ! command -v spirv-opt > /dev/null || ! command -v spirv-dis > /dev/null; then
+  echo "skip fix 213 UI shaders (no glslangValidator, spirv-opt and spirv-dis on the PATH)"
+else
+  ui_shader_status=0
+  mkdir -p "$tree/build/fix-checks/spirv-ui"
+  for shader in guest_output_nearest.ps.glsl guest_output_nearest_dither.ps.glsl guest_output_scanlines.ps.glsl; do
+    header="$tree/build/fix-checks/spirv-ui/$(echo "${shader%.glsl}" | tr . _).h"
+    if "$python" -I "$tree/.deps/xenia-canary/tools/build/compile_shader_spirv.py" \
+          "$tree/.deps/xenia-canary/src/xenia/ui/shaders/$shader" "$header" &&
+       grep -q 'OpEntryPoint Fragment' "$header"; then
+      echo "compiled $shader"
+    else
+      echo "FAIL: $shader"
+      ui_shader_status=1
+    fi
+  done
+  if [[ $ui_shader_status == 0 ]]; then
+    echo "pass fix 213 UI shaders"
+  else
+    echo "FAIL fix 213 UI shaders"
     status=1
   fi
 fi
