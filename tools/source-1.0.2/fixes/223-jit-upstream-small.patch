@@ -1,0 +1,367 @@
+Fix 223: five small recompiler fixes from upstream Xenia Canary (canary_experimental), ported onto
+the 1.0.2 core (netplay d2cf527aa, merge-base with upstream 6d56dd869), without upstream's PPC
+NaN/FPSCR series. No issue of its own; the compile-time fix is a candidate for load stalls such as
+Fable II's (#26), not confirmed.
+
+Ported from xenia-canary/xenia-canary (canary_experimental), Xenia / Xenia Canary authors,
+BSD-3-Clause (Copyright (c) 2015, Ben Vanik); these commits are by Adrian (AdrianCassar).
+Upstream survey 2026-11-29 (1.0.8 line).
+
+- 7314e8bffe "[CPU] Merge blocks forwards in ControlFlowSimplificationPass". The pass walked the
+  blocks backwards and merged each one into the block before it, so the growing merged block was
+  moved again at every merge: quadratic in functions with thousands of calls (each call ends a
+  block). Upstream: Phantom Breaker's level loads stalled on one function with 20,780 calls, which
+  now compiles in about a second. Walking forwards moves each instruction once. The merges, the
+  blocks and the instructions are the same as before (only the order of edges in a block's edge
+  lists can differ, which no later pass depends on).
+- 1ac5eb8c54 "[PPC] Set srad and sraw CA when every bit is shifted out". A shift of 64 or more
+  (32 or more for sraw) shifts out every bit, so CA is the sign bit; the clamped compare missed it
+  for a source with only the sign bit set (0x8000000000000000 >> 64 gave CA = 0). sraw also drops
+  a redundant Min. The upstream test files (instr_srad.s, instr_sraw.s) are not part of this
+  build and are not carried.
+- 1969607bbf "[PPC] Implement lswi, lswx, stswi and stswx", the immediate forms only: lswi and
+  stswi were "Unimplemented instr" (logged, a debug break, no code). Whole words move in one
+  access and the last 1 to 3 bytes one at a time, so nothing past the string is touched; a load
+  clears each register's upper word and pads a partial last register with zeros; registers wrap
+  from r31 to r0; NB = 0 means 32. lswx and stswx take their count from XER[25:31], which this
+  core does not keep (only XER[CA] is modelled; upstream's 2d982d55cb adds the byte count on top
+  of an XER series we do not have), so they stay unimplemented.
+- 66eb368a93 "[x64] Keep the constant byte vector_shl off xmm4". The non-uniform constant count
+  path of VECTOR_SHL_V128::EmitInt8 (vslb with constant counts, no GFNI/AVX-512) broadcast its
+  mask into ymm4, an allocatable register, and clobbered a live value. The counts are already
+  masked to 3 bits on the host, so the broadcast and ANDs go, as 66af56ed7a (already in this core)
+  did for the variable count path.
+- 7ef6c642c5 "[x64] Reverse MMIO reads for loads without a byte swap", the load half.
+  MMIOAwareLoad, used for loads the instruction info cache recorded as MMIO accesses, returned the
+  handler's value unreversed for lwbrx, unlike the exception path (mmio_handler.cc), so recorded
+  XMA register reads came back reversed and titles wrote to unknown XMA registers. Now both paths
+  give the same value. Not taken: upstream also turns the info cache back on when context
+  promotion is disabled (the per-game "Conservative recompiler" option); that changes what that
+  option does, so it is left for a test image.
+
+Our addition next to lswi: PPCHIRBuilder's per-instruction trace list (trace_info_, written by
+every Store* helper and never read) holds 4 registers and was written without a bound. lmw writes
+up to 32 registers and lswi up to 8, so they wrote past the end of the builder object (trace_info_
+is its last member). The entries past the end now all go to one overflow slot (NextTraceDest()).
+Nothing reads the list, so no generated code changes.
+
+Regular games: code without these instructions compiles to the same machine code, except
+functions that used vslb with non-uniform constant counts (no longer clobbering xmm4); merged
+blocks are the same; srad/sraw differ only for the shift-out case; lswi/stswi used to emit no
+code at all.
+
+Host check: tools/check-jit-upstream-small.cpp.
+
+diff --git a/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_seq_memory.cc b/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_seq_memory.cc
+--- a/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_seq_memory.cc
++++ b/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_seq_memory.cc
+@@ -1188,11 +1188,12 @@ static T MMIOAwareLoad(void* _ctx, unsigned int guestaddr) {
+       value = xe::byte_swap(value);
+     }
+   } else {
+-    /*
+-          was having issues, found by comparing the values used with exceptions
+-          to these that we were reversed...
+-    */
++    // The handlers return the value a byte-swapping load gives, as the
++    // exception path does for movbe, so a load without the swap reverses it.
+     value = gaddr->read(nullptr, gaddr->callback_context, guestaddr);
++    if (!swap) {
++      value = xe::byte_swap(value);
++    }
+   }
+   return value;
+ }
+diff --git a/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_seq_vector.cc b/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_seq_vector.cc
+--- a/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_seq_vector.cc
++++ b/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_seq_vector.cc
+@@ -1080,13 +1080,10 @@ struct VECTOR_SHL_V128
+           e.vpmovzxbd(e.ymm0, i.src1);
+           e.vpmovzxbd(e.ymm1, e.xmm1);
+ 
++          // constmask is already masked to 3 bits.
+           e.vpmovzxbd(e.ymm2, e.xmm2);
+           e.vpmovzxbd(e.ymm3, e.xmm3);
+ 
+-          e.vpbroadcastd(e.ymm4, e.GetXmmConstPtr(XMMXOPByteShiftMask));
+-          e.vpand(e.ymm2, e.ymm2, e.ymm4);
+-          e.vpand(e.ymm3, e.ymm3, e.ymm4);
+-
+           e.vpsllvd(e.ymm0, e.ymm0, e.ymm2);
+           e.vpsllvd(e.ymm1, e.ymm1, e.ymm3);
+           e.vextracti128(e.xmm2, e.ymm0, 1);
+diff --git a/.deps/xenia-canary/src/xenia/cpu/compiler/passes/control_flow_simplification_pass.cc b/.deps/xenia-canary/src/xenia/cpu/compiler/passes/control_flow_simplification_pass.cc
+--- a/.deps/xenia-canary/src/xenia/cpu/compiler/passes/control_flow_simplification_pass.cc
++++ b/.deps/xenia-canary/src/xenia/cpu/compiler/passes/control_flow_simplification_pass.cc
+@@ -43,25 +43,28 @@ bool ControlFlowSimplificationPass::Run(HIRBuilder* builder) {
+     block = next_block;
+   }
+ 
+-  // Walk backwards and merge blocks if possible.
++  // Walk forwards and merge each block into the one before it if possible.
++  // Merging moves the right block's instructions, so walking forwards moves
++  // each instruction once. Walking backwards would move the growing merged
++  // block again at every step, which is quadratic in functions with thousands
++  // of calls (each call ends a block).
+   bool merged_any = false;
+-  block = builder->last_block();
+-  while (block) {
+-    auto prev_block = block->prev;
++  block = builder->first_block();
++  while (block && block->next) {
++    auto next_block = block->next;
+     constexpr uint32_t expected = Edge::DOMINATES | Edge::UNCONDITIONAL;
+-    if (block->incoming_edge_head &&
+-        (block->incoming_edge_head->flags & expected) == expected) {
+-      // Dominated by the incoming block.
+-      // If that block comes immediately before us then we can merge the
+-      // two blocks (assuming it's not a volatile instruction like Trap).
+-      if (block->prev == block->incoming_edge_head->src &&
+-          block->prev->instr_tail &&
+-          !(block->prev->instr_tail->opcode->flags & OPCODE_FLAG_VOLATILE)) {
+-        builder->MergeAdjacentBlocks(block->prev, block);
+-        merged_any = true;
+-      }
++    if (next_block->incoming_edge_head &&
++        (next_block->incoming_edge_head->flags & expected) == expected &&
++        next_block->incoming_edge_head->src == block && block->instr_tail &&
++        !(block->instr_tail->opcode->flags & OPCODE_FLAG_VOLATILE)) {
++      // The next block is dominated by this one and follows it, so merge them
++      // (unless this one ends in a volatile instruction like Trap). Stay on
++      // this block, which may merge with its new next block too.
++      builder->MergeAdjacentBlocks(block, next_block);
++      merged_any = true;
++      continue;
+     }
+-    block = prev_block;
++    block = next_block;
+   }
+ 
+   return true;
+diff --git a/.deps/xenia-canary/src/xenia/cpu/ppc/ppc_emit_alu.cc b/.deps/xenia-canary/src/xenia/cpu/ppc/ppc_emit_alu.cc
+--- a/.deps/xenia-canary/src/xenia/cpu/ppc/ppc_emit_alu.cc
++++ b/.deps/xenia-canary/src/xenia/cpu/ppc/ppc_emit_alu.cc
+@@ -1215,9 +1215,11 @@ int InstrEmit_sradx(PPCHIRBuilder& f, const InstrData& i) {
+   Value* v = f.Sha(rt, clamp_sh);
+ 
+   // CA is set if any bits are shifted out of the right and if the result
+-  // is negative.
+-  Value* ca =
+-      f.And(f.IsTrue(f.Shr(rt, 63)), f.CompareNE(f.Shl(v, clamp_sh), rt));
++  // is negative. A shift of 64 or more shifts out every bit, which the
++  // clamped compare misses for 0x8000000000000000.
++  Value* ca = f.And(f.IsTrue(f.Shr(rt, 63)),
++                    f.Or(f.CompareNE(f.Shl(v, clamp_sh), rt),
++                         f.CompareUGT(sh, f.LoadConstantInt8(0x3F))));
+   f.StoreCA(ca);
+ 
+   f.StoreGPR(i.X.RA, v);
+@@ -1272,12 +1274,14 @@ int InstrEmit_srawx(PPCHIRBuilder& f, const InstrData& i) {
+   Value* sh =
+       f.And(f.Truncate(f.LoadGPR(i.X.RB), INT8_TYPE), f.LoadConstantInt8(0x3F));
+   Value* clamp_sh = f.Min(sh, f.LoadConstantInt8(0x1F));
+-  Value* v = f.Sha(rt, f.Min(sh, clamp_sh));
++  Value* v = f.Sha(rt, clamp_sh);
+ 
+   // CA is set if any bits are shifted out of the right and if the result
+-  // is negative.
+-  Value* ca =
+-      f.And(f.IsTrue(f.Shr(rt, 31)), f.CompareNE(f.Shl(v, clamp_sh), rt));
++  // is negative. A shift of 32 or more shifts out every bit, which the
++  // clamped compare misses for 0x80000000.
++  Value* ca = f.And(f.IsTrue(f.Shr(rt, 31)),
++                    f.Or(f.CompareNE(f.Shl(v, clamp_sh), rt),
++                         f.CompareUGT(sh, f.LoadConstantInt8(0x1F))));
+   f.StoreCA(ca);
+ 
+   v = f.SignExtend(v, INT64_TYPE);
+diff --git a/.deps/xenia-canary/src/xenia/cpu/ppc/ppc_emit_memory.cc b/.deps/xenia-canary/src/xenia/cpu/ppc/ppc_emit_memory.cc
+--- a/.deps/xenia-canary/src/xenia/cpu/ppc/ppc_emit_memory.cc
++++ b/.deps/xenia-canary/src/xenia/cpu/ppc/ppc_emit_memory.cc
+@@ -10,6 +10,7 @@
+ #include "xenia/cpu/ppc/ppc_emit-private.h"
+ 
+ #include <stddef.h>
++#include <algorithm>
+ #include "xenia/base/assert.h"
+ #include "xenia/base/cvar.h"
+ #include "xenia/cpu/ppc/ppc_context.h"
+@@ -723,10 +724,60 @@ int InstrEmit_lmw(PPCHIRBuilder& f, const InstrData& i) {
+ }
+ 
+ // Integer load and store string (A-17)
++// The string instructions move bytes between memory and the low words of RT,
++// RT+1, ..., wrapping from r31 to r0, high byte first. A load zeroes each
++// register first, so its upper word is cleared and a last partial register is
++// padded with zeros. lswi and stswi take the count from NB (0 means 32).
++// lswx and stswx take it from XER[25:31], which this core does not keep yet
++// (only XER[CA] is modelled), so they stay unimplemented.
++
++// Moves bytes [offset, offset + size) of the string at ea to or from register
++// (rt + offset / 4) % 32. size is 1 to 4 and offset is a multiple of 4.
++static void MoveStringWord(PPCHIRBuilder& f, bool store, uint32_t rt, Value* ea,
++                           uint32_t offset, uint32_t size) {
++  uint32_t reg = (rt + offset / 4) % 32;
++  if (size == 4) {
++    Value* address = f.Add(ea, f.LoadConstantUint64(offset));
++    if (store) {
++      f.Store(address, f.ByteSwap(f.Truncate(f.LoadGPR(reg), INT32_TYPE)));
++    } else {
++      f.StoreGPR(reg, f.ZeroExtend(f.ByteSwap(f.Load(address, INT32_TYPE)),
++                                   INT64_TYPE));
++    }
++    return;
++  }
++  Value* rs = store ? f.LoadGPR(reg) : nullptr;
++  Value* v = f.LoadZeroInt64();
++  for (uint32_t b = 0; b < size; b++) {
++    Value* address = f.Add(ea, f.LoadConstantUint64(offset + b));
++    uint32_t shift = 24 - b * 8;
++    if (store) {
++      f.Store(address, f.Truncate(f.Shr(rs, shift), INT8_TYPE));
++    } else {
++      v = f.Or(v, f.Shl(f.ZeroExtend(f.Load(address, INT8_TYPE), INT64_TYPE),
++                        shift));
++    }
++  }
++  if (!store) {
++    f.StoreGPR(reg, v);
++  }
++}
++
++static int InstrEmit_StringImmediate(PPCHIRBuilder& f, const InstrData& i,
++                                     bool store) {
++  // EA <- (RA|0), n <- NB ? NB : 32
++  // Whole words move in one access and the last 1 to 3 bytes one at a time,
++  // so nothing past the string is touched.
++  Value* ea = i.X.RA ? f.LoadGPR(i.X.RA) : f.LoadZeroInt64();
++  uint32_t n = i.X.RB ? i.X.RB : 32;
++  for (uint32_t offset = 0; offset < n; offset += 4) {
++    MoveStringWord(f, store, i.X.RT, ea, offset, std::min(n - offset, 4u));
++  }
++  return 0;
++}
+ 
+ int InstrEmit_lswi(PPCHIRBuilder& f, const InstrData& i) {
+-  XEINSTRNOTIMPLEMENTED();
+-  return 1;
++  return InstrEmit_StringImmediate(f, i, false);
+ }
+ 
+ int InstrEmit_lswx(PPCHIRBuilder& f, const InstrData& i) {
+@@ -735,8 +786,7 @@ int InstrEmit_lswx(PPCHIRBuilder& f, const InstrData& i) {
+ }
+ 
+ int InstrEmit_stswi(PPCHIRBuilder& f, const InstrData& i) {
+-  XEINSTRNOTIMPLEMENTED();
+-  return 1;
++  return InstrEmit_StringImmediate(f, i, true);
+ }
+ 
+ int InstrEmit_stswx(PPCHIRBuilder& f, const InstrData& i) {
+diff --git a/.deps/xenia-canary/src/xenia/cpu/ppc/ppc_hir_builder.cc b/.deps/xenia-canary/src/xenia/cpu/ppc/ppc_hir_builder.cc
+--- a/.deps/xenia-canary/src/xenia/cpu/ppc/ppc_hir_builder.cc
++++ b/.deps/xenia-canary/src/xenia/cpu/ppc/ppc_hir_builder.cc
+@@ -322,7 +322,7 @@ void PPCHIRBuilder::StoreLR(Value* value) {
+   assert_true(value->type == INT64_TYPE);
+   StoreContext(offsetof(PPCContext, lr), value);
+ 
+-  auto& trace_reg = trace_info_.dests[trace_info_.dest_count++];
++  auto& trace_reg = NextTraceDest();
+   trace_reg.reg = 64;
+   trace_reg.value = value;
+ }
+@@ -335,7 +335,7 @@ void PPCHIRBuilder::StoreCTR(Value* value) {
+   assert_true(value->type == INT64_TYPE);
+   StoreContext(offsetof(PPCContext, ctr), value);
+ 
+-  auto& trace_reg = trace_info_.dests[trace_info_.dest_count++];
++  auto& trace_reg = NextTraceDest();
+   trace_reg.reg = 65;
+   trace_reg.value = value;
+ }
+@@ -459,7 +459,7 @@ void PPCHIRBuilder::StoreFPSCR(Value* value) {
+   assert_true(value->type == INT32_TYPE);
+   StoreContext(offsetof(PPCContext, fpscr), value);
+ 
+-  auto& trace_reg = trace_info_.dests[trace_info_.dest_count++];
++  auto& trace_reg = NextTraceDest();
+   trace_reg.reg = 67;
+   trace_reg.value = value;
+ }
+@@ -534,7 +534,7 @@ void PPCHIRBuilder::StoreCA(Value* value) {
+   assert_true(value->type == INT8_TYPE);
+   StoreContext(offsetof(PPCContext, xer_ca), value);
+ 
+-  auto& trace_reg = trace_info_.dests[trace_info_.dest_count++];
++  auto& trace_reg = NextTraceDest();
+   trace_reg.reg = 66;
+   trace_reg.value = value;
+ }
+@@ -547,7 +547,7 @@ void PPCHIRBuilder::StoreSAT(Value* value) {
+   value = Truncate(value, INT8_TYPE);
+   StoreContext(offsetof(PPCContext, vscr_sat), value);
+ 
+-  auto& trace_reg = trace_info_.dests[trace_info_.dest_count++];
++  auto& trace_reg = NextTraceDest();
+   trace_reg.reg = 44;
+   trace_reg.value = value;
+ }
+@@ -560,7 +560,7 @@ void PPCHIRBuilder::StoreGPR(uint32_t reg, Value* value) {
+   assert_true(value->type == INT64_TYPE);
+   StoreContext(offsetof(PPCContext, r) + reg * 8, value);
+ 
+-  auto& trace_reg = trace_info_.dests[trace_info_.dest_count++];
++  auto& trace_reg = NextTraceDest();
+   trace_reg.reg = reg;
+   trace_reg.value = value;
+ }
+@@ -573,7 +573,7 @@ void PPCHIRBuilder::StoreFPR(uint32_t reg, Value* value) {
+   assert_true(value->type == FLOAT64_TYPE);
+   StoreContext(offsetof(PPCContext, f) + reg * 8, value);
+ 
+-  auto& trace_reg = trace_info_.dests[trace_info_.dest_count++];
++  auto& trace_reg = NextTraceDest();
+   trace_reg.reg = reg + 32;
+   trace_reg.value = value;
+ }
+@@ -586,7 +586,7 @@ void PPCHIRBuilder::StoreVR(uint32_t reg, Value* value) {
+   assert_true(value->type == VEC128_TYPE);
+   StoreContext(offsetof(PPCContext, v) + reg * 16, value);
+ 
+-  auto& trace_reg = trace_info_.dests[trace_info_.dest_count++];
++  auto& trace_reg = NextTraceDest();
+   trace_reg.reg = 128 + reg;
+   trace_reg.value = value;
+ }
+diff --git a/.deps/xenia-canary/src/xenia/cpu/ppc/ppc_hir_builder.h b/.deps/xenia-canary/src/xenia/cpu/ppc/ppc_hir_builder.h
+--- a/.deps/xenia-canary/src/xenia/cpu/ppc/ppc_hir_builder.h
++++ b/.deps/xenia-canary/src/xenia/cpu/ppc/ppc_hir_builder.h
+@@ -102,13 +102,23 @@ class PPCHIRBuilder : public hir::HIRBuilder {
+   Label** label_list_;
+ 
+   // Reset each instruction.
++  struct TraceDest {
++    uint8_t reg;
++    Value* value;
++  };
+   struct {
+     uint32_t dest_count;
+-    struct {
+-      uint8_t reg;
+-      Value* value;
+-    } dests[4];
++    TraceDest dests[4];
++    // lmw writes up to 32 registers and lswi up to 8, more than dests holds;
++    // the ones past the end all land here instead of past the builder.
++    TraceDest overflow;
+   } trace_info_;
++  TraceDest& NextTraceDest() {
++    return trace_info_.dest_count <
++                   sizeof(trace_info_.dests) / sizeof(trace_info_.dests[0])
++               ? trace_info_.dests[trace_info_.dest_count++]
++               : trace_info_.overflow;
++  }
+ };
+ 
+ }  // namespace ppc
