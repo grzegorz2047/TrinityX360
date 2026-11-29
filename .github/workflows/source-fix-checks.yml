@@ -267,6 +267,7 @@ on:
       - 'tools/check-log-prune-background.cpp'
       - 'tools/check-saves-zip.cpp'
       - 'tools/check-play-stats.cpp'
+      - 'tools/check-favorites.cpp'
       - 'tools/check-stick-tuning.cpp'
       - 'tools/check-web-upload.cpp'
       - 'tools/check-pm4-event-write-cfl.cpp'
