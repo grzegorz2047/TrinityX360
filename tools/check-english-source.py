@@ -9,7 +9,9 @@ it is made by reversing fix 25 in a copy. Checks:
       snapshot and english/extra.txt, and the snapshot is the one SOURCES.json records;
   (b) no Portuguese key is left in the code (any string literal of the title's code, not only
       those passed to Tr), nothing that reads as Portuguese outside the language picker's native
-      names, no FramegenText, and the lookup code is the one this check simulates;
+      names, no FramegenText, and the lookup code is the one this check simulates; every key is in
+      the code, except an [added] one that only fixes left out of the build (SOURCES.json
+      fixes_skipped, skip_fixes) bring as string literals;
   (c) every English key the code uses (fix 25's, extra.txt's [added <code>] ones, and every
       literal the tree passes to Tr, fixes after fix 25 included) is in pt-BR.txt and in each of
       the 13 full language files (MISSING_ALLOWED lists the ones no official file had); a key a
@@ -117,7 +119,36 @@ def check_rekey(tree, problems):
     return result.returncode == 0
 
 
-def check_code(before, after, data, problems):
+def skipped_fix_strings(tree):
+    """The string literals that the fixes left out of this build (SOURCES.json fixes_skipped, the
+    build's skip_fixes) add to C/C++ files: their [added] keys are not looked for in the code."""
+    import json
+    try:
+        skipped = json.loads((tree / 'SOURCES.json').read_text(encoding='utf-8')).get('fixes_skipped', [])
+    except (OSError, ValueError):
+        return set(), []
+    found, names = set(), []
+    for rel in skipped:
+        patch = REPO / rel
+        if not patch.is_file():
+            continue
+        names.append(patch.stem)
+        target, added = None, {}
+        for line in patch.read_text(encoding='utf-8', errors='replace').splitlines():
+            if line.startswith('+++ '):
+                target = line[6:].strip() if line.startswith('+++ b/') else None
+            elif line.startswith('+') and target and re.search(r'\.(c|cc|cpp|h|hpp|inc)$', target):
+                added.setdefault(target, []).append(line[1:])
+        for target, lines in added.items():
+            for line in lines:
+                try:
+                    found |= {lit.value for lit in rekey.literals(line, target)[1] if not lit.raw}
+                except Exception:  # a line cut out of its context; the others still count
+                    continue
+    return found, names
+
+
+def check_code(before, after, data, problems, skipped=(set(), [])):
     for files, wanted, label in ((before.files, OLD_CODE, 'before fix 25'), (after, NEW_CODE, 'with fix 25')):
         for rel, snippets in wanted.items():
             for snippet in snippets:
@@ -149,8 +180,13 @@ def check_code(before, after, data, problems):
     present_25 = strings({**before.files, **rekey.rewrite(data)[0]})
     added = {key for section in data.added.values() for key in section}
     keys = set(data.key.values()) | set(data.core_key.values()) | added
-    for key in sorted((keys - added) - present_25) + sorted(added - present):
+    skipped_strings, skipped_names = skipped
+    left_out = (added - present) & skipped_strings
+    for key in sorted((keys - added) - present_25) + sorted(added - present - left_out):
         problems.add('b', f'English key {key!r} is not in the code')
+    if left_out:
+        print(f'    {len(left_out)} [added] keys only the left-out fixes ({", ".join(skipped_names)}) use: not '
+              f'looked for in the code (still in the language files): {sorted(left_out)[:5]}')
     dropped = sorted((keys - added) & present_25 - present - set(rekey.RENAMED))
     if dropped:
         print(f'    {len(dropped)} keys of fix 25 no longer in the code (a later fix dropped them; still in '
@@ -384,7 +420,7 @@ def main():
         before = rekey.Before(rekey.read_tree(before_dir))
     after = rekey.read_tree(tree)
     data = rekey.Rekey(before, rekey.load_official(), rekey.load_extra())
-    keys = check_code(before, after, data, problems)
+    keys = check_code(before, after, data, problems, skipped_fix_strings(tree))
     lang, summary = check_files(args.lang, keys, problems)
     check_coverage(keys, lang, problems)
     print(summary)
