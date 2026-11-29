@@ -262,6 +262,7 @@ on:
       - 'tools/check-log-rotation.cpp'
       - 'tools/check-saves-zip.cpp'
       - 'tools/check-play-stats.cpp'
+      - 'tools/check-favorites.cpp'
       - 'assets/patches/**'
       - 'tools/check-nui-device-status.cpp'
       - 'tools/check-kernel-timer.cpp'
