@@ -6,7 +6,7 @@ PS5X360 brings together an emulator core and native PS5 platform work. Upstream 
 | --- | --- |
 | Xenia Canary | [xenia-canary/xenia-canary](https://github.com/xenia-canary/xenia-canary), active emulator core at `b083312b8b18e07e6e410b82104191f126722794` |
 | Original Xenia | [xenia-project/xenia](https://github.com/xenia-project/xenia), earlier port core at `95a5c3ee250f80c3b9d139658649d9ffb6db3eec` |
-| PS5_Vulkan | [mihawk-99/PS5_Vulkan](https://github.com/mihawk-99/PS5_Vulkan), RADV integration, native application tooling and linker support; development checkout at `3f3ee69607013b345d2baa6d6a37c86745649a08` |
+| PS5_Vulkan | [mihawk-99/PS5_Vulkan](https://github.com/mihawk-99/PS5_Vulkan), RADV integration, native application tooling and linker support; development checkout at `fde9e3798c2ec1d8fccc90d5067cd6060490607f` |
 | Native runtime / Castation | [BrinooTk/castation](https://github.com/BrinooTk/castation), prepared runtime/toolchain used by this workspace; development checkout at `94dfef79479266c66d51b2d57314557c606dc1ce` |
 | PS5 native app boilerplate | [blackbearreloaded/ps5-native-app-boilerplate](https://github.com/blackbearreloaded/ps5-native-app-boilerplate), native application infrastructure used during bring-up |
 | Community game patches | [xenia-canary/game-patches](https://github.com/xenia-canary/game-patches), credit to each patch's named authors; the release includes a revision notice |

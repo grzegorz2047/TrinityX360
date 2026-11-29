@@ -65,7 +65,6 @@ on:
       - 'tools/check-release-images.py'
       - 'tools/check-core-commit.py'
       - 'tools/check-reference-pins.py'
-      - 'tools/repin-radv-recipe.sh'
       - 'tools/build-radv-platform.sh'
       - '.github/workflows/build-ps5.yml'
       - 'tools/check-docs-reloaded.py'

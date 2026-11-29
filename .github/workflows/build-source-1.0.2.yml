@@ -77,8 +77,8 @@ permissions:
   contents: read
 
 env:
-  PS5_VULKAN_REV: 3f3ee69607013b345d2baa6d6a37c86745649a08
-  PS5_MESA_REV: 504adad77f969258b6deffd4ae85902fb66135aa
+  PS5_VULKAN_REV: fde9e3798c2ec1d8fccc90d5067cd6060490607f
+  PS5_MESA_REV: 7b59ef27c1b09b9671bc4153c41940c3155c3af2
   PS5_PAYLOAD_SDK_REV: b83202be73e930050e00de0f1b4d9ec46c0391bf
   VULKAN_SDK_VER: 1.4.341.1
 
@@ -206,7 +206,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .deps/references/PS5_Vulkan/.deps/native
-          key: radv-native-${{ env.PS5_VULKAN_REV }}-${{ env.PS5_MESA_REV }}-${{ env.PS5_PAYLOAD_SDK_REV }}-${{ hashFiles('tools/build-radv-platform.sh', 'tools/repin-radv-recipe.sh') }}
+          key: radv-native-${{ env.PS5_VULKAN_REV }}-${{ env.PS5_MESA_REV }}-${{ env.PS5_PAYLOAD_SDK_REV }}-${{ hashFiles('tools/build-radv-platform.sh') }}
 
       - name: Install build dependencies (compile only)
         if: steps.radv.outputs.cache-hit == 'true'
