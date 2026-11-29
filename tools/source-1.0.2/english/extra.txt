@@ -464,6 +464,16 @@ Softens small right-stick tilts for finer aiming. = Suaviza pequenos movimentos 
 Swaps L1/R1 bumpers with L2/R2 triggers. = Troca os botões L1/R1 pelos gatilhos L2/R2.
 Triggers reach full L2/R2 press after a short pull. = Os gatilhos L2/R2 chegam ao máximo com um toque curto.
 
+# Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
+Integer scaling = Escala inteira
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = Escala a imagem do jogo por um número inteiro exato (1x, 2x, 3x) com bordas pretas para pixels nítidos; numa TV 1080p um jogo 720p fica em 1x. Substitui Proporção da imagem e os filtros de imagem. Desligado com Escala de renderização acima de 1x ou quando nenhum número inteiro mantém o formato da imagem. Apenas Vulkan.
+Scanlines = Linhas de varredura
+Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = Adiciona linhas de varredura horizontais sutis após a escala para um visual CRT clássico. Não afeta menus nem sobreposições. Apenas Vulkan.
+Subtle = Sutil
+Medium = Médio
+Scales by a whole number with crisp pixels and black borders. = Escala por um número inteiro com pixels nítidos e bordas pretas.
+Adds horizontal CRT scanlines over the game after scaling. = Adiciona linhas CRT horizontais sobre o jogo após a escala.
+Integer scaling and scanlines work with the Vulkan renderer only. = Escala inteira e linhas de varredura funcionam apenas com o renderizador Vulkan.
 [added pt]
 Console storage = Armazenamento da consola
 Internal storage = Armazenamento interno
@@ -739,6 +749,16 @@ Softens small right-stick tilts for finer aiming. = Suaviza pequenos movimentos 
 Swaps L1/R1 bumpers with L2/R2 triggers. = Troca os botões L1/R1 pelos gatilhos L2/R2.
 Triggers reach full L2/R2 press after a short pull. = Os gatilhos L2/R2 chegam ao máximo com um toque curto.
 
+# Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
+Integer scaling = Escala inteira
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = Escala a imagem do jogo por um número inteiro exato (1x, 2x, 3x) com margens pretas para píxeis nítidos; numa TV 1080p um jogo 720p fica em 1x. Substitui Proporção da imagem e os filtros de imagem. Desligado com Escala de renderização acima de 1x ou quando nenhum número inteiro mantém o formato da imagem. Apenas Vulkan.
+Scanlines = Linhas de varrimento
+Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = Adiciona linhas de varrimento horizontais subtis após a escala para um aspeto CRT clássico. Não afeta menus nem sobreposições. Apenas Vulkan.
+Subtle = Subtil
+Medium = Médio
+Scales by a whole number with crisp pixels and black borders. = Escala por um número inteiro com píxeis nítidos e margens pretas.
+Adds horizontal CRT scanlines over the game after scaling. = Adiciona linhas CRT horizontais sobre o jogo após a escala.
+Integer scaling and scanlines work with the Vulkan renderer only. = Escala inteira e linhas de varrimento funcionam apenas com o renderizador Vulkan.
 [added es]
 Console storage = Almacenamiento de la consola
 Internal storage = Almacenamiento interno
@@ -1014,6 +1034,16 @@ Softens small right-stick tilts for finer aiming. = Suaviza pequeños movimiento
 Swaps L1/R1 bumpers with L2/R2 triggers. = Intercambia los botones L1/R1 con los gatillos L2/R2.
 Triggers reach full L2/R2 press after a short pull. = Los gatillos L2/R2 llegan al máximo con un toque corto.
 
+# Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
+Integer scaling = Escalado entero
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = Escala la imagen del juego por un número entero exacto (1x, 2x, 3x) con bordes negros para píxeles nítidos; en una TV 1080p un juego 720p se queda en 1x. Anula Proporción de la imagen y los filtros de imagen. Desactivado con Escala de renderizado por encima de 1x o cuando ningún número entero mantiene la forma de la imagen. Solo Vulkan.
+Scanlines = Líneas de escaneo
+Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = Añade sutiles líneas horizontales tras el escalado para un aspecto CRT clásico. No afecta a menús ni superposiciones. Solo Vulkan.
+Subtle = Sutil
+Medium = Medio
+Scales by a whole number with crisp pixels and black borders. = Escala por un número entero con píxeles nítidos y bordes negros.
+Adds horizontal CRT scanlines over the game after scaling. = Añade líneas CRT horizontales sobre el juego tras el escalado.
+Integer scaling and scanlines work with the Vulkan renderer only. = El escalado entero y las líneas de escaneo solo funcionan con el renderizador Vulkan.
 [added es-419]
 Console storage = Almacenamiento de la consola
 Internal storage = Almacenamiento interno
@@ -1289,6 +1319,16 @@ Softens small right-stick tilts for finer aiming. = Suaviza pequeños movimiento
 Swaps L1/R1 bumpers with L2/R2 triggers. = Intercambia los botones L1/R1 con los gatillos L2/R2.
 Triggers reach full L2/R2 press after a short pull. = Los gatillos L2/R2 alcanzan presión máxima con un recorrido corto.
 
+# Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
+Integer scaling = Escalado entero
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = Escala la imagen del juego por un número entero exacto (1x, 2x, 3x) con bordes negros para píxeles nítidos; en una TV 1080p un juego 720p se queda en 1x. Anula Proporción de la imagen y los filtros de imagen. Desactivado con Escala de renderizado por encima de 1x o cuando ningún número entero mantiene la forma de la imagen. Solo Vulkan.
+Scanlines = Líneas de escaneo
+Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = Agrega sutiles líneas horizontales después del escalado para un aspecto CRT clásico. No afecta menús ni superposiciones. Solo Vulkan.
+Subtle = Sutil
+Medium = Medio
+Scales by a whole number with crisp pixels and black borders. = Escala por un número entero con píxeles nítidos y bordes negros.
+Adds horizontal CRT scanlines over the game after scaling. = Agrega líneas CRT horizontales sobre el juego después del escalado.
+Integer scaling and scanlines work with the Vulkan renderer only. = El escalado entero y las líneas de escaneo solo funcionan con el renderizador Vulkan.
 [added de]
 Console storage = Konsolenspeicher
 Internal storage = Interner Speicher
@@ -1564,6 +1604,16 @@ Softens small right-stick tilts for finer aiming. = Glättet kleine Bewegungen d
 Swaps L1/R1 bumpers with L2/R2 triggers. = Tauscht L1/R1-Tasten mit L2/R2-Triggern.
 Triggers reach full L2/R2 press after a short pull. = L2/R2-Trigger erreichen nach kurzem Zug vollen Druck.
 
+# Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
+Integer scaling = Ganzzahlige Skalierung
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = Skaliert das Spielbild um ein exaktes ganzzahliges Vielfaches (1x, 2x, 3x) mit schwarzen Rändern für scharfe Pixel; auf einem 1080p-Fernseher bleibt ein 720p-Spiel bei 1x. Überschreibt Bildproportionen und Bildfilter. Aus, solange die Renderskalierung über 1x liegt oder keine ganzen Zahlen die Form des Bildes erhalten. Nur Vulkan.
+Scanlines = Scanlines
+Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = Fügt nach der Skalierung dezente horizontale Scanlines für einen klassischen CRT-Look hinzu. Betrifft keine Menüs oder Einblendungen. Nur Vulkan.
+Subtle = Dezent
+Medium = Mittel
+Scales by a whole number with crisp pixels and black borders. = Skaliert ganzzahlig mit scharfen Pixeln und schwarzen Rändern.
+Adds horizontal CRT scanlines over the game after scaling. = Fügt nach der Skalierung horizontale CRT-Scanlines über das Spiel hinzu.
+Integer scaling and scanlines work with the Vulkan renderer only. = Ganzzahlige Skalierung und Scanlines funktionieren nur mit dem Vulkan-Renderer.
 [added fr]
 Console storage = Stockage de la console
 Internal storage = Stockage interne
@@ -1839,6 +1889,16 @@ Softens small right-stick tilts for finer aiming. = Adoucit les petits mouvement
 Swaps L1/R1 bumpers with L2/R2 triggers. = Inverse les touches L1/R1 avec les gâchettes L2/R2.
 Triggers reach full L2/R2 press after a short pull. = Les gâchettes L2/R2 atteignent le maximum après une courte pression.
 
+# Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
+Integer scaling = Mise à l'échelle entière
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = Met l'image du jeu à l'échelle par un entier exact (1x, 2x, 3x) avec des bordures noires pour des pixels nets ; sur une TV 1080p, un jeu 720p reste à 1x. Remplace Proportions de l'image et les filtres d'image. Désactivé quand l'Échelle de rendu dépasse 1x ou quand aucun entier ne garde la forme de l'image. Vulkan uniquement.
+Scanlines = Lignes de balayage
+Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = Ajoute de subtiles lignes horizontales après la mise à l'échelle pour un rendu CRT classique. N'affecte pas les menus ni les superpositions. Vulkan uniquement.
+Subtle = Subtil
+Medium = Moyen
+Scales by a whole number with crisp pixels and black borders. = Met à l'échelle par un entier avec des pixels nets et des bordures noires.
+Adds horizontal CRT scanlines over the game after scaling. = Ajoute des lignes CRT horizontales sur le jeu après la mise à l'échelle.
+Integer scaling and scanlines work with the Vulkan renderer only. = La mise à l'échelle entière et les lignes de balayage fonctionnent uniquement avec le moteur de rendu Vulkan.
 [added it]
 Console storage = Memoria della console
 Internal storage = Memoria interna
@@ -2114,6 +2174,16 @@ Softens small right-stick tilts for finer aiming. = Ammorbidisce i piccoli movim
 Swaps L1/R1 bumpers with L2/R2 triggers. = Scambia i tasti L1/R1 con i grilletti L2/R2.
 Triggers reach full L2/R2 press after a short pull. = I grilletti L2/R2 arrivano al massimo con una breve pressione.
 
+# Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
+Integer scaling = Scalatura intera
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = Scala l'immagine del gioco di un multiplo intero esatto (1x, 2x, 3x) con bordi neri per pixel nitidi; su una TV 1080p un gioco a 720p resta a 1x. Sostituisce Proporzioni dell'immagine e i filtri immagine. Disattivato con la Scala di rendering sopra 1x o quando nessun numero intero mantiene la forma dell'immagine. Solo Vulkan.
+Scanlines = Linee di scansione
+Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = Aggiunge sottili linee orizzontali dopo la scalatura per un classico effetto CRT. Non influisce su menu o sovrapposizioni. Solo Vulkan.
+Subtle = Leggero
+Medium = Medio
+Scales by a whole number with crisp pixels and black borders. = Scala di un numero intero con pixel nitidi e bordi neri.
+Adds horizontal CRT scanlines over the game after scaling. = Aggiunge linee CRT orizzontali sul gioco dopo la scalatura.
+Integer scaling and scanlines work with the Vulkan renderer only. = La scalatura intera e le linee di scansione funzionano solo con il renderer Vulkan.
 [added ja]
 Console storage = 本体ストレージ
 Internal storage = 内部ストレージ
@@ -2389,6 +2459,16 @@ Softens small right-stick tilts for finer aiming. = 右スティックの細か�
 Swaps L1/R1 bumpers with L2/R2 triggers. = L1/R1 ボタンと L2/R2 トリガーを入れ替えます。
 Triggers reach full L2/R2 press after a short pull. = L2/R2 トリガーを少し引くだけで最大入力になります。
 
+# Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
+Integer scaling = 整数スケーリング
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = ゲームの映像を正確な整数倍（1x、2x、3x）で黒枠付きに拡大し、くっきりしたピクセルにします。1080p のテレビでは 720p のゲームは 1x のままです。画面の比率と画像フィルターより優先されます。描画解像度の倍率が 1x を超えるとき、または整数倍で映像の形を保てないときはオフになります。Vulkan のみ。
+Scanlines = スキャンライン
+Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = 拡大後に控えめな横方向のスキャンラインを追加し、クラシックな CRT 風の見た目にします。メニューやオーバーレイには影響しません。Vulkan のみ。
+Subtle = 弱め
+Medium = 中
+Scales by a whole number with crisp pixels and black borders. = 整数倍で拡大し、くっきりしたピクセルと黒枠で表示します。
+Adds horizontal CRT scanlines over the game after scaling. = 拡大後のゲーム映像に横方向の CRT スキャンラインを重ねます。
+Integer scaling and scanlines work with the Vulkan renderer only. = 整数スケーリングとスキャンラインは Vulkan レンダラーでのみ動作します。
 [added ko]
 Console storage = 본체 저장 공간
 Internal storage = 내부 저장 공간
@@ -2664,6 +2744,16 @@ Softens small right-stick tilts for finer aiming. = 오른쪽 스틱의 미세�
 Swaps L1/R1 bumpers with L2/R2 triggers. = L1/R1 버튼과 L2/R2 트리거를 서로 바꿉니다.
 Triggers reach full L2/R2 press after a short pull. = L2/R2 트리거를 짧게 당겨도 최대 입력에 도달합니다.
 
+# Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
+Integer scaling = 정수 스케일링
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = 게임 화면을 정확한 정수 배율(1x, 2x, 3x)과 검은 테두리로 확대해 선명한 픽셀을 유지합니다. 1080p TV에서는 720p 게임이 1x로 유지됩니다. 화면 비율과 이미지 필터를 대신합니다. 렌더링 배율이 1x보다 크거나 정수 배율로 화면 모양을 유지할 수 없으면 꺼집니다. Vulkan 전용.
+Scanlines = 스캔라인
+Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = 확대 후 은은한 가로 스캔라인을 더해 클래식 CRT 느낌을 줍니다. 메뉴나 오버레이에는 영향을 주지 않습니다. Vulkan 전용.
+Subtle = 은은함
+Medium = 중간
+Scales by a whole number with crisp pixels and black borders. = 선명한 픽셀과 검은 테두리로 정수 배율 확대합니다.
+Adds horizontal CRT scanlines over the game after scaling. = 확대 후 게임 화면 위에 가로 CRT 스캔라인을 추가합니다.
+Integer scaling and scanlines work with the Vulkan renderer only. = 정수 스케일링과 스캔라인은 Vulkan 렌더러에서만 작동합니다.
 [added nl]
 Console storage = Consoleopslag
 Internal storage = Interne opslag
@@ -2939,6 +3029,16 @@ Softens small right-stick tilts for finer aiming. = Verzacht kleine bewegingen v
 Swaps L1/R1 bumpers with L2/R2 triggers. = Wisselt L1/R1-knoppen om met L2/R2-triggers.
 Triggers reach full L2/R2 press after a short pull. = L2/R2-triggers bereiken volledige druk na een korte beweging.
 
+# Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
+Integer scaling = Gehele schaling
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = Schaalt het spelbeeld met een exact geheel getal (1x, 2x, 3x) met zwarte randen voor scherpe pixels; op een 1080p-tv blijft een 720p-game op 1x. Vervangt Beeldverhouding en beeldfilters. Uit zolang de Renderschaal boven 1x staat of geen gehele getallen de vorm van het beeld behouden. Alleen Vulkan.
+Scanlines = Scanlines
+Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = Voegt na het schalen subtiele horizontale scanlines toe voor een klassieke CRT-look. Heeft geen invloed op menu's of overlays. Alleen Vulkan.
+Subtle = Subtiel
+Medium = Gemiddeld
+Scales by a whole number with crisp pixels and black borders. = Schaalt met een geheel getal met scherpe pixels en zwarte randen.
+Adds horizontal CRT scanlines over the game after scaling. = Voegt na het schalen horizontale CRT-scanlines over het spel toe.
+Integer scaling and scanlines work with the Vulkan renderer only. = Gehele schaling en scanlines werken alleen met de Vulkan-renderer.
 [added pl]
 Console storage = Pamięć konsoli
 Internal storage = Pamięć wewnętrzna
@@ -3214,6 +3314,16 @@ Softens small right-stick tilts for finer aiming. = Łagodzi drobne wychylenia p
 Swaps L1/R1 bumpers with L2/R2 triggers. = Zamienia przyciski L1/R1 ze spustami L2/R2.
 Triggers reach full L2/R2 press after a short pull. = Spusty L2/R2 osiągają pełne wciśnięcie po krótkim ruchu.
 
+# Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
+Integer scaling = Skalowanie całkowite
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = Skaluje obraz gry o dokładną liczbę całkowitą (1x, 2x, 3x) z czarnymi ramkami dla ostrych pikseli; na telewizorze 1080p gra 720p zostaje w 1x. Zastępuje Proporcje obrazu i filtry obrazu. Wyłączone, gdy Skala renderowania jest powyżej 1x albo żadne liczby całkowite nie zachowują kształtu obrazu. Tylko Vulkan.
+Scanlines = Linie skanowania
+Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = Dodaje subtelne poziome linie po skalowaniu dla klasycznego efektu CRT. Nie wpływa na menu ani nakładki. Tylko Vulkan.
+Subtle = Subtelne
+Medium = Średnie
+Scales by a whole number with crisp pixels and black borders. = Skaluje całkowitokrotnie z ostrymi pikselami i czarnymi ramkami.
+Adds horizontal CRT scanlines over the game after scaling. = Dodaje poziome linie CRT na obrazie gry po skalowaniu.
+Integer scaling and scanlines work with the Vulkan renderer only. = Skalowanie całkowite i linie skanowania działają tylko z rendererem Vulkan.
 [added ru]
 Console storage = Память консоли
 Internal storage = Внутренняя память
@@ -3489,6 +3599,16 @@ Softens small right-stick tilts for finer aiming. = Смягчает малые 
 Swaps L1/R1 bumpers with L2/R2 triggers. = Меняет кнопки L1/R1 местами с курками L2/R2.
 Triggers reach full L2/R2 press after a short pull. = Курки L2/R2 достигают полного нажатия при коротком ходе.
 
+# Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
+Integer scaling = Целочисленное масштабирование
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = Масштабирует изображение игры в точное целое число раз (1x, 2x, 3x) с чёрными полями для чётких пикселей; на телевизоре 1080p игра в 720p остаётся в 1x. Перекрывает пропорции и фильтры изображения. Выключено, пока масштаб рендеринга выше 1x или целые множители не сохраняют форму кадра. Только Vulkan.
+Scanlines = Линии развёртки
+Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = Добавляет мягкие горизонтальные линии после масштабирования для классического вида ЭЛТ. Не затрагивает меню и оверлеи. Только Vulkan.
+Subtle = Лёгкие
+Medium = Средние
+Scales by a whole number with crisp pixels and black borders. = Масштабирует в целое число раз с чёткими пикселями и чёрными полями.
+Adds horizontal CRT scanlines over the game after scaling. = Добавляет горизонтальные линии ЭЛТ поверх игры после масштабирования.
+Integer scaling and scanlines work with the Vulkan renderer only. = Целочисленное масштабирование и линии развёртки работают только с рендерером Vulkan.
 [added tr]
 Console storage = Konsol depolama alanı
 Internal storage = Dahili depolama
@@ -3764,6 +3884,16 @@ Softens small right-stick tilts for finer aiming. = Daha ince nişan almak için
 Swaps L1/R1 bumpers with L2/R2 triggers. = L1/R1 tuşları ile L2/R2 tetiklerinin yerini değiştirir.
 Triggers reach full L2/R2 press after a short pull. = L2/R2 tetikleri kısa basışta tam değere ulaşır.
 
+# Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
+Integer scaling = Tam sayı ölçekleme
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = Keskin pikseller için oyun görüntüsünü siyah kenarlıklarla tam katında (1x, 2x, 3x) ölçekler; 1080p bir TV'de 720p bir oyun 1x'te kalır. Görüntü oranı ve görüntü filtrelerinin yerine geçer. Görüntü işleme ölçeği 1x'in üzerindeyken veya hiçbir tam sayı görüntünün şeklini korumadığında kapalıdır. Yalnızca Vulkan.
+Scanlines = Tarama çizgileri
+Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = Klasik CRT görünümü için ölçeklemeden sonra ince yatay tarama çizgileri ekler. Menüleri veya kaplamaları etkilemez. Yalnızca Vulkan.
+Subtle = Hafif
+Medium = Orta
+Scales by a whole number with crisp pixels and black borders. = Keskin pikseller ve siyah kenarlıklarla tam katında ölçekler.
+Adds horizontal CRT scanlines over the game after scaling. = Ölçeklemeden sonra oyunun üzerine yatay CRT tarama çizgileri ekler.
+Integer scaling and scanlines work with the Vulkan renderer only. = Tam sayı ölçekleme ve tarama çizgileri yalnızca Vulkan işleyicisi ile çalışır.
 [added zh-Hans]
 Console storage = 主机存储空间
 Internal storage = 内部存储空间
@@ -4039,6 +4169,16 @@ Softens small right-stick tilts for finer aiming. = 柔和右摇杆的微小推�
 Swaps L1/R1 bumpers with L2/R2 triggers. = 互换 L1/R1 肩键与 L2/R2 扳机键。
 Triggers reach full L2/R2 press after a short pull. = 轻扣 L2/R2 扳机即可达到满量程按压。
 
+# Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
+Integer scaling = 整数缩放
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = 以精确整数倍（1x、2x、3x）缩放游戏画面并加黑边，保持像素锐利；在 1080p 电视上 720p 游戏保持 1x。会覆盖画面比例和图像滤镜。渲染分辨率倍数高于 1x，或没有整数倍能保持画面形状时关闭。仅限 Vulkan。
+Scanlines = 扫描线
+Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = 缩放后叠加柔和的水平扫描线，呈现经典 CRT 观感。不影响菜单或叠加层。仅限 Vulkan。
+Subtle = 柔和
+Medium = 中等
+Scales by a whole number with crisp pixels and black borders. = 按整数倍缩放，像素锐利并带黑边。
+Adds horizontal CRT scanlines over the game after scaling. = 缩放后在游戏画面上叠加水平 CRT 扫描线。
+Integer scaling and scanlines work with the Vulkan renderer only. = 整数缩放和扫描线仅在 Vulkan 渲染器下有效。
 [added zh-Hant]
 Console storage = 主機儲存空間
 Internal storage = 內部儲存空間
@@ -4313,3 +4453,13 @@ Lifts small right-stick tilts past a game's built-in dead zone. = 將右搖桿�
 Softens small right-stick tilts for finer aiming. = 柔和右搖桿的微小推動，便於更精細地瞄準。
 Swaps L1/R1 bumpers with L2/R2 triggers. = 互換 L1/R1 肩鍵與 L2/R2 扳機鍵。
 Triggers reach full L2/R2 press after a short pull. = 輕扣 L2/R2 扳機即可達到滿量程按壓。
+# Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
+Integer scaling = 整數縮放
+Scales the game's picture by an exact whole number (1x, 2x, 3x) with black borders for crisp pixels; on a 1080p TV a 720p game stays at 1x. Overrides Picture proportions and image filters. Off while Resolution scale is above 1x, or when no whole numbers keep the picture's shape. Vulkan only. = 以精確整數倍（1x、2x、3x）縮放遊戲畫面並加黑邊，保持像素銳利；在 1080p 電視上 720p 遊戲保持 1x。會覆蓋畫面比例與影像濾鏡。渲染解析度倍數高於 1x，或沒有整數倍能保持畫面形狀時關閉。僅限 Vulkan。
+Scanlines = 掃描線
+Adds subtle horizontal scanlines after scaling for a classic CRT look. Does not affect menus or overlays. Vulkan only. = 縮放後疊加柔和的水平掃描線，呈現經典 CRT 觀感。不影響選單或疊加層。僅限 Vulkan。
+Subtle = 柔和
+Medium = 中等
+Scales by a whole number with crisp pixels and black borders. = 按整數倍縮放，像素銳利並帶黑邊。
+Adds horizontal CRT scanlines over the game after scaling. = 縮放後在遊戲畫面上疊加水平 CRT 掃描線。
+Integer scaling and scanlines work with the Vulkan renderer only. = 整數縮放與掃描線僅在 Vulkan 繪圖引擎下有效。
