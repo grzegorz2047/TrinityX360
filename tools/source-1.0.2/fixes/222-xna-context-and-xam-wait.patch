@@ -1,0 +1,158 @@
+Fix 222 (issue #82, follows fix 191): RtlCaptureContext reports the import thunk as the
+captured iar, and XAM's WaitForSingleObjectEx returns the wait's status and lets its timeout
+expire.
+
+1. RtlCaptureContext (fix 191, xboxkrnl_rtl.cc), ported from xenia-edge af8d14693
+   ("[Kernel] Fix RtlCaptureContext reporting the caller's return address").
+   What went wrong: CapturedContextIar looks for the caller's RtlCaptureContext import thunk in
+   the xboxkrnl import library, which it found by comparing the library name with
+   "xboxkrnl.exe". XexModule::SetupLibraryImports stores the base name of the library
+   (utf8::find_base_name_from_guest_path, "xboxkrnl"), so the thunk was never found and the
+   captured iar was always lr. The .NET Compact Framework runtime behind XNA titles starts its
+   stack walks and exception unwinds from RtlCaptureContext, so its first frame was misread.
+   What changes: the name is compared with "xboxkrnl", without case, as XModule::Matches compares
+   kernel module names. Only titles where fix 191 turns RtlCaptureContext on (dynamic code, a
+   title that imports KeCreateUserMode) run this code; every other title still gets no context,
+   as before fix 191.
+
+2. XAM WaitForSingleObjectEx / WaitForSingleObject / XapiFormatTimeOut (xam_info.cc, xobject.h),
+   ported by hand from xenia-canary 2fb4247c71 ("[XAM] Return the wait status from
+   WaitForSingleObjectEx"); the upstream xobject.cc hunk does not apply to our file, so
+   XObject::MsToTimeoutTicks is an inline static in xobject.h instead.
+   What went wrong: WaitForSingleObjectEx built its timeout through XapiFormatTimeOut_entry,
+   which writes through a guest-pointer parameter, that is in guest (big-endian) byte order,
+   into a host variable that NtWaitForSingleObjectEx then read as a host value. Any finite
+   timeout other than 0 came out byte-swapped (100 ms, -1000000 ticks, was read as
+   0xC0BDF0FFFFFFFFFF, a wait of about 19 days; 10 ms as about 49 days), so a wait with a
+   timeout never timed out. After every wait it also set the last error from the status and
+   returned -1 (WAIT_FAILED), also on success.
+   XapiFormatTimeOut itself returned the host address of the guest's buffer, a 64-bit value the
+   guest reads as a garbage pointer.
+   What changes: XObject::MsToTimeoutTicks(ms) returns -10000 * ms (relative 100 ns ticks) or
+   none for INFINITE (0xFFFFFFFF). WaitForSingleObjectEx passes that as a host value (null for
+   INFINITE), keeps waiting while an alertable wait is ALERTED as before, and returns the status
+   as Win32 does (0 WAIT_OBJECT_0, 0x80 WAIT_ABANDONED, 0xC0 WAIT_IO_COMPLETION, 0x102
+   WAIT_TIMEOUT); only a failed status sets the last error and returns -1. XapiFormatTimeOut
+   writes the ticks into the guest's buffer and returns its guest address, or 0 for INFINITE.
+   Titles normally link their own WaitForSingleObject (xapilib, straight to the kernel), so this
+   reaches the modules that import it from XAM, such as the .NET Compact Framework runtime;
+   waits with 0 ms or INFINITE wait as before.
+
+Upstream code: xenia-edge (has207/xenia-edge) and xenia-canary, BSD-3-Clause, by the Xenia and
+Xenia Edge authors. Check: tools/check-xna-context-and-xam-wait.cpp.
+
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xam/xam_info.cc b/.deps/xenia-canary/src/xenia/kernel/xam/xam_info.cc
+--- a/.deps/xenia-canary/src/xenia/kernel/xam/xam_info.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xam/xam_info.cc
+@@ -928,24 +928,33 @@ dword_result_t GetCurrentThreadId_entry() {
+ }
+ DECLARE_XAM_EXPORT1(GetCurrentThreadId, kNone, kImplemented);
+ 
+-qword_result_t XapiFormatTimeOut_entry(lpqword_t result,
++// Fix 222 (canary 2fb4247c71): the guest gets the guest address of its
++// LARGE_INTEGER (it got a truncated host address), or null for INFINITE.
++dword_result_t XapiFormatTimeOut_entry(lpqword_t result,
+                                        dword_t dwMilliseconds) {
+-  if (dwMilliseconds == -1) {
++  auto timeout = XObject::MsToTimeoutTicks(dwMilliseconds);
++  if (!timeout) {
+     return 0;
+   }
+ 
+-  *result = static_cast<int64_t>(-10000) * dwMilliseconds;
+-  return result.host_address();
++  *result = static_cast<uint64_t>(*timeout);
++  return result.guest_address();
+ }
+ DECLARE_XAM_EXPORT1(XapiFormatTimeOut, kNone, kImplemented);
+ 
++// Fix 222 (canary 2fb4247c71): the timeout went through XapiFormatTimeOut into
++// a host variable in guest byte order, which NtWaitForSingleObjectEx read back
++// unswapped (100 ms became about 19 days), and every wait returned -1
++// (WAIT_FAILED). Now the timeout is a host value and the wait's status comes
++// back as Win32 does (0 WAIT_OBJECT_0, 0x80 WAIT_ABANDONED, 0xC0
++// WAIT_IO_COMPLETION, 0x102 WAIT_TIMEOUT); only a failed status sets the last
++// error and returns -1.
+ dword_result_t WaitForSingleObjectEx_entry(dword_t hHandle,
+                                            dword_t dwMilliseconds,
+                                            dword_t bAlertable) {
+-  // TODO(Gliniak): Figure it out to be less janky.
+-  uint64_t timeout;
+-  uint64_t* timeout_ptr = reinterpret_cast<uint64_t*>(
+-      static_cast<uint64_t>(XapiFormatTimeOut_entry(&timeout, dwMilliseconds)));
++  auto timeout = XObject::MsToTimeoutTicks(dwMilliseconds);
++  uint64_t timeout_ticks = timeout ? static_cast<uint64_t>(*timeout) : 0;
++  uint64_t* timeout_ptr = timeout ? &timeout_ticks : nullptr;
+ 
+   X_STATUS result =
+       xboxkrnl::NtWaitForSingleObjectEx(hHandle, 1, bAlertable, timeout_ptr);
+@@ -955,8 +964,10 @@ dword_result_t WaitForSingleObjectEx_entry(dword_t hHandle,
+         xboxkrnl::NtWaitForSingleObjectEx(hHandle, 1, bAlertable, timeout_ptr);
+   }
+ 
+-  RtlSetLastNTError_entry(result);
+-  result = -1;
++  if (XFAILED(result)) {
++    RtlSetLastNTError_entry(result);
++    return -1;
++  }
+ 
+   return result;
+ }
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_rtl.cc b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_rtl.cc
+--- a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_rtl.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_rtl.cc
+@@ -13,6 +13,7 @@
+ 
+ #include "xenia/base/atomic.h"
+ #include "xenia/base/pe_image.h"
++#include "xenia/base/utf8.h"
+ #include "xenia/base/wait_stats.h"
+ #include "xenia/cpu/processor.h"
+ #include "xenia/kernel/kernel_state.h"
+@@ -865,10 +866,14 @@ DECLARE_XBOXKRNL_EXPORT1(RtlGetStackLimits, kNone, kImplemented);
+ // The kernel's RtlCaptureContext is a system call and reports the iar after its
+ // sc, where an unwinder finds no function entry and steps out to lr. The
+ // caller's import thunk has no function entry either, so it stands in.
++// Fix 222: SetupLibraryImports stores an import library's base name
++// ("xboxkrnl", from "xboxkrnl.exe"), so the old match on "xboxkrnl.exe" never
++// found the thunk and the iar was lr (xenia-edge af8d14693). Kernel module
++// names match without case, as in XModule::Matches.
+ static uint32_t CapturedContextIar(uint32_t lr) {
+   if (auto module = kernel_state()->GetUserModuleForAddress(lr)) {
+     for (const auto& library : *module->xex_module()->import_libraries()) {
+-      if (library.name != "xboxkrnl.exe") {
++      if (!xe::utf8::equal_case(library.name, "xboxkrnl")) {
+         continue;
+       }
+       for (const auto& import : library.imports) {
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xobject.h b/.deps/xenia-canary/src/xenia/kernel/xobject.h
+--- a/.deps/xenia-canary/src/xenia/kernel/xobject.h
++++ b/.deps/xenia-canary/src/xenia/kernel/xobject.h
+@@ -13,6 +13,8 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <cstddef>
++#include <cstdint>
++#include <optional>
+ #include <string>
+ 
+ #include "xenia/base/threading.h"
+@@ -229,6 +231,17 @@ class XObject {
+                                uint32_t processor_mode, uint32_t alertable,
+                                uint64_t* opt_timeout);
+ 
++  // Fix 222 (canary 2fb4247c71): a Win32-style timeout in milliseconds as a
++  // relative wait time in 100 ns ticks (negative), or none for INFINITE
++  // (0xFFFFFFFF), the form Wait() and the Nt/Ke waits take. Inline so that
++  // tools/check-xna-context-and-xam-wait.cpp runs this code.
++  static std::optional<int64_t> MsToTimeoutTicks(uint32_t milliseconds) {
++    if (milliseconds == UINT32_MAX) {
++      return std::nullopt;
++    }
++    return int64_t(-10000) * milliseconds;
++  }
++
+   static object_ref<XObject> GetNativeObject(
+       KernelState* kernel_state, void* native_ptr,
+       X_OBJECT_TYPES as_type = UndefinedObject, bool already_locked = false);
