@@ -1,0 +1,480 @@
+Fix 221 (after fixes 191, 200 and 219; issue #82): three guards on the longjmp path of host/guest
+stack synchronization, ported from xenia-edge (has207/xenia-edge, Herman S., BSD-3-Clause, the
+Xenia license): 21e7fad85 "[x64] Bound the stack sync helper's walk at the oldest stackpoint",
+c8f8e7bad "[x64] Decline a longjmp resolve with no stackpoint to restore" and 6e304ab86 "[CPU] Never
+resolve a longjmp onto a function's first instruction" (its a64 half does not apply: the PS5 build
+is x64 only).
+
+What went wrong: with host/guest stack synchronization on (the Canary default), a guest branch to a
+return site whose frame is gone, as longjmp does, is resolved by ResolveLongjmp (x64_emitter.cc) to
+that site's code inside an already translated function, and the code there runs the stack
+synchronization helper (x64_backend.cc), which walks the thread's stackpoints to find the host
+stack to continue on. Three cases went wrong:
+- ResolveLongjmp could land on a function's first instruction. The code mapped to it follows the
+  function's prolog, so the body ran without its frame on a misaligned host stack, and the next
+  aligned host access faults (the same crash class as fix 200's Culdcept Saga SIGBUS, which named
+  "a mid-function landing through ResolveLongjmp" as one suspect). Its test, host address !=
+  machine_code(), never rejected anything, because a mapped instruction is never at offset 0.
+- ResolveLongjmp resolved when every stackpoint's guest stack was below r1. The helper's first walk
+  then runs off the array into its debug break (int3, the app closes).
+- The helper's second walk (among stackpoints with the same guest stack, find the return address)
+  could step below stackpoint 0, when code keeps r1 across its calls so that several stackpoints
+  share one guest stack: with no match it read stackpoints[-1], and with a match at stackpoint 0 it
+  went down one more, both 4 GiB - 16 bytes past the array (the index is a 32-bit multiply), and
+  used what it read there as the host stack.
+
+What changes (new header x64/x64_longjmp_guards.h, used by both files):
+- LongjmpLandingInBody skips a function that starts at the target (the target is then resolved as
+  a new function, called with its prolog, as for any other branch) and drops the dead test.
+- LongjmpHasFrameToRestore is ResolveLongjmp's old walk plus "some stackpoint is not below r1".
+- EmitStackSyncSearch is the helper's stackpoint search, moved out of
+  EmitGuestAndHostSynchronizeStackHelper unchanged except for the two guards: the return address
+  walk stops at stackpoint 0 (js after its dec) and restores that one, and a match at stackpoint 0
+  restores stackpoint 0 instead of going below it (test ecx, ecx; jz). Fix 191's unwind fast path
+  before it, the code offsets and the debug break after it stay in x64_backend.cc.
+
+How it fits the stack: fix 191's ResolveDynamicReturn still falls back to ResolveLongjmp for a
+dynamic-code return it does not find among the live frames, so XNA titles get the same guards; its
+own live-frame match and the helper's unwind_host_stack fast path are not touched. Fix 200's
+aligned thunks are not touched either: they keep host code entered from the resolve and
+guest-to-host thunks aligned whatever rsp the guest code has, and this removes one way the guest
+code's rsp went wrong in the first place. Fix 219 does not touch these functions.
+
+Regular games: each guard only declines a resolve that would have hit the debug break or landed
+without a prolog, or a walk step that read out of bounds; wherever the old code stayed in bounds,
+the helper restores the same stackpoint and depth (the host check compares about 180,000 such
+random states between the old and the new search). A declined resolve falls back to compiling or
+calling the target as a function, as any non-longjmp branch does.
+
+Host check: tools/check-longjmp-resolve-guards.cpp.
+
+diff --git a/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_backend.cc b/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_backend.cc
+--- a/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_backend.cc
++++ b/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_backend.cc
+@@ -23,6 +23,7 @@
+ #include "xenia/cpu/backend/x64/x64_code_cache.h"
+ #include "xenia/cpu/backend/x64/x64_emitter.h"
+ #include "xenia/cpu/backend/x64/x64_function.h"
++#include "xenia/cpu/backend/x64/x64_longjmp_guards.h"
+ #include "xenia/cpu/backend/x64/x64_sequences.h"
+ #include "xenia/cpu/backend/x64/x64_stack_layout.h"
+ #include "xenia/cpu/backend/x64/x64_thunk_frame.h"
+@@ -1014,6 +1015,7 @@ void* X64HelperEmitter::EmitGuestAndHostSynchronizeStackHelper() {
+   _code_offsets code_offsets = {};
+   code_offsets.prolog = getSize();
+   Xbyak::Label search_stackpoints{};
++  Xbyak::Label signed_underflow{};
+   // ResolveDynamicReturn recorded the frame to continue in.
+   mov(rax, GetBackendCtxPtr(offsetof(X64BackendContext, unwind_host_stack)));
+   test(rax, rax);
+@@ -1028,96 +1030,13 @@ void* X64HelperEmitter::EmitGuestAndHostSynchronizeStackHelper() {
+   jmp(r8);
+ 
+   L(search_stackpoints);
+-  push(rbx);
+-  mov(rbx, GetBackendCtxPtr(offsetof(X64BackendContext, stackpoints)));
+-  mov(eax,
+-      GetBackendCtxPtr(offsetof(X64BackendContext, current_stackpoint_depth)));
+-
+-  lea(ecx, ptr[eax - 1]);
+-  mov(r9d, ptr[GetContextReg() + offsetof(ppc::PPCContext, r[1])]);
+-
+-  Xbyak::Label looper{};
+-  Xbyak::Label loopout{};
+-  Xbyak::Label signed_underflow{};
+-  xor_(r12d, r12d);
+-
+-  // todo: should use Loop instruction here if hasFastLoop,
+-  // currently xbyak does not support it but its super easy to modify xbyak to
+-  //  have it
+-  L(looper);
+-  imul(edx, ecx, sizeof(X64BackendStackpoint));
+-  mov(r10d, ptr[rbx + rdx + offsetof(X64BackendStackpoint, guest_stack_)]);
+-
+-  cmp(r10d, r9d);
+-
+-  // Unsigned, to match ResolveLongjmp: guest stacks can be above 0x80000000.
+-  jae(loopout, T_NEAR);
+-
+-  inc(r12d);
+-
+-  if (IsFeatureEnabled(kX64FlagsIndependentVars)) {
+-    dec(ecx);
+-  } else {
+-    sub(ecx, 1);
+-  }
+-  js(signed_underflow, T_NEAR);  // should be impossible!!
+-
+-  jmp(looper, T_NEAR);
+-  L(loopout);
+-  Xbyak::Label skip_adjust{};
+-  cmp(r12d, 1);  // should never happen?
+-  jle(skip_adjust, T_NEAR);
+-  Xbyak::Label we_good{};
+-
+-  // now we need to make sure that the return address matches
+-
+-  // mov(r9d, ptr[GetContextReg() + offsetof(ppc::PPCContext, lr)]);
+-  pop(r9);  // guest retaddr
+-  // r10d = the guest_stack
+-  // while guest_stack is equal and return address is not equal, decrement
+-
+-  Xbyak::Label search_for_retaddr{};
+-  Xbyak::Label we_good_but_increment{};
+-  L(search_for_retaddr);
+-
+-  imul(edx, ecx, sizeof(X64BackendStackpoint));
+-
+-  cmp(r10d, ptr[rbx + rdx + offsetof(X64BackendStackpoint, guest_stack_)]);
+-
+-  jnz(we_good_but_increment, T_NEAR);
+-
+-  cmp(r9d,
+-      ptr[rbx + rdx + offsetof(X64BackendStackpoint, guest_return_address_)]);
+-  jz(we_good, T_NEAR);  // stack is equal, return address is equal, we've got
+-                        // our destination stack
+-  dec(ecx);
+-  jmp(search_for_retaddr, T_NEAR);
+-  Xbyak::Label checkbp{};
+-
+-  L(we_good_but_increment);
+-  add(edx, sizeof(X64BackendStackpoint));
+-  inc(ecx);
+-  jmp(checkbp, T_NEAR);
+-  L(we_good);
+-  // we're popping this return address, so go down by one
+-  sub(edx, sizeof(X64BackendStackpoint));
+-  dec(ecx);
+-  L(checkbp);
+-  mov(rsp, ptr[rbx + rdx + offsetof(X64BackendStackpoint, host_stack_)]);
+-  if (IsFeatureEnabled(kX64FlagsIndependentVars)) {
+-    inc(ecx);
+-  } else {
+-    add(ecx, 1);
+-  }
+-
+-  sub(rsp, r11);  // adjust stack
+-
+-  mov(GetBackendCtxPtr(offsetof(X64BackendContext, current_stackpoint_depth)),
+-      ecx);  // set next stackpoint index to be after the one we restored to
+-  jmp(r8);
+-  L(skip_adjust);
+-  pop(rbx);
+-  jmp(r8);  // return to caller
++  // Fix 221: the search with its guards is in x64_longjmp_guards.h.
++  EmitStackSyncSearch(
++      *this, GetBackendCtxPtr(offsetof(X64BackendContext, stackpoints)),
++      GetBackendCtxPtr(offsetof(X64BackendContext, current_stackpoint_depth)),
++      ptr[GetContextReg() + offsetof(ppc::PPCContext, r[1])],
++      StackSyncSearchLayoutOf<X64BackendStackpoint>(),
++      IsFeatureEnabled(kX64FlagsIndependentVars), signed_underflow);
+   code_offsets.prolog_stack_alloc = getSize();
+   code_offsets.body = getSize();
+   code_offsets.epilog = getSize();
+diff --git a/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_emitter.cc b/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_emitter.cc
+--- a/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_emitter.cc
++++ b/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_emitter.cc
+@@ -27,6 +27,7 @@
+ #include "xenia/cpu/backend/x64/x64_backend.h"
+ #include "xenia/cpu/backend/x64/x64_code_cache.h"
+ #include "xenia/cpu/backend/x64/x64_function.h"
++#include "xenia/cpu/backend/x64/x64_longjmp_guards.h"
+ #include "xenia/cpu/backend/x64/x64_sequences.h"
+ #include "xenia/cpu/backend/x64/x64_stack_layout.h"
+ #include "xenia/cpu/cpu_flags.h"
+@@ -475,52 +476,21 @@ void X64Emitter::UnimplementedInstr(const hir::Instr* i) {
+ static uint64_t ResolveLongjmp(ppc::PPCContext_s* guest_context,
+                                uint32_t target_address, uint32_t pending_pops) {
+   auto processor = guest_context->thread_state->processor();
+-  auto ones_with_address = processor->FindFunctionsWithAddress(target_address);
+-
+-  X64Function* candidate = nullptr;
+-  uintptr_t host_address = 0;
+-  for (auto&& entry : ones_with_address) {
+-    X64Function* xfunc = static_cast<X64Function*>(entry);
+-
+-    host_address = xfunc->MapGuestAddressToMachineCode(target_address);
+-    if (host_address &&
+-        xfunc->machine_code() != reinterpret_cast<const uint8_t*>(host_address)) {
+-      candidate = xfunc;
+-      break;
+-    }
+-  }
+-  if (!candidate || !host_address) {
++  // Fix 221: never a function's first instruction (x64_longjmp_guards.h).
++  const uintptr_t host_address = LongjmpLandingInBody<X64Function>(
++      processor->FindFunctionsWithAddress(target_address), target_address);
++  if (!host_address) {
+     return 0;
+   }
+   X64Backend* backend = static_cast<X64Backend*>(processor->backend());
+   X64BackendContext* backend_context =
+       backend->BackendContextForGuestContext(guest_context);
+ 
+-  if (backend_context->current_stackpoint_depth <= pending_pops) {
+-    return 0;
+-  }
+-  uint32_t current_stackpoint_index =
+-      backend_context->current_stackpoint_depth - pending_pops;
+-
+-  --current_stackpoint_index;
+-
+-  X64BackendStackpoint* stackpoints = backend_context->stackpoints;
+-
+-  uint32_t current_guest_stackpointer =
+-      static_cast<uint32_t>(guest_context->r[1]);
+-  uint32_t num_frames_bigger = 0;
+-
+-  while (current_stackpoint_index != 0xFFFFFFFF) {
+-    if (current_guest_stackpointer >
+-        stackpoints[current_stackpoint_index].guest_stack_) {
+-      --current_stackpoint_index;
+-      ++num_frames_bigger;
+-    } else {
+-      break;
+-    }
+-  }
+-
+-  if (num_frames_bigger <= 1) {
++  // Fix 221: also declines when every stackpoint is below r1.
++  if (!LongjmpHasFrameToRestore(backend_context->stackpoints,
++                                backend_context->current_stackpoint_depth,
++                                pending_pops,
++                                static_cast<uint32_t>(guest_context->r[1]))) {
+     return 0;
+   }
+   return host_address;
+diff --git a/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_longjmp_guards.h b/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_longjmp_guards.h
+new file mode 100644
+--- /dev/null
++++ b/.deps/xenia-canary/src/xenia/cpu/backend/x64/x64_longjmp_guards.h
+@@ -0,0 +1,229 @@
++/**
++ ******************************************************************************
++ * Xenia : Xbox 360 Emulator Research Project                                 *
++ ******************************************************************************
++ * Released under the BSD license - see LICENSE in the root for more details. *
++ ******************************************************************************
++ */
++
++#ifndef XENIA_CPU_BACKEND_X64_X64_LONGJMP_GUARDS_H_
++#define XENIA_CPU_BACKEND_X64_X64_LONGJMP_GUARDS_H_
++
++#include <cstddef>
++#include <cstdint>
++
++#include "third_party/xbyak/xbyak/xbyak.h"
++
++namespace xe {
++namespace cpu {
++namespace backend {
++namespace x64 {
++
++// Fix 221: three guards on the longjmp path of host/guest stack
++// synchronization, from xenia-edge (Herman S., BSD-3-Clause): 21e7fad85,
++// c8f8e7bad and 6e304ab86.
++//
++// A guest branch to a return site (the instruction after a call) whose frame
++// is gone, as longjmp does, is resolved by ResolveLongjmp to that site's code
++// inside an already translated function. The code there first runs the stack
++// synchronization helper, which walks the thread's stackpoints to find the
++// host stack to continue on. The three guards:
++//  - LongjmpLandingInBody never picks a function that starts at the target:
++//    the code mapped to a function's first instruction follows its prolog, so
++//    landing there ran the body without its frame on a misaligned host stack.
++//    The old test (host address != machine_code()) never rejected anything.
++//  - LongjmpHasFrameToRestore declines when every stackpoint's guest stack is
++//    below r1: the helper's first walk would run off the array (it ends in a
++//    debug break). The target is then resolved as a new function.
++//  - EmitStackSyncSearch's return address walk stops at stackpoint 0 instead
++//    of reading below the array (code that keeps r1 across its calls gives
++//    every stackpoint the same guest stack): stackpoint 0 is the destination.
++// Each guard only declines a resolve or a walk step that read out of bounds or
++// misaligned the host stack; every other case behaves as before.
++
++// The host code to continue at for a longjmp to |target_address| in the body
++// of one of |functions| (Processor::FindFunctionsWithAddress), or 0.
++template <typename FunctionT, typename Functions>
++inline uintptr_t LongjmpLandingInBody(const Functions& functions,
++                                      uint32_t target_address) {
++  for (auto* entry : functions) {
++    auto* function = static_cast<FunctionT*>(entry);
++    // Landing on a function's first instruction would skip its prolog.
++    if (function->address() == target_address) {
++      continue;
++    }
++    if (uintptr_t host_address =
++            function->MapGuestAddressToMachineCode(target_address)) {
++      return host_address;
++    }
++  }
++  return 0;
++}
++
++// Whether the stack synchronization helper has a frame to restore for a
++// longjmp with guest stack pointer |guest_stack_pointer|, given |depth|
++// stackpoints of which the branch still pops |pending_pops| after resolving:
++// more than one frame is above r1's frame and some stackpoint is not below r1.
++template <typename Stackpoint>
++inline bool LongjmpHasFrameToRestore(const Stackpoint* stackpoints,
++                                     uint32_t depth, uint32_t pending_pops,
++                                     uint32_t guest_stack_pointer) {
++  if (depth <= pending_pops) {
++    return false;
++  }
++  uint32_t current_stackpoint_index = depth - pending_pops - 1;
++  uint32_t num_frames_bigger = 0;
++  while (current_stackpoint_index != 0xFFFFFFFF) {
++    if (guest_stack_pointer >
++        stackpoints[current_stackpoint_index].guest_stack_) {
++      --current_stackpoint_index;
++      ++num_frames_bigger;
++    } else {
++      break;
++    }
++  }
++  // With every recorded frame below r1 the helper has no frame to restore.
++  return num_frames_bigger > 1 && current_stackpoint_index != 0xFFFFFFFF;
++}
++
++// Field offsets of X64BackendStackpoint, for the emitted walk.
++struct StackSyncSearchLayout {
++  size_t stackpoint_size;
++  size_t host_stack_offset;
++  size_t guest_stack_offset;
++  size_t guest_return_address_offset;
++};
++
++template <typename Stackpoint>
++constexpr StackSyncSearchLayout StackSyncSearchLayoutOf() {
++  return {sizeof(Stackpoint), offsetof(Stackpoint, host_stack_),
++          offsetof(Stackpoint, guest_stack_),
++          offsetof(Stackpoint, guest_return_address_)};
++}
++
++// The stackpoint search of X64HelperEmitter::
++// EmitGuestAndHostSynchronizeStackHelper, entered with r11 = the size of the
++// caller's stack and r8 = where to return to. |stackpoints| and |depth| are
++// the X64BackendContext fields, |guest_stack_pointer| is PPCContext::r[1].
++// It restores rsp from the stackpoint of the frame being returned into (minus
++// r11) and the stackpoint depth, or leaves both when there is nothing to
++// unwind, then jumps to r8. A first walk that runs off every stackpoint
++// branches to |signed_underflow|, which the caller emits. Clobbers rax, rcx,
++// rdx, r9, r10, r12 (and rbx, rsp when it restores).
++inline void EmitStackSyncSearch(Xbyak::CodeGenerator& e,
++                                const Xbyak::Address& stackpoints,
++                                const Xbyak::Address& depth,
++                                const Xbyak::Address& guest_stack_pointer,
++                                const StackSyncSearchLayout& layout,
++                                bool flags_independent_vars,
++                                Xbyak::Label& signed_underflow) {
++  constexpr auto kNear = Xbyak::CodeGenerator::T_NEAR;
++  const int stackpoint_size = static_cast<int>(layout.stackpoint_size);
++  const uint32_t stackpoint_step =
++      static_cast<uint32_t>(layout.stackpoint_size);
++
++  e.push(e.rbx);
++  e.mov(e.rbx, stackpoints);
++  e.mov(e.eax, depth);
++
++  e.lea(e.ecx, e.ptr[e.eax - 1]);
++  e.mov(e.r9d, guest_stack_pointer);
++
++  Xbyak::Label looper{};
++  Xbyak::Label loopout{};
++  e.xor_(e.r12d, e.r12d);
++
++  // todo: should use Loop instruction here if hasFastLoop,
++  // currently xbyak does not support it but its super easy to modify xbyak to
++  //  have it
++  e.L(looper);
++  e.imul(e.edx, e.ecx, stackpoint_size);
++  e.mov(e.r10d, e.ptr[e.rbx + e.rdx + layout.guest_stack_offset]);
++
++  e.cmp(e.r10d, e.r9d);
++
++  // Unsigned, to match ResolveLongjmp: guest stacks can be above 0x80000000.
++  e.jae(loopout, kNear);
++
++  e.inc(e.r12d);
++
++  if (flags_independent_vars) {
++    e.dec(e.ecx);
++  } else {
++    e.sub(e.ecx, 1);
++  }
++  e.js(signed_underflow, kNear);  // should be impossible!!
++
++  e.jmp(looper, kNear);
++  e.L(loopout);
++  Xbyak::Label skip_adjust{};
++  e.cmp(e.r12d, 1);  // should never happen?
++  e.jle(skip_adjust, kNear);
++  Xbyak::Label we_good{};
++
++  // now we need to make sure that the return address matches
++
++  e.pop(e.r9);  // guest retaddr
++  // r10d = the guest_stack
++  // while guest_stack is equal and return address is not equal, decrement
++
++  Xbyak::Label search_for_retaddr{};
++  Xbyak::Label we_good_but_increment{};
++  Xbyak::Label no_older_stackpoint{};
++  e.L(search_for_retaddr);
++
++  e.imul(e.edx, e.ecx, stackpoint_size);
++
++  e.cmp(e.r10d, e.ptr[e.rbx + e.rdx + layout.guest_stack_offset]);
++
++  e.jnz(we_good_but_increment, kNear);
++
++  e.cmp(e.r9d, e.ptr[e.rbx + e.rdx + layout.guest_return_address_offset]);
++  e.jz(we_good, kNear);  // stack is equal, return address is equal, we've got
++                         // our destination stack
++  e.dec(e.ecx);
++  // Code that keeps r1 across its calls can reach the oldest stackpoint
++  // without a match, which makes that one the destination.
++  e.js(no_older_stackpoint, kNear);
++  e.jmp(search_for_retaddr, kNear);
++  Xbyak::Label checkbp{};
++
++  e.L(we_good_but_increment);
++  e.add(e.edx, stackpoint_step);
++  e.inc(e.ecx);
++  e.jmp(checkbp, kNear);
++  e.L(we_good);
++  // The oldest stackpoint has none below it to go down to.
++  e.test(e.ecx, e.ecx);
++  e.jz(checkbp, kNear);
++  // we're popping this return address, so go down by one
++  e.sub(e.edx, stackpoint_step);
++  e.dec(e.ecx);
++  e.L(checkbp);
++  e.mov(e.rsp, e.ptr[e.rbx + e.rdx + layout.host_stack_offset]);
++  if (flags_independent_vars) {
++    e.inc(e.ecx);
++  } else {
++    e.add(e.ecx, 1);
++  }
++
++  e.sub(e.rsp, e.r11);  // adjust stack
++
++  e.mov(depth, e.ecx);  // set next stackpoint index to be after the one we
++                        // restored to
++  e.jmp(e.r8);
++  e.L(no_older_stackpoint);
++  e.xor_(e.ecx, e.ecx);
++  e.xor_(e.edx, e.edx);
++  e.jmp(checkbp, kNear);
++  e.L(skip_adjust);
++  e.pop(e.rbx);
++  e.jmp(e.r8);  // return to caller
++}
++
++}  // namespace x64
++}  // namespace backend
++}  // namespace cpu
++}  // namespace xe
++
++#endif  // XENIA_CPU_BACKEND_X64_X64_LONGJMP_GUARDS_H_
