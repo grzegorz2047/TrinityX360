@@ -7,8 +7,9 @@
 // emulator's own code. Now IndirectionSlot() returns null for an address without a slot, the
 // writers (AddIndirection, which X64Assembler::Assemble calls, and PlaceGuestCode's fix-up) store
 // only through CommittedIndirectionSlot(), which also commits a reserved slot page on demand,
-// CommitExecutableRange clamps its range to the slot range, and HasIndirectionSlot and the
-// CallIndirect check the emitter emits share indirection_slot_span().
+// CommitExecutableRange clamps its range to the slot range, HasIndirectionSlot and the
+// CallIndirect check the emitter emits share indirection_slot_span(), and enabling dynamic code
+// first commits every slot page (CommitAllIndirectionSlots), for CallIndirect's slot reads.
 //
 // The check builds the REAL CodeCacheBase from the assembled tree (code_cache_base.h, with the
 // global critical region from mutex.cc) over a host table laid out like the real one: the table's
@@ -25,11 +26,17 @@
 //  (b) the fix's API: IndirectionSlot for in-range and out-of-range addresses, HasIndirectionSlot,
 //      IndirectionSlot and the CallIndirect check (sub base; cmp indirection_slot_span(); jae)
 //      agree on every address tried, no table means no slot, a failed commit skips the store;
+//  (b2) CommitAllIndirectionSlots, which X64Backend::PrepareForDynamicCode runs before dynamic code
+//      is enabled: every slot page gets committed, slots already stored keep their values, every
+//      slot read in the slot range then finds an entry, a second run and later stores commit
+//      nothing, a failed commit reports false;
 //  (c) the assembled tree: the one table-address computation, both writers through
 //      CommittedIndirectionSlot, the clamp, the emitter's CallIndirect constant and Call's commit,
+//      Processor::EnableDynamicCode's whole-table commit before it enables dynamic code,
 //      X64Assembler::Assemble through AddIndirection, no other table arithmetic in the backends.
-// A tree without fix 219 (no IndirectionSlot) is skipped; "--run-without-fix" runs (a) there
-// anyway, which shows the old stores (it ends in a fault).
+// A tree without fix 219's API is skipped, unless its SOURCES.json lists fix 219 as applied (then
+// it fails); "--run-without-fix" runs (a) there anyway, which shows the old stores: it ends in a
+// fault at issue #82's store (table + 0x3E3500C0).
 // Built against the assembled 1.0.2 tree and run from its root (run-fix-checks.sh).
 #undef NDEBUG
 #include <cstddef>
@@ -265,6 +272,19 @@ void CheckStores(TestCache& cache) {
   for (uint32_t a = 0x82000000u; a < 0x82010000u; a += 4) filled = filled && Raw(a) == kDefault;
   Expect(filled, "every slot of 0x82000000-0x82010000 holds the default entry");
 
+  // Issue #82's stores, first (so that without the fix the check ends at them): the function at
+  // 0xBE3500C0, in physical memory, which has no slot. The old code stored at table + 0x3E3500C0.
+  uint8_t machine_code[32];
+  for (size_t i = 0; i < sizeof(machine_code); ++i) machine_code[i] = uint8_t(0xC0 + i);
+  EmitFunctionInfo info{};
+  info.code_size.body = info.code_size.total = sizeof(machine_code);
+  void* execute = nullptr;
+  void* write = nullptr;
+  cache.AddIndirection(0xBE3500C0u, 0x40000F00u);  // X64Assembler::Assemble's install
+  cache.PlaceGuestCode(0xBE3500C0u, machine_code, info, nullptr, execute, write);
+  Expect(execute && write && std::memcmp(write, machine_code, sizeof(machine_code)) == 0,
+         "PlaceGuestCode(0xBE3500C0) places the code (issue #82's function)");
+
   // The backend's special range: filled up to the last slot, 0x9FFFFFF8.
   cache.CommitExecutableRange(0x9FFF0000u, 0x9FFFFFFFu);
   Expect(Raw(0x9FFF0000u) == kDefault && Raw(0x9FFFFFF8u) == kDefault,
@@ -292,6 +312,10 @@ void CheckStores(TestCache& cache) {
                                              " inside the table");
   }
 
+  // From here on every in-range store below goes to a page CommitExecutableRange committed: none
+  // of them may commit or fill a page again (a regular game's stores are all of this kind).
+  const size_t commits_ranges = g_table_commits.size();
+
   // AddIndirection (X64Assembler::Assemble's "install into indirection table", guest trampolines).
   for (uint32_t guest : kNoSlot) {
     cache.AddIndirection(guest, 0x40001000u);  // a store outside the table faults
@@ -305,6 +329,9 @@ void CheckStores(TestCache& cache) {
   Expect(Raw(0x9FFFFFF8u) == 0x40001200u, "AddIndirection(0x9FFFFFF8), the last slot");
   cache.AddIndirection(0x80000000u, 0x40001300u);
   Expect(Raw(0x80000000u) == 0x40001300u, "AddIndirection(0x80000000), the first slot");
+  Expect(g_table_commits.size() == commits_ranges,
+         "stores into CommitExecutableRange's ranges commit nothing again (" +
+             std::to_string(g_table_commits.size() - commits_ranges) + " commits)");
 
   // A slot page no CommitExecutableRange committed (dynamic code in a module's data pages).
   cache.AddIndirection(0x88000010u, 0x40002000u);
@@ -320,22 +347,17 @@ void CheckStores(TestCache& cache) {
          "a second store to that page does not commit or fill it again");
 
   // PlaceGuestCode's "fix up indirection table".
-  uint8_t machine_code[32];
-  for (size_t i = 0; i < sizeof(machine_code); ++i) machine_code[i] = uint8_t(0xC0 + i);
-  EmitFunctionInfo info{};
-  info.code_size.body = info.code_size.total = sizeof(machine_code);
-  void* execute = nullptr;
-  void* write = nullptr;
-  cache.PlaceGuestCode(0xBE3500C0u, machine_code, info, nullptr, execute, write);
-  Expect(execute && write && std::memcmp(write, machine_code, sizeof(machine_code)) == 0,
-         "PlaceGuestCode(0xBE3500C0) places the code (issue #82's function)");
   for (uint32_t guest : kNoSlot) {
     cache.PlaceGuestCode(guest, machine_code, info, nullptr, execute, write);
   }
   Expect(Raw(0x9FFFFFFCu) == 0, "PlaceGuestCode(0x9FFFFFFC) stores no slot");
+  const size_t commits_place = g_table_commits.size();  // after the on-demand page above
   cache.PlaceGuestCode(0x82000200u, machine_code, info, nullptr, execute, write);
   Expect(Raw(0x82000200u) == uint32_t(reinterpret_cast<uintptr_t>(execute)),
          "PlaceGuestCode(0x82000200) stores its code address in the slot");
+  Expect(g_table_commits.size() == commits_place && Raw(0x82000100u) == 0x40001100u,
+         "PlaceGuestCode(0x82000200) neither commits nor refills its committed page (the slot of "
+         "0x82000100 in it is " + Hex(Raw(0x82000100u)) + ")");
   cache.PlaceGuestCode(0x8C000400u, machine_code, info, nullptr, execute, write);
   Expect(CommittedTable(0x8C000000u, 0x8C001000u) &&
              Raw(0x8C000400u) == uint32_t(reinterpret_cast<uintptr_t>(execute)) &&
@@ -451,6 +473,66 @@ void CheckHelpers(Cache& cache) {
   std::puts("IndirectionSlot, CommittedIndirectionSlot and the CallIndirect span: ok");
 }
 
+// --- (b2) the whole-table commit before dynamic code ---------------------------------------------
+// X64Backend::PrepareForDynamicCode (from Processor::EnableDynamicCode) commits every slot page
+// not committed yet, so that CallIndirect's slot read of any in-range target finds an entry, also
+// for dynamic code outside the modules' code sections (a reserved page faults on the PS5, or reads
+// 0 when a committed neighbour opened its 16 KiB kernel page, and the call jumps to host 0).
+template <class Cache>
+void CheckCommitAll(Cache& cache) {
+  struct Kept {
+    uint32_t guest, value;
+  };
+  std::vector<Kept> kept;
+  for (uint32_t guest : {0x80000000u, 0x82000100u, 0x82000200u, 0x88000010u, 0x88000020u,
+                         0x8A000000u, 0x8A000FFCu, 0x8C000400u, 0x8E000000u, 0x9FFFFFF8u}) {
+    kept.push_back({guest, Raw(guest)});
+  }
+
+  g_fail_commits = true;
+  Expect(!cache.CommitAllIndirectionSlots(), "CommitAllIndirectionSlots is false when a commit fails");
+  g_fail_commits = false;
+
+  const size_t commits_before = g_table_commits.size();
+  Expect(cache.CommitAllIndirectionSlots(), "CommitAllIndirectionSlots commits the table");
+  for (size_t i = commits_before; i < g_table_commits.size(); ++i) {
+    const Commit& c = g_table_commits[i];
+    Expect(InTable(c.address, c.length) && c.address % kHostPage == 0,
+           "whole-table commit " + Hex(c.address) + "+" + Hex(c.length) + " inside the table");
+  }
+  Expect(CommittedTable(0x80001000u, 0x82000000u) && CommittedTable(0x90000000u, 0x9FFF0000u),
+         "the pages between the committed ranges are committed");
+  for (const Kept& k : kept) {
+    Expect(Raw(k.guest) == k.value, "the slot of " + Hex(k.guest) + " keeps " + Hex(k.value) +
+                                        " (it is " + Hex(Raw(k.guest)) + ")");
+  }
+  // Every slot now holds an entry (a store's value or the default), the read faults nowhere.
+  uint64_t zero = 0, other = 0;
+  for (uint32_t guest = 0x80000000u; guest < 0x9FFFFFFCu; guest += 4) {
+    const uint32_t value = Raw(guest);
+    zero += value == 0;
+    other += value != kDefault;
+  }
+  Expect(zero == 0, "slots without an entry after the whole-table commit: " + std::to_string(zero));
+  Expect(other < 4096, "slots other than the default entry: " + std::to_string(other) +
+                           " (only the check's stores)");
+  Expect(Raw(0x90000000u) == kDefault && Raw(0x80001000u) == kDefault &&
+             Raw(0x9FFEFFFCu) == kDefault,
+         "a slot page nothing committed before holds the default entry");
+
+  const size_t commits_after = g_table_commits.size();
+  Expect(cache.CommitAllIndirectionSlots() && g_table_commits.size() == commits_after,
+         "a second CommitAllIndirectionSlots commits nothing");
+  cache.AddIndirection(0x94000000u, 0x40004000u);
+  Expect(g_table_commits.size() == commits_after && Raw(0x94000000u) == 0x40004000u &&
+             Raw(0x94000004u) == kDefault,
+         "after it a store commits nothing on demand");
+
+  Cache bare;
+  Expect(bare.CommitAllIndirectionSlots(), "without a table there is nothing to commit");
+  std::puts("whole-table commit before dynamic code: ok");
+}
+
 // --- (c) the assembled tree -----------------------------------------------------------------------
 std::string ReadFile(const std::string& path) {
   std::ifstream in(path, std::ios::binary);
@@ -517,6 +599,28 @@ void CheckAssembledTree() {
   Expect(Count(emitter, "X64CodeCache::kIndirectionTableHostDelta]") == 2,
          "the emitter's two slot loads (Call, CallIndirect) and no other");
 
+  // The whole-table commit, before dynamic code is enabled.
+  const std::string processor = ReadFile(".deps/xenia-canary/src/xenia/cpu/processor.cc");
+  const size_t enable = processor.find("void Processor::EnableDynamicCode() {");
+  const size_t prepare = processor.find("backend_->PrepareForDynamicCode();", enable);
+  const size_t enabled = processor.find("dynamic_code_enabled_.store(true", enable);
+  Expect(enable != std::string::npos && prepare != std::string::npos &&
+             enabled != std::string::npos && prepare < enabled &&
+             processor.find("\n}\n", enable) > enabled,
+         "Processor::EnableDynamicCode has the backend prepare before it enables dynamic code");
+  Expect(ReadFile(base_path + "backend.h").find("virtual void PrepareForDynamicCode() {}") !=
+             std::string::npos,
+         "Backend::PrepareForDynamicCode (a no-op by default)");
+  Expect(ReadFile(base_path + "x64/x64_backend.h").find("void PrepareForDynamicCode() override;") !=
+             std::string::npos,
+         "X64Backend overrides PrepareForDynamicCode");
+  const std::string backend = ReadFile(base_path + "x64/x64_backend.cc");
+  const size_t x64_prepare = backend.find("void X64Backend::PrepareForDynamicCode() {");
+  Expect(x64_prepare != std::string::npos &&
+             backend.find("code_cache_->CommitAllIndirectionSlots()", x64_prepare) <
+                 backend.find("\n}\n", x64_prepare),
+         "X64Backend::PrepareForDynamicCode commits the whole indirection table");
+
   const std::string assembler = ReadFile(base_path + "x64/x64_assembler.cc");
   Expect(assembler.find("->AddIndirection(function->address(),") != std::string::npos,
          "X64Assembler::Assemble installs through AddIndirection");
@@ -541,13 +645,30 @@ template <class Cache>
 constexpr bool kHasFix219 = requires(Cache& cache) {
   cache.IndirectionSlot(0u);
   cache.CommittedIndirectionSlot(0u);
+  cache.CommitAllIndirectionSlots();
   Cache::indirection_slot_span();
 };
+
+// The tree lists fix 219 as applied (SOURCES.json, written by assemble.py), so that a tree with the
+// fix whose API was renamed fails instead of being skipped.
+bool TreeListsFix219() {
+  std::ifstream in("SOURCES.json", std::ios::binary);
+  if (!in) return false;
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  return ss.str().find("\"tools/source-1.0.2/fixes/219-indirection-slot-guard.patch\"") !=
+         std::string::npos;
+}
 
 template <class Cache>
 int Run(bool run_without_fix) {
   if constexpr (!kHasFix219<Cache>) {
     if (!run_without_fix) {
+      if (TreeListsFix219()) {
+        std::printf("FAIL: SOURCES.json lists fix 219 as applied, but code_cache_base.h has no "
+                    "IndirectionSlot / CommittedIndirectionSlot / CommitAllIndirectionSlots\n");
+        return 1;
+      }
       std::printf("skip check-indirection-slot (fix 219 left out of this tree)\n");
       return 0;
     }
@@ -566,6 +687,7 @@ int Run(bool run_without_fix) {
     CheckStores(cache);
     if constexpr (kHasFix219<Cache>) {
       CheckHelpers(cache);
+      CheckCommitAll(cache);
     }
   }
   if constexpr (kHasFix219<Cache>) {
