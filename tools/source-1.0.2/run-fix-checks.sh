@@ -492,7 +492,8 @@ declare -A fix_of=(
   [check-xna-context-and-xam-wait.cpp]="191 222"
   [check-jit-upstream-small.cpp]=223
   [check-gpu-upstream-small.cpp]=224
-  [check-kernel-upstream-small.cpp]=225
+  # check-kernel-upstream-small.cpp: no entry; its 225, 225b and 225c parts each skip
+  # themselves when that fix is left out, so the other two are still checked.
   [check-xam-net-upstream-small.cpp]=226
 )
 skipped_fixes=$("$python" -I -c 'import json, sys, os

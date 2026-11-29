@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: MIT
-// Fix 225 (tools/source-1.0.2/fixes/225-kernel-upstream-small.patch): small kernel corrections
+// Fixes 225, 225b and 225c (tools/source-1.0.2/fixes/225-kernel-upstream-small.patch,
+// 225b-qword-result-64bit.patch, 225c-xma-block-while-in-use.patch): small kernel corrections
 // ported from Xenia Canary (canary_experimental; Xenia authors, BSD-3-Clause):
 //   e1d024bac1 ExReleaseReadWriteLock wakes the waiting writer when an exclusive owner releases;
 //   48d364e7fd NtRemoveIoCompletion keeps its 64-bit timeout, null waits forever, bad handle fails;
 //   3cd22b4f4a a timer due at a time that has passed fires at once (fix 156b's GuestDueTime);
 //   5fce020fa6 stack arguments past r10 read from their doubleword's low bytes, first float in f1;
-//   892064b92b qword_result_t exports return all 64 bits;
+//   892064b92b qword_result_t exports return all 64 bits (fix 225b);
 //   391816907b KeDelayExecutionThread waits until an absolute time;
 //   4b544a5594 KeResumeThread returns the previous suspend count;
 //   802341310d / b666d9c7fb KTHREAD apc_disable_count and KAPC type are big-endian;
 //   ad0d1875e4 an overlapped request with a completion routine leaves its event alone;
 //   e8f4be2c86 NtAllocateEncryptedMemory / NtFreeEncryptedMemory by region type, free by value;
-//   057f66e57d XMABlockWhileInUse waits on the context's lock (the 4D5307D2 hang).
+//   057f66e57d XMABlockWhileInUse waits on the context's lock (the 4D5307D2 hang; fix 225c).
 //
 //   check-kernel-upstream-small        run from an assembled tree's root
 //
@@ -28,15 +29,21 @@
 //  (c) NtRemoveIoCompletion's timeout: XObject::TimeoutTicksToMs as in the tree (its body is
 //      compared with the copy here), the old 32-bit cut (50 ms -> about 49 days) and the new
 //      full value;
-//  (d) shim_utils.h's three changed expressions (get_arg_stack_ptr<T>, the float ordinal,
-//      ResultBase::Store; the tree must have exactly these, see (e)) on a guest stack of
-//      doublewords: 8/16/32/64-bit arguments 9+ read their own bytes, 32-bit ones keep their
-//      address, the old address misread them; floats start at f1; 64-bit results keep their
-//      high half, 32-bit results stay sign-extended. (shim_utils.h itself cannot be linked into
-//      a host check: kernel_state.h's headers define globals that need the whole core);
-//  (e) the tree: every changed line in the 12 core files (and the old lines gone).
-// A tree without the fix's header is skipped, unless its SOURCES.json lists fix 225 as applied
-// (then it fails).
+//  (d) shim_utils.h's changed expressions (get_arg_stack_ptr<T>, the float ordinal; the tree
+//      must have exactly these, see (e)) on a guest stack of doublewords: 8/16/32/64-bit
+//      arguments 9+ read their own bytes, 32-bit ones keep their address, the old address
+//      misread them; floats start at f1. (shim_utils.h itself cannot be linked into a host
+//      check: kernel_state.h's headers define globals that need the whole core);
+//  (e) the tree: every changed line in the 10 core files of fix 225 (and the old lines gone);
+//  (f) fix 225b: ResultBase::Store's expression (the tree must have exactly it): 64-bit results
+//      keep their high half (KeQueryInterruptTime, the Kinect session id), 32-bit results stay
+//      sign-extended; the tree's four qword_result_t exports are the ones the patch names;
+//  (g) fix 225c: XMABlockWhileInUse calls BlockOnContext(context, false) and the old polling
+//      loop is gone; BlockOnContext checks the context id before it indexes contexts_ and no
+//      longer asserts on it.
+// Fix 225's parts are skipped on a tree without its header, 225b's and 225c's on a tree
+// without their lines; each fails instead when SOURCES.json lists that fix as applied. Each
+// part runs whether or not the other two fixes are applied.
 #undef NDEBUG
 #include <cstddef>
 #if defined(_WIN32)
@@ -82,11 +89,6 @@ std::string ReadFile(const std::string& path) {
   return ss.str();
 }
 
-bool TreeListsFix225() {
-  return ReadFile("SOURCES.json")
-             .find("\"tools/source-1.0.2/fixes/225-kernel-upstream-small.patch\"") !=
-         std::string::npos;
-}
 
 #if HAVE_FIX225
 namespace ks = xbox360ps5::kernel_small;
@@ -435,15 +437,7 @@ void CheckShimModel() {
   Expect(first == 1.5 && second == 2.5, "shim: float parameters start at f1");
   int old_ordinal = 0;
   Expect(f[1 + ++old_ordinal] == 2.5, "shim: (old) the first float parameter was f2");
-  Expect(StoreResult<uint64_t>(0x123456789ABCDEF0ull) == 0x123456789ABCDEF0ull,
-         "shim: a qword result keeps all 64 bits");
-  Expect(StoreResult<uint64_t>(0xDEADF00DDEADF00Dull) == 0xDEADF00DDEADF00Dull,
-         "shim: XamNuiIdentityGetSessionId's id keeps its high half");
-  Expect(StoreResult<uint32_t>(0x80000000u) == 0xFFFFFFFF80000000ull,
-         "shim: a dword result is sign-extended as before");
-  Expect(uint64_t(int32_t(0x123456789ABCDEF0ull)) == 0xFFFFFFFF9ABCDEF0ull,
-         "shim: (old) a qword result lost its high half");
-  std::puts("shim_utils.h argument addresses and results: ok");
+  std::puts("shim_utils.h argument addresses: ok");
 }
 
 // --- (e) the tree ----------------------------------------------------------------------------
@@ -526,10 +520,6 @@ void CheckTree() {
   Has(shim, shim_path, "static_cast<float>(init.ppc_context->f[1 + init.float_ordinal++]);");
   Has(shim, shim_path, "*out_value = init.ppc_context->f[1 + init.float_ordinal++];");
   HasNot(shim, shim_path, "++init.float_ordinal");
-  Has(shim, shim_path, "    if constexpr (sizeof(T) == sizeof(uint64_t)) {\n"
-                       "      ppc_context->r[3] = uint64_t(value_);\n    } else {\n"
-                       "      ppc_context->r[3] = uint64_t(int32_t(value_));");
-  Has(shim, shim_path, "using qword_result_t = shim::ResultBase<uint64_t>;");
 
   const std::string thread_cc_path = kCore + "kernel/xthread.cc";
   const std::string thread_cc = ReadFile(thread_cc_path);
@@ -562,31 +552,118 @@ void CheckTree() {
   HasNot(mem, mem_path, "heap->page_size() * (*base_address_ptr)");
   HasNot(mem, mem_path, "heap->AllocRange(0x8C000000, 0x8FFFFFFF");
 
+  std::puts("assembled tree: ok");
+}
+
+// Whether SOURCES.json lists `patch` as applied ("patch": entries; fixes_skipped lists bare
+// paths).
+bool TreeApplied(const std::string& patch) {
+  return ReadFile("SOURCES.json").find("\"patch\": \"tools/source-1.0.2/fixes/" + patch + "\"") !=
+         std::string::npos;
+}
+
+// --- (f) fix 225b: 64-bit results ---------------------------------------------------------------
+void CheckResultStore() {
+  const std::string shim_path = kCore + "kernel/util/shim_utils.h";
+  const std::string shim = ReadFile(shim_path);
+  Expect(!shim.empty(), "no assembled tree here (" + shim_path + ")");
+  const std::string fixed =
+      "    if constexpr (sizeof(T) == sizeof(uint64_t)) {\n"
+      "      ppc_context->r[3] = uint64_t(value_);\n    } else {\n"
+      "      ppc_context->r[3] = uint64_t(int32_t(value_));\n    }\n  }\n";
+  if (shim.find(fixed) == std::string::npos) {
+    Expect(!TreeApplied("225b-qword-result-64bit.patch"),
+           "SOURCES.json lists fix 225b as applied, so shim_utils.h has: " + fixed);
+    Has(shim, shim_path, "  void Store(PPCContext* ppc_context) {\n"
+                         "    ppc_context->r[3] = uint64_t(int32_t(value_));\n  }\n");
+    std::puts("skip the fix 225b part (fix 225b left out of this tree)");
+    return;
+  }
+  Has(shim, shim_path, "using qword_result_t = shim::ResultBase<uint64_t>;");
+  Expect(StoreResult<uint64_t>(0x123456789ABCDEF0ull) == 0x123456789ABCDEF0ull,
+         "225b: a qword result keeps all 64 bits");
+  Expect(StoreResult<uint64_t>(0xDEADF00DDEADF00Dull) == 0xDEADF00DDEADF00Dull,
+         "225b: XamNuiIdentityGetSessionId's id keeps its high half");
+  Expect(StoreResult<uint64_t>(uint64_t(uint32_t(0x80000001u))) == 0x80000001ull,
+         "225b: a 32-bit tracking id returned as a qword is zero-extended");
+  Expect(StoreResult<uint32_t>(0x80000000u) == 0xFFFFFFFF80000000ull,
+         "225b: a dword result is sign-extended as before");
+  Expect(StoreResult<int32_t>(-1) == ~0ull && StoreResult<uint16_t>(0xFFFF) == 0xFFFFull &&
+             StoreResult<uint8_t>(0x80) == 0x80ull,
+         "225b: narrower results are stored as before");
+  Expect(uint64_t(int32_t(0x123456789ABCDEF0ull)) == 0xFFFFFFFF9ABCDEF0ull,
+         "225b: (old) a qword result lost its high half");
+  // The exports the patch header names are the tree's qword results (a new one would need a
+  // look at what it returns).
+  const char* const files[] = {"kernel/xboxkrnl/xboxkrnl_misc.cc", "kernel/xam/xam_nui.cc"};
+  int exports = 0;
+  for (const char* file : files) {
+    const std::string text = ReadFile(kCore + file);
+    for (size_t at = text.find("qword_result_t "); at != std::string::npos;
+         at = text.find("qword_result_t ", at + 1)) {
+      ++exports;
+    }
+  }
+  Has(ReadFile(kCore + "kernel/xboxkrnl/xboxkrnl_misc.cc"), "xboxkrnl_misc.cc",
+      "static qword_result_t KeQueryInterruptTime_entry(const ppc_context_t& ctx) {");
+  const std::string nui = ReadFile(kCore + "kernel/xam/xam_nui.cc");
+  Has(nui, "xam_nui.cc", "qword_result_t XamNuiHudGetEngagedTrackingID_entry() {");
+  Has(nui, "xam_nui.cc", "qword_result_t XamNuiIdentityGetSessionId_entry() {");
+  Has(nui, "xam_nui.cc", "qword_result_t XamNuiSkeletonGetBestSkeletonIndex_entry(int_t unk) {");
+  Expect(exports == 4, "225b: the four qword_result_t exports (" + std::to_string(exports) + ")");
+  std::puts("fix 225b (64-bit results): ok");
+}
+
+// --- (g) fix 225c: XMABlockWhileInUse -----------------------------------------------------------
+void CheckXmaBlock() {
   const std::string xma_path = kCore + "kernel/xboxkrnl/xboxkrnl_audio_xma.cc";
   const std::string xma = ReadFile(xma_path);
-  Has(xma, xma_path, "dword_result_t XMABlockWhileInUse_entry(lpvoid_t context_ptr) {\n"
-                     "  kernel_state()->emulator()->audio_system()->xma_decoder()->BlockOnContext(\n"
-                     "      context_ptr, false);");
+  Expect(!xma.empty(), "no assembled tree here (" + xma_path + ")");
+  const std::string fixed =
+      "dword_result_t XMABlockWhileInUse_entry(lpvoid_t context_ptr) {\n"
+      "  kernel_state()->emulator()->audio_system()->xma_decoder()->BlockOnContext(\n"
+      "      context_ptr, false);\n  return 0;\n}";
+  if (xma.find(fixed) == std::string::npos) {
+    Expect(!TreeApplied("225c-xma-block-while-in-use.patch"),
+           "SOURCES.json lists fix 225c as applied, so " + xma_path + " has: " + fixed);
+    Has(xma, xma_path, "if (!context.input_buffer_0_valid && !context.input_buffer_1_valid) {");
+    std::puts("skip the fix 225c part (fix 225c left out of this tree)");
+    return;
+  }
   HasNot(xma, xma_path, "if (!context.input_buffer_0_valid && !context.input_buffer_1_valid) {");
   const std::string dec_path = kCore + "apu/xma_decoder.cc";
-  Has(ReadFile(dec_path), dec_path, "  if (context_id < 0) {");
+  const std::string dec = ReadFile(dec_path);
+  const size_t body = dec.find("bool XmaDecoder::BlockOnContext(uint32_t guest_ptr, bool poll) {");
+  Expect(body != std::string::npos, dec_path + " has BlockOnContext");
+  if (body != std::string::npos) {
+    const std::string text = dec.substr(body, dec.find("\n}\n", body) - body);
+    const size_t check = text.find("  if (context_id < 0) {");
+    const size_t ret = text.find("    return true;\n  }", check == std::string::npos ? 0 : check);
+    const size_t use = text.find("contexts_[context_id]");
+    Expect(check != std::string::npos && ret != std::string::npos && use != std::string::npos &&
+               check < ret && ret < use,
+           "BlockOnContext returns for an unknown context before it indexes contexts_");
+    Expect(text.find("assert_true(context_id >= 0);") == std::string::npos,
+           "BlockOnContext no longer asserts on an address the guest passes");
+  }
   // XmaContext::Block (the lock the decoder holds while it works) is what both exports wait on.
   Has(ReadFile(kCore + "apu/xma_context.h"), "xma_context.h",
       "std::unique_lock<xe_mutex> lock(lock_, std::try_to_lock);");
-  std::puts("assembled tree: ok");
+  Has(ReadFile(xma_path), xma_path,
+      "kernel_state()->emulator()->audio_system()->xma_decoder()->BlockOnContext(");
+  std::puts("fix 225c (XMABlockWhileInUse): ok");
 }
 
 }  // namespace
 
 int main() {
 #if !HAVE_FIX225
-  if (TreeListsFix225()) {
+  if (TreeApplied("225-kernel-upstream-small.patch")) {
     std::printf("FAIL: SOURCES.json lists fix 225 as applied, but there is no "
                 "xbox360ps5/kernel_upstream_small.hpp\n");
     return 1;
   }
-  std::printf("skip check-kernel-upstream-small (fix 225 left out of this tree)\n");
-  return 0;
+  std::printf("skip the fix 225 parts (fix 225 left out of this tree)\n");
 #else
   CheckLockCases();
   CheckLockSimulation();
@@ -594,11 +671,13 @@ int main() {
   CheckIoTimeout();
   CheckShimModel();
   CheckTree();
+#endif
+  CheckResultStore();
+  CheckXmaBlock();
   if (failures) {
     std::printf("FAIL: check-kernel-upstream-small (%d)\n", failures);
     return 1;
   }
   std::puts("PASS: check-kernel-upstream-small");
   return 0;
-#endif
 }

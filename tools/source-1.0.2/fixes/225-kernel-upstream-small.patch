@@ -1,12 +1,21 @@
 Fix 225: small kernel corrections from Xenia Canary (hangs on read/write locks, I/O
-completion ports, timers and XMA; wrong export arguments and results; encrypted memory).
+completion ports and timers; wrong export arguments; encrypted memory). Two more items of the
+same upstream batch are separate patches so that a console test can leave each out on its own:
+225b (64-bit export results, KeQueryInterruptTime) and 225c (XMABlockWhileInUse).
 
 Ported from xenia-canary/xenia-canary (canary_experimental), Xenia / Xenia Canary authors,
 BSD-3-Clause: e1d024bac1, 48d364e7fd, 3cd22b4f4a, 5fce020fa6 (co-authored by Herman S.),
-892064b92b, 391816907b, 4b544a5594, 802341310d, b666d9c7fb, ad0d1875e4, e8f4be2c86 (by hand),
-057f66e57d. Upstream survey 2026-11-29 (1.0.8 line); no issue of ours is traced to these yet
-(they are hardening ports from upstream). Each item is narrow: only a title that reaches the
-code path sees a change.
+391816907b, 4b544a5594, 802341310d, b666d9c7fb, ad0d1875e4, e8f4be2c86 (by hand). Upstream
+survey 2026-11-29 (1.0.8 line); no issue of ours is traced to these yet (they are hardening
+ports from upstream).
+
+What reaches regular games: items 1-3, 6-8 and 10 change only cases that hung, asserted,
+crashed or gave the title wrong values before (KeResumeThread's result included, a common
+call). Item 4 changes what exports read for a 9th or later argument that is not 32 bits wide,
+and for float arguments: the sprintf family (StackArgList) with more than 8 arguments now
+formats the right values, so a string a title builds that way can differ from before. Item 9
+changes every asynchronous (overlapped) request that has a completion routine: its event is
+left alone.
 
 1. ExReleaseReadWriteLock (canary e1d024bac1, xboxkrnl_threading.cc).
    What went wrong: when an exclusive owner released the lock with no reader waiting, the code
@@ -42,16 +51,7 @@ code path sees a change.
    What changes: get_arg_stack_ptr<T> reads the doubleword's low sizeof(T) bytes; Param uses
    it; float/double parameters start at f1. 32-bit stack arguments keep their address (0x54).
 
-5. qword_result_t (canary 892064b92b, shim_utils.h).
-   What went wrong: every export result was stored as its low 32 bits, sign-extended, also a
-   64-bit one: KeQueryInterruptTime lost its high half, so it wrapped (on the PS5, where the
-   interrupt time is the raw TSC, about every second or two) and disagreed with the 64-bit
-   value the same title reads from KeTimeStampBundle; the Kinect identity session id
-   (0xDEADF00DDEADF00D) and the engaged tracking id lost their high halves too.
-   What changes: a 64-bit result type stores all 64 bits; 32-bit results are unchanged.
-   KeQueryInterruptTime now returns exactly the bundle's value (its rate is a separate issue,
-   canary 79aee12b4e, not in this fix). XapiFormatTimeOut is a qword export only until fix 222
-   makes it a dword one.
+5. qword_result_t (canary 892064b92b): moved to fix 225b.
 
 6. KeDelayExecutionThread with an absolute time (canary 391816907b, xthread.cc).
    What went wrong: a positive interval (an absolute system time) asserted and waited 0 ms, so
@@ -92,14 +92,9 @@ code path sees a change.
     the choice are in kernel_upstream_small.hpp; upstream's memory.h and xbox.h additions are
     kept in this file instead, to leave those widely included headers alone.
 
-11. XMABlockWhileInUse (canary 057f66e57d, xboxkrnl_audio_xma.cc, xma_decoder.cc).
-    What went wrong: it slept until both input buffers of the context were invalidated, which
-    never happens to a disabled context's buffers: 4D5307D2 hung there (canary issue #1367).
-    What changes: it waits on the context's lock, for the decoding in flight, as
-    XMADisableContext does (BlockOnContext). BlockOnContext now returns at once for an address
-    that is not one of the decoder's contexts, instead of indexing contexts_[-1].
+11. XMABlockWhileInUse (canary 057f66e57d): moved to fix 225c.
 
-Not taken: canary 6d00e01529 (needs this item 11 first, see the survey).
+Not taken: canary 6d00e01529 (needs fix 225c first, see the survey).
 
 Host check: tools/check-kernel-upstream-small.cpp.
 
@@ -207,22 +202,6 @@ index 0000000..c883fa2
 +}  // namespace xbox360ps5
 +
 +#endif  // XBOX360PS5_KERNEL_UPSTREAM_SMALL_HPP_
-diff --git a/.deps/xenia-canary/src/xenia/apu/xma_decoder.cc b/.deps/xenia-canary/src/xenia/apu/xma_decoder.cc
-index 59eaa10..078e29f 100644
---- a/.deps/xenia-canary/src/xenia/apu/xma_decoder.cc
-+++ b/.deps/xenia-canary/src/xenia/apu/xma_decoder.cc
-@@ -304,6 +304,11 @@ void XmaDecoder::ReleaseContext(uint32_t guest_ptr) {
- bool XmaDecoder::BlockOnContext(uint32_t guest_ptr, bool poll) {
-   auto context_id = GetContextId(guest_ptr);
-   assert_true(context_id >= 0);
-+  if (context_id < 0) {
-+    // Fix 225: not one of our contexts (XMABlockWhileInUse now comes here too), so nothing of
-+    // ours decodes it; contexts_[-1] would be read otherwise.
-+    return true;
-+  }
- 
-   XmaContext& context = *contexts_[context_id];
-   return context.Block(poll);
 diff --git a/.deps/xenia-canary/src/xenia/kernel/kernel_state.cc b/.deps/xenia-canary/src/xenia/kernel/kernel_state.cc
 index 6125dfc..eb73544 100644
 --- a/.deps/xenia-canary/src/xenia/kernel/kernel_state.cc
@@ -273,7 +252,6 @@ index 6125dfc..eb73544 100644
  }
  
 diff --git a/.deps/xenia-canary/src/xenia/kernel/util/shim_utils.h b/.deps/xenia-canary/src/xenia/kernel/util/shim_utils.h
-index cc8a3ff..9307205 100644
 --- a/.deps/xenia-canary/src/xenia/kernel/util/shim_utils.h
 +++ b/.deps/xenia-canary/src/xenia/kernel/util/shim_utils.h
 @@ -35,15 +35,22 @@ namespace kernel {
@@ -361,49 +339,6 @@ index cc8a3ff..9307205 100644
  }
  template <typename T>
  class ParamBase : public Param {
-@@ -346,7 +358,13 @@ class ResultBase : public Result {
-  public:
-   ResultBase(T value) : value_(value) {}
-   void Store(PPCContext* ppc_context) {
--    ppc_context->r[3] = uint64_t(int32_t(value_));
-+    // Fix 225 (canary 892064b92b): a qword_result_t export returns all 64 bits; every result
-+    // was cut to its low 32 bits, sign-extended (KeQueryInterruptTime's high half was lost).
-+    if constexpr (sizeof(T) == sizeof(uint64_t)) {
-+      ppc_context->r[3] = uint64_t(value_);
-+    } else {
-+      ppc_context->r[3] = uint64_t(int32_t(value_));
-+    }
-   }
-   ResultBase() = delete;
-   ResultBase& operator=(const ResultBase&) = delete;
-diff --git a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_audio_xma.cc b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_audio_xma.cc
-index e5aa6c8..f90050e 100644
---- a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_audio_xma.cc
-+++ b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_audio_xma.cc
-@@ -376,17 +376,13 @@ dword_result_t XMADisableContext_entry(lpvoid_t context_ptr, dword_t wait) {
- DECLARE_XBOXKRNL_EXPORT2(XMADisableContext, kAudio, kImplemented,
-                          kHighFrequency);
- 
-+// Fix 225 (canary 057f66e57d): wait only for the decoding in flight, on the context's lock, as
-+// XMADisableContext does. The loop waited until both input buffers were invalidated, which
-+// never happens to a disabled context's buffers, so the title hung here (4D5307D2, canary
-+// issue #1367).
- dword_result_t XMABlockWhileInUse_entry(lpvoid_t context_ptr) {
--  do {
--    XMA_CONTEXT_DATA context(context_ptr);
--    if (!context.input_buffer_0_valid && !context.input_buffer_1_valid) {
--      break;
--    }
--    if (!context.work_buffer_ptr) {
--      break;
--    }
--    xe::threading::Sleep(std::chrono::milliseconds(1));
--  } while (true);
-+  kernel_state()->emulator()->audio_system()->xma_decoder()->BlockOnContext(
-+      context_ptr, false);
-   return 0;
- }
- DECLARE_XBOXKRNL_EXPORT2(XMABlockWhileInUse, kAudio, kImplemented,
 diff --git a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_io.cc b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_io.cc
 index 4426e09..6a661f5 100644
 --- a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_io.cc
