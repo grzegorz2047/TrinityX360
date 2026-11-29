@@ -265,6 +265,7 @@ on:
       - 'tools/check-favorites.cpp'
       - 'tools/check-stick-tuning.cpp'
       - 'tools/check-swapchain-pipeline-reuse.cpp'
+      - 'tools/check-web-upload.cpp'
       - 'assets/patches/**'
       - 'tools/check-nui-device-status.cpp'
       - 'tools/check-kernel-timer.cpp'
