@@ -438,6 +438,8 @@ Download all saves (.zip) = Baixar todos os salvamentos (.zip)
 Download one game's saves (.zip) = Baixar os salvamentos de um jogo (.zip)
 Close the game first: saves can be backed up from the menu. = Feche o jogo primeiro: os salvamentos podem ser copiados a partir do menu.
 Left out of the backup (listed in skipped.txt in the archive) = Deixados de fora do backup (listados em skipped.txt no arquivo)
+Play time = Tempo de jogo
+Last played = Jogado pela última vez
 
 [added pt]
 Console storage = Armazenamento da consola
@@ -688,6 +690,8 @@ Download all saves (.zip) = Transferir todos os jogos guardados (.zip)
 Download one game's saves (.zip) = Transferir os jogos guardados de um jogo (.zip)
 Close the game first: saves can be backed up from the menu. = Feche o jogo primeiro: os jogos guardados podem ser copiados a partir do menu.
 Left out of the backup (listed in skipped.txt in the archive) = Deixados de fora da cópia de segurança (listados em skipped.txt no arquivo)
+Play time = Tempo de jogo
+Last played = Jogado pela última vez
 
 [added es]
 Console storage = Almacenamiento de la consola
@@ -938,6 +942,8 @@ Download all saves (.zip) = Descargar todas las partidas guardadas (.zip)
 Download one game's saves (.zip) = Descargar las partidas guardadas de un juego (.zip)
 Close the game first: saves can be backed up from the menu. = Cierra el juego primero: las partidas guardadas se pueden copiar desde el menú.
 Left out of the backup (listed in skipped.txt in the archive) = Excluidos de la copia (listados en skipped.txt dentro del archivo)
+Play time = Tiempo de juego
+Last played = Jugado por última vez
 
 [added es-419]
 Console storage = Almacenamiento de la consola
@@ -1188,6 +1194,8 @@ Download all saves (.zip) = Descargar todas las partidas guardadas (.zip)
 Download one game's saves (.zip) = Descargar las partidas guardadas de un juego (.zip)
 Close the game first: saves can be backed up from the menu. = Cierra el juego primero: las partidas guardadas se pueden copiar desde el menú.
 Left out of the backup (listed in skipped.txt in the archive) = Excluidos de la copia (listados en skipped.txt dentro del archivo)
+Play time = Tiempo de juego
+Last played = Jugado por última vez
 
 [added de]
 Console storage = Konsolenspeicher
@@ -1438,6 +1446,8 @@ Download all saves (.zip) = Alle Spielstände herunterladen (.zip)
 Download one game's saves (.zip) = Spielstände eines Spiels herunterladen (.zip)
 Close the game first: saves can be backed up from the menu. = Beende zuerst das Spiel: Spielstände lassen sich im Menü sichern.
 Left out of the backup (listed in skipped.txt in the archive) = Nicht in der Sicherung (aufgelistet in skipped.txt im Archiv)
+Play time = Spielzeit
+Last played = Zuletzt gespielt
 
 [added fr]
 Console storage = Stockage de la console
@@ -1688,6 +1698,8 @@ Download all saves (.zip) = Télécharger toutes les sauvegardes (.zip)
 Download one game's saves (.zip) = Télécharger les sauvegardes d'un jeu (.zip)
 Close the game first: saves can be backed up from the menu. = Fermez d'abord le jeu : les sauvegardes peuvent être copiées depuis le menu.
 Left out of the backup (listed in skipped.txt in the archive) = Exclus de la sauvegarde (listés dans skipped.txt dans l'archive)
+Play time = Temps de jeu
+Last played = Dernière partie
 
 [added it]
 Console storage = Memoria della console
@@ -1938,6 +1950,8 @@ Download all saves (.zip) = Scarica tutti i salvataggi (.zip)
 Download one game's saves (.zip) = Scarica i salvataggi di un gioco (.zip)
 Close the game first: saves can be backed up from the menu. = Chiudi prima il gioco: i salvataggi si possono copiare dal menu.
 Left out of the backup (listed in skipped.txt in the archive) = Esclusi dal backup (elencati in skipped.txt nell'archivio)
+Play time = Tempo di gioco
+Last played = Ultima partita
 
 [added ja]
 Console storage = 本体ストレージ
@@ -2188,6 +2202,8 @@ Download all saves (.zip) = すべてのセーブデータをダウンロード 
 Download one game's saves (.zip) = 1つのゲームのセーブデータをダウンロード (.zip)
 Close the game first: saves can be backed up from the menu. = 先にゲームを終了してください：セーブデータはメニューからバックアップできます。
 Left out of the backup (listed in skipped.txt in the archive) = バックアップから除外 (アーカイブ内の skipped.txt に一覧)
+Play time = プレイ時間
+Last played = 最終プレイ
 
 [added ko]
 Console storage = 본체 저장 공간
@@ -2438,6 +2454,8 @@ Download all saves (.zip) = 모든 저장 데이터 다운로드 (.zip)
 Download one game's saves (.zip) = 게임 하나의 저장 데이터 다운로드 (.zip)
 Close the game first: saves can be backed up from the menu. = 먼저 게임을 종료하세요: 저장 데이터는 메뉴에서 백업할 수 있습니다.
 Left out of the backup (listed in skipped.txt in the archive) = 백업에서 제외됨 (압축 파일 안의 skipped.txt에 목록)
+Play time = 플레이 시간
+Last played = 마지막 플레이
 
 [added nl]
 Console storage = Consoleopslag
@@ -2688,6 +2706,8 @@ Download all saves (.zip) = Alle opgeslagen gegevens downloaden (.zip)
 Download one game's saves (.zip) = Opgeslagen gegevens van één spel downloaden (.zip)
 Close the game first: saves can be backed up from the menu. = Sluit eerst het spel: opgeslagen gegevens kun je vanuit het menu back-uppen.
 Left out of the backup (listed in skipped.txt in the archive) = Niet in de back-up (vermeld in skipped.txt in het archief)
+Play time = Speeltijd
+Last played = Laatst gespeeld
 
 [added pl]
 Console storage = Pamięć konsoli
@@ -2938,6 +2958,8 @@ Download all saves (.zip) = Pobierz wszystkie zapisy (.zip)
 Download one game's saves (.zip) = Pobierz zapisy jednej gry (.zip)
 Close the game first: saves can be backed up from the menu. = Najpierw zamknij grę: kopię zapisów można zrobić z menu.
 Left out of the backup (listed in skipped.txt in the archive) = Pominięte w kopii (lista w pliku skipped.txt w archiwum)
+Play time = Czas gry
+Last played = Ostatnia gra
 
 [added ru]
 Console storage = Память консоли
@@ -3188,6 +3210,8 @@ Download all saves (.zip) = Скачать все сохранения (.zip)
 Download one game's saves (.zip) = Скачать сохранения одной игры (.zip)
 Close the game first: saves can be backed up from the menu. = Сначала закройте игру: резервную копию сохранений можно сделать из меню.
 Left out of the backup (listed in skipped.txt in the archive) = Не вошли в копию (список в skipped.txt в архиве)
+Play time = Время игры
+Last played = Последний запуск
 
 [added tr]
 Console storage = Konsol depolama alanı
@@ -3438,6 +3462,8 @@ Download all saves (.zip) = Tüm kayıtları indir (.zip)
 Download one game's saves (.zip) = Tek bir oyunun kayıtlarını indir (.zip)
 Close the game first: saves can be backed up from the menu. = Önce oyunu kapatın: kayıtların yedeği menüden alınabilir.
 Left out of the backup (listed in skipped.txt in the archive) = Yedeğe alınmadı (arşivdeki skipped.txt dosyasında listelenir)
+Play time = Oynama süresi
+Last played = Son oynama
 
 [added zh-Hans]
 Console storage = 主机存储空间
@@ -3688,6 +3714,8 @@ Download all saves (.zip) = 下载全部存档 (.zip)
 Download one game's saves (.zip) = 下载单个游戏的存档 (.zip)
 Close the game first: saves can be backed up from the menu. = 请先关闭游戏：存档可以在菜单中备份。
 Left out of the backup (listed in skipped.txt in the archive) = 未包含在备份中（列在压缩包内的 skipped.txt 中）
+Play time = 游玩时间
+Last played = 上次游玩
 
 [added zh-Hant]
 Console storage = 主機儲存空間
@@ -3938,3 +3966,5 @@ Download all saves (.zip) = 下載全部存檔 (.zip)
 Download one game's saves (.zip) = 下載單個遊戲的存檔 (.zip)
 Close the game first: saves can be backed up from the menu. = 請先關閉遊戲：存檔可以在選單中備份。
 Left out of the backup (listed in skipped.txt in the archive) = 未包含在備份中（列在壓縮檔內的 skipped.txt 中）
+Play time = 遊玩時間
+Last played = 上次遊玩
