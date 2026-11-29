@@ -1,0 +1,547 @@
+diff --git a/include/xbox360ps5/play_stats.hpp b/include/xbox360ps5/play_stats.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/play_stats.hpp
+@@ -0,0 +1,421 @@
++// SPDX-License-Identifier: MIT
++// Fix 206 (tools/source-1.0.2/fixes/206-play-time-stats.patch, GitHub issue #28):
++// Per-Title ID play time counter and last-played date, stored in a small text file
++// (<data>/play-stats.txt, beside recent.txt in user_storage::Root()), updated periodically
++// from a dedicated background thread so crashes do not lose long sessions and the game
++// loop's UI thread performs zero filesystem I/O (preserving fix 152).
++//
++// File format (UTF-8, LF, sorted by uppercase 8-hex Title ID):
++//   <TITLE_ID> <total_seconds> <last_played_unix_epoch>
++// Example:
++//   4D5308C9 7420 1764356400
++//   545407F2 18300 1764360000
++//
++// Atomic saves go through play-stats.txt.new + rename, leaving the previous file intact on
++// failure. A file that cannot be read is never overwritten: a line that is too long or holds a
++// control character (a torn write) is skipped and the other titles are kept; when the file
++// cannot be checked or opened nothing is written (the next checkpoint tries again); a file over
++// kMaxBytes is moved to play-stats.txt.bad before a new one is started. The last-played date is
++// the console clock's UTC date. Header-only and self-contained so tools/check-play-stats.cpp
++// tests it directly.
++#pragma once
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <ctime>
++#include <filesystem>
++#include <fstream>
++#include <map>
++#include <mutex>
++#include <string>
++#include <string_view>
++#include <system_error>
++#include <thread>
++
++namespace xbox360ps5::play_stats {
++namespace fs = std::filesystem;
++
++inline constexpr size_t kMaxBytes = 256 * 1024;
++inline constexpr size_t kMaxLine = 256;
++inline constexpr size_t kMaxEntries = 4096;
++// 2020-01-01T00:00:00Z: timestamps earlier than this indicate an unset console clock
++// (e.g. 1970-01-01) and are not displayed as a last-played date.
++inline constexpr int64_t kMinValidEpoch = 1577836800;
++// Periodic checkpoint interval while a game is running so a hard crash loses < 1 minute.
++inline constexpr std::chrono::seconds kDefaultCheckpointInterval{60};
++// Sanity cap per single session increment (365 days in seconds) to guard against bogus deltas.
++inline constexpr uint64_t kMaxSingleDeltaSeconds = 365ULL * 24ULL * 3600ULL;
++
++struct Entry {
++  uint64_t seconds = 0;
++  int64_t last_played = 0;  // Unix epoch seconds (UTC), 0 if unknown/unset
++};
++
++struct Loaded {
++  std::map<std::string, Entry> entries;  // Key: uppercase 8-hex Title ID
++  // False when the file could not be read (check, open or read error) or is over kMaxBytes:
++  // Record() then writes nothing over it.
++  bool usable = true;
++  bool oversized = false;  // over kMaxBytes: Record() moves it to play-stats.txt.bad first
++  size_t skipped = 0;      // lines that were too long, held a control character or did not parse
++  std::string why;
++};
++
++// Normalizes an 8-hex Title ID string to uppercase. Rejects empty, non-hex, wrong length, or 00000000.
++inline std::string NormalizeTitleId(std::string_view id) {
++  if (id.size() != 8) return {};
++  std::string out(8, '0');
++  bool all_zero = true;
++  for (size_t i = 0; i < 8; ++i) {
++    const unsigned char c = static_cast<unsigned char>(id[i]);
++    if (c >= '0' && c <= '9') {
++      out[i] = static_cast<char>(c);
++      if (c != '0') all_zero = false;
++    } else if (c >= 'a' && c <= 'f') {
++      out[i] = static_cast<char>(c - 'a' + 'A');
++      all_zero = false;
++    } else if (c >= 'A' && c <= 'F') {
++      out[i] = static_cast<char>(c);
++      all_zero = false;
++    } else {
++      return {};
++    }
++  }
++  return all_zero ? std::string() : out;
++}
++
++inline std::string FormatTitleId(uint32_t title_id) {
++  if (title_id == 0) return {};
++  char buf[16];
++  std::snprintf(buf, sizeof(buf), "%08X", static_cast<unsigned>(title_id));
++  return std::string(buf);
++}
++
++inline bool ParseUint64(std::string_view token, uint64_t& out) {
++  if (token.empty() || token.size() > 20) return false;
++  uint64_t val = 0;
++  for (unsigned char c : token) {
++    if (c < '0' || c > '9') return false;
++    const uint64_t digit = static_cast<uint64_t>(c - '0');
++    if (val > (UINT64_MAX - digit) / 10) return false;
++    val = val * 10 + digit;
++  }
++  out = val;
++  return true;
++}
++
++// Parses play-stats.txt content. Blank lines, '#' comments, and malformed lines are skipped
++// so a single bad line never discards other titles (too long or with a control character, as a
++// torn write leaves, counts in `skipped`); only an oversized text sets usable = false.
++inline Loaded Parse(const std::string& text) {
++  Loaded loaded;
++  if (text.size() > kMaxBytes) {
++    loaded.usable = false;
++    loaded.oversized = true;
++    loaded.why = "play-stats.txt is " + std::to_string(text.size()) + " bytes";
++    return loaded;
++  }
++  size_t start = 0;
++  size_t line_no = 0;
++  while (start < text.size()) {
++    size_t end = text.find('\n', start);
++    if (end == std::string::npos) end = text.size();
++    std::string_view line(text.data() + start, end - start);
++    start = end + 1;
++    ++line_no;
++    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
++    if (line.empty() || line.front() == '#') continue;
++    if (line.size() > kMaxLine) {
++      ++loaded.skipped;
++      loaded.why = "play-stats.txt line " + std::to_string(line_no) + " is too long";
++      continue;
++    }
++    bool control = false;
++    for (unsigned char c : line) {
++      if (c == 0 || (c < 0x20 && c != '\t') || c == 0x7F) {
++        control = true;
++        break;
++      }
++    }
++    if (control) {
++      ++loaded.skipped;
++      loaded.why = "play-stats.txt line " + std::to_string(line_no) + " holds a control character";
++      continue;
++    }
++    // Split into 3 whitespace-separated fields: <TITLE_ID> <seconds> <last_played>
++    const auto skip_ws = [&](size_t p) {
++      while (p < line.size() && (line[p] == ' ' || line[p] == '\t')) ++p;
++      return p;
++    };
++    const auto take_tok = [&](size_t& p) -> std::string_view {
++      p = skip_ws(p);
++      const size_t from = p;
++      while (p < line.size() && line[p] != ' ' && line[p] != '\t') ++p;
++      return line.substr(from, p - from);
++    };
++    size_t p = 0;
++    const std::string_view t_id = take_tok(p);
++    const std::string_view t_sec = take_tok(p);
++    const std::string_view t_last = take_tok(p);
++    const std::string id = NormalizeTitleId(t_id);
++    uint64_t sec = 0;
++    uint64_t last_u = 0;
++    if (id.empty() || !ParseUint64(t_sec, sec) || !ParseUint64(t_last, last_u) ||
++        last_u > static_cast<uint64_t>(INT64_MAX)) {
++      ++loaded.skipped;
++      continue;
++    }
++    if (loaded.entries.size() >= kMaxEntries && loaded.entries.find(id) == loaded.entries.end()) continue;
++    Entry& dst = loaded.entries[id];
++    dst.seconds = std::max(dst.seconds, sec);
++    dst.last_played = std::max(dst.last_played, static_cast<int64_t>(last_u));
++  }
++  return loaded;
++}
++
++inline Loaded Load(const fs::path& file) {
++  std::error_code ec;
++  if (!fs::exists(file, ec)) {
++    Loaded empty;
++    if (ec) {
++      empty.usable = false;
++      empty.why = "play-stats.txt could not be checked: " + ec.message();
++    }
++    return empty;
++  }
++  const auto unreadable = [](std::string why) {
++    Loaded unread;
++    unread.usable = false;
++    unread.why = std::move(why);
++    return unread;
++  };
++  if (!fs::is_regular_file(file, ec)) return unreadable("play-stats.txt is not a regular file");
++  const auto sz = fs::file_size(file, ec);
++  if (ec) return unreadable("play-stats.txt size could not be read: " + ec.message());
++  if (sz > kMaxBytes) {
++    Loaded big = unreadable("play-stats.txt is " + std::to_string(sz) + " bytes");
++    big.oversized = true;
++    return big;
++  }
++  std::ifstream in(file, std::ios::binary);
++  if (!in) return unreadable("play-stats.txt could not be opened");
++  std::string text;
++  char buf[4096];
++  while (in.read(buf, sizeof(buf)) || in.gcount() > 0) {
++    text.append(buf, static_cast<size_t>(in.gcount()));
++    if (text.size() > kMaxBytes) break;
++  }
++  if (in.bad()) return unreadable("play-stats.txt could not be read");
++  return Parse(text);
++}
++
++inline std::string Format(const std::map<std::string, Entry>& entries) {
++  std::string out;
++  out.reserve(entries.size() * 32);
++  for (const auto& [id, e] : entries) {
++    const std::string norm = NormalizeTitleId(id);
++    if (norm.empty()) continue;
++    out += norm;
++    out += ' ';
++    out += std::to_string(e.seconds);
++    out += ' ';
++    out += std::to_string(e.last_played > 0 ? e.last_played : 0);
++    out += '\n';
++  }
++  return out;
++}
++
++// Writes play-stats.txt atomically via play-stats.txt.new + rename.
++inline bool Save(const fs::path& file, const std::map<std::string, Entry>& entries) {
++  std::error_code ec;
++  if (file.has_parent_path()) fs::create_directories(file.parent_path(), ec);
++  const fs::path tmp = file.string() + ".new";
++  {
++    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
++    if (!out) return false;
++    const std::string data = Format(entries);
++    out.write(data.data(), static_cast<std::streamsize>(data.size()));
++    out.close();
++    if (!out) {
++      std::error_code ignored;
++      fs::remove(tmp, ignored);
++      return false;
++    }
++  }
++  fs::rename(tmp, file, ec);
++  if (ec) {
++    std::error_code ignored;
++    fs::remove(tmp, ignored);
++    return false;
++  }
++  return true;
++}
++
++// Loads existing stats, merges an increment for one title ID, and atomically saves. A file that
++// could not be read is left as it is and false is returned (the caller keeps the increment for
++// its next try); an oversized one is first moved to play-stats.txt.bad, so its titles can still
++// be recovered by hand.
++inline bool Record(const fs::path& file, std::string_view title_id,
++                   uint64_t add_seconds, int64_t played_at) {
++  const std::string id = NormalizeTitleId(title_id);
++  if (id.empty()) return false;
++  auto loaded = Load(file);
++  if (!loaded.usable) {
++    if (!loaded.oversized) return false;
++    std::error_code ec;
++    fs::rename(file, file.string() + ".bad", ec);
++    if (ec) return false;
++    loaded = Loaded();
++  }
++  Entry& e = loaded.entries[id];
++  const uint64_t clamped = std::min(add_seconds, kMaxSingleDeltaSeconds);
++  if (e.seconds <= UINT64_MAX - clamped) {
++    e.seconds += clamped;
++  } else {
++    e.seconds = UINT64_MAX;
++  }
++  if (played_at >= kMinValidEpoch && played_at > e.last_played) {
++    e.last_played = played_at;
++  }
++  return Save(file, loaded.entries);
++}
++
++// Formats play duration compactly for the game sheet:
++//   0 -> "", 1..59s -> "< 1m", 60..3599s -> "Nm", >=3600s -> "Hh" or "Hh Mm".
++inline std::string FormatDuration(uint64_t seconds) {
++  if (seconds == 0) return {};
++  if (seconds < 60) return "< 1m";
++  const uint64_t total_minutes = seconds / 60;
++  const uint64_t hours = total_minutes / 60;
++  const uint64_t mins = total_minutes % 60;
++  if (hours == 0) return std::to_string(mins) + "m";
++  if (mins == 0) return std::to_string(hours) + "h";
++  return std::to_string(hours) + "h " + std::to_string(mins) + "m";
++}
++
++// Formats a UTC Unix epoch timestamp as "YYYY-MM-DD", or "" if unset/before 2020-01-01.
++inline std::string FormatDate(int64_t epoch) {
++  if (epoch < kMinValidEpoch) return {};
++  const std::time_t t = static_cast<std::time_t>(epoch);
++  std::tm utc{};
++#if defined(_WIN32)
++  if (gmtime_s(&utc, &t) != 0) return {};
++#else
++  if (!gmtime_r(&t, &utc)) return {};
++#endif
++  char buf[32];
++  std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d",
++                utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday);
++  return std::string(buf);
++}
++
++// Fix 206 (issue #28): how much of a gap between two checkpoints counts as play. The worker
++// wakes every `interval`, so a longer gap means the console was in rest mode (the monotonic
++// clock may keep counting while the game is suspended) or the thread was held up: only two
++// intervals of it count, so a night in rest mode does not add hours.
++inline uint64_t CountedGapMs(uint64_t gap_ms, uint64_t interval_ms) {
++  return std::min(gap_ms, 2 * interval_ms);
++}
++
++// Background session tracker: stamps last_played on start, checkpoints the played seconds
++// periodically on its own thread (never blocking the game's UI thread), and flushes the rest
++// on Stop() / destruction. A checkpoint that cannot be saved keeps its seconds for the next.
++// RequestStop() + Done() let the caller paint while the last save runs, and join only when
++// it is done (Stop()).
++class SessionTracker {
++ public:
++  SessionTracker(fs::path file, uint32_t title_id,
++                 std::chrono::milliseconds interval = kDefaultCheckpointInterval)
++      : file_(std::move(file)),
++        title_id_(FormatTitleId(title_id)),
++        interval_(interval.count() > 0 ? interval : std::chrono::milliseconds(1000)) {
++    done_.store(title_id_.empty(), std::memory_order_release);
++    if (!title_id_.empty()) {
++      worker_ = std::thread([this] { Run(); });
++    }
++  }
++
++  SessionTracker(const SessionTracker&) = delete;
++  SessionTracker& operator=(const SessionTracker&) = delete;
++
++  ~SessionTracker() { Stop(); }
++
++  // Asks the worker for its last save and returns at once.
++  void RequestStop() {
++    {
++      std::lock_guard<std::mutex> lock(mu_);
++      stopped_ = true;
++    }
++    cv_.notify_all();
++  }
++  // True once the worker has made its last save (or when there was no worker).
++  const std::atomic<bool>& Done() const { return done_; }
++
++  void Stop() {
++    RequestStop();
++    if (worker_.joinable()) worker_.join();
++  }
++
++  uint64_t CommittedSeconds() const {
++    return committed_.load(std::memory_order_relaxed);
++  }
++
++ private:
++  // Adds the time since the last tick (capped, CountedGapMs) to the seconds still to save.
++  void Tick() {
++    const auto now = std::chrono::steady_clock::now();
++    const auto gap = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_tick_).count();
++    last_tick_ = now;
++    pending_ms_ += CountedGapMs(gap > 0 ? static_cast<uint64_t>(gap) : 0,
++                                static_cast<uint64_t>(interval_.count()));
++  }
++
++  void Commit(bool include_zero_stamp) {
++    const uint64_t delta = pending_ms_ / 1000;
++    if (delta == 0 && !include_zero_stamp) return;
++    const int64_t wall_now = static_cast<int64_t>(std::time(nullptr));
++    if (Record(file_, title_id_, delta, wall_now)) {
++      pending_ms_ -= delta * 1000;
++      committed_.fetch_add(delta, std::memory_order_relaxed);
++    }
++  }
++
++  void Run() {
++    last_tick_ = std::chrono::steady_clock::now();
++    // Stamp last_played immediately on session start (off the UI thread) so even a short
++    // crashed session records the last-played date.
++    Commit(true);
++    std::unique_lock<std::mutex> lock(mu_);
++    while (!stopped_) {
++      if (cv_.wait_for(lock, interval_, [this] { return stopped_; })) break;
++      lock.unlock();
++      Tick();
++      Commit(false);
++      lock.lock();
++    }
++    lock.unlock();
++    // Final flush on clean exit (always stamps last_played + remaining seconds).
++    Tick();
++    Commit(true);
++    done_.store(true, std::memory_order_release);
++  }
++
++  fs::path file_;
++  std::string title_id_;
++  std::chrono::milliseconds interval_;
++  std::chrono::steady_clock::time_point last_tick_{};
++  uint64_t pending_ms_ = 0;  // worker thread only
++  std::atomic<uint64_t> committed_{0};
++  std::atomic<bool> done_{false};
++  std::mutex mu_;
++  std::condition_variable cv_;
++  bool stopped_ = false;
++  std::thread worker_;
++};
++
++}  // namespace xbox360ps5::play_stats
+diff --git a/src/launcher.cpp b/src/launcher.cpp
+--- a/src/launcher.cpp
++++ b/src/launcher.cpp
+@@ -44,6 +44,7 @@
+ #include "xbox360ps5/write_bench.hpp"  // fix 148i
+ #include "xbox360ps5/user_storage.hpp"  // fix 165
+ #include "xbox360ps5/recent_list.hpp"  // fix 181
++#include "xbox360ps5/play_stats.hpp"  // fix 206
+ #include <thread>  // fix 148i
+ #include <chrono>
+ #include <functional>
+@@ -51,6 +52,19 @@
+ #include <iterator>
+ #include <set>
+ #include <map>
++namespace xbox360ps5 {
++namespace {
++// Fix 206 (issue #28): cached play-stats map loaded from <data>/play-stats.txt on Scan/OpenGameSheet.
++std::map<std::string, play_stats::Entry>& PlayStatsMap() {
++  static std::map<std::string, play_stats::Entry> stats;
++  return stats;
++}
++void RefreshPlayStats(const std::filesystem::path& user_data) {
++  const auto loaded = play_stats::Load(user_data / "play-stats.txt");
++  if (loaded.usable) PlayStatsMap() = loaded.entries;
++}
++}  // namespace
++}  // namespace xbox360ps5
+ #define STB_IMAGE_IMPLEMENTATION
+ #define STB_IMAGE_STATIC
+ #define STBI_ONLY_PNG
+@@ -1351,6 +1365,7 @@ void Launcher::Scan() {
+   std::ifstream input(UserData() / "recent.txt");
+   for (std::string line; std::getline(input, line);) if (!line.empty()) recents_.push_back(line);
+   recents_loaded_ = true;  // fix 181
++  RefreshPlayStats(UserData());  // fix 206
+   // Fix 159: what each disc's header said when fix 89 read it (by path), for the log of discs of one
+   // game that fix 89 left as entries of their own.
+   std::map<std::string, std::string> disc_headers;
+@@ -2033,6 +2048,7 @@ void Launcher::OpenGameSheet(int tab) {
+   game_section_ = option_groups::kNoSection;  // fix 149b
+   game_section_row_ = 0;
+   achievement_row_ = 0; RefreshAchievements();
++  RefreshPlayStats(UserData());  // fix 206
+   // The subjects a game has options of its own in.
+   game_categories_.clear();
+   for (int category = 0; category < int(std::size(kOptionCategories)); ++category)
+@@ -4313,6 +4329,21 @@ void Launcher::DrawGameSheet(Canvas& c) {
+   c.Text(Tr("Format  ") + game.kind + (game.size.empty() ? "" : Tr("     Size  ") + game.size), x + 260, 128, 20, kMuted, 1.0f, 0, 540);
+   c.Text(Tr("Title ID  ") + (game.title_id.empty() ? std::string(Tr("not identified yet")) : game.title_id), x + 260, 160, 20, kMuted, 1.0f, 0, 540);
+   c.Text(game.path.string(), x + 260, 192, 20, kFaint, 1.0f, 0, 540);
++  // Fix 206 (issue #28): play time and last-played date on the game sheet header.
++  if (const std::string id = play_stats::NormalizeTitleId(game.title_id); !id.empty()) {
++    const auto& stats = PlayStatsMap();
++    if (const auto it = stats.find(id); it != stats.end()) {
++      const std::string dur = play_stats::FormatDuration(it->second.seconds);
++      const std::string date = play_stats::FormatDate(it->second.last_played);
++      std::string line;
++      if (!dur.empty()) line = std::string(Tr("Play time")) + "  " + dur;
++      if (!date.empty()) {
++        if (!line.empty()) line += "     ";
++        line += std::string(Tr("Last played")) + "  " + date;
++      }
++      if (!line.empty()) c.Text(line, x + 260, 222, 20, kMuted, 1.0f, 0, 540);
++    }
++  }
+ 
+   // Game pages share the same controller navigation.
+   {
+diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
+--- a/src/canary_game_main.cpp
++++ b/src/canary_game_main.cpp
+@@ -27,6 +27,7 @@ bool LauncherShelfFocused();  // launcher.cpp
+ void LauncherSetRunningGame(const std::string& path, const std::string& name);  // launcher.cpp
+ }
+ #include "xbox360ps5/bug_report.hpp"  // fix 93: logs for a bug report
++#include "xbox360ps5/play_stats.hpp"  // fix 206: per-Title ID play time and last-played date
+ #include "xbox360ps5/exit_cache_timing.hpp"  // fix 173
+ #include "xbox360ps5/leaving_notice.hpp"  // fix 93b: "Returning to the menu..."
+ namespace xbox360ps5 {
+@@ -4208,6 +4209,13 @@ int main(int argc, char** argv) {
+         float fps_sum = 0.0f, fps_low = 1e9f, swaps_sum = 0.0f;
+         const auto game_started = std::chrono::steady_clock::now();
+         double next_shot = 5;
++        // Fix 206 (issue #28): track per-Title ID play time and last-played date on a background
++        // thread (periodic atomic saves every 60 s so crashes do not lose long sessions; zero I/O
++        // on the UI thread inside the game loop, preserving fix 152).
++        auto play_stats_tracker = (!dashboard && emulator.title_id() != 0)
++            ? std::make_unique<xbox360ps5::play_stats::SessionTracker>(
++                  xbox360ps5::user_storage::Root() / "play-stats.txt", emulator.title_id())
++            : nullptr;
+         // Fix 47: the UI loop's heartbeat and the hang watch, for this game's loop only (it
+         // stops when the loop ends: the exit below waits for the GPU on purpose).
+         xbox360ps5::hang_watch::NameThread("ui");
+@@ -4874,6 +4882,8 @@ int main(int argc, char** argv) {
+           }
+         }
+         hang_watch_thread.reset();  // fix 47
++        // Fix 206: the play time's last save starts now and is waited for under the notice below.
++        if (play_stats_tracker) play_stats_tracker->RequestStop();
+         // Fix 93b: from here to the restart the screen says what happens, and keeps moving while
+         // the steps below run (leaving_notice.hpp); the last frame stays through the restart.
+         namespace leaving = xbox360ps5::leaving_notice;
+@@ -4893,6 +4903,17 @@ int main(int argc, char** argv) {
+           quiet.Apply();
+         }
+         paint_notice();
++        if (play_stats_tracker) {
++          // Fix 206: the last play-time save (asked for above) finishes while the notice is drawn,
++          // 2 s at most. A drive that does not answer must not hold the exit: the tracker is then
++          // left to finish on its own (this process ends below either way).
++          if (leaving::PaintUntil(play_stats_tracker->Done(), std::chrono::seconds(2), paint_notice)) {
++            play_stats_tracker.reset();
++          } else {
++            XELOGW("Play time: the last save is still running; going on without waiting");
++            (void)play_stats_tracker.release();
++          }
++        }
+         // Fix 93e (GTA IV with logs for a bug report stood on "Returning to the menu..." with its
+         // music playing, the dots still): the game's last system calls, about a megabyte, went
+         // through the log a line each on this thread. They are taken at once and written to a

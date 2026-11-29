@@ -469,6 +469,8 @@ The cover must be a JPEG or PNG image of at most 4096 x 4096 pixels. = A capa de
 This file type cannot be uploaded here. = Este tipo de arquivo não pode ser enviado aqui.
 The upload failed. = O envio falhou.
 Network error = Erro de rede
+Play time = Tempo de jogo
+Last played = Jogado pela última vez
 
 # Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 Integer scaling = Escala inteira
@@ -760,6 +762,8 @@ The cover must be a JPEG or PNG image of at most 4096 x 4096 pixels. = A capa te
 This file type cannot be uploaded here. = Este tipo de ficheiro não pode ser enviado aqui.
 The upload failed. = O envio falhou.
 Network error = Erro de rede
+Play time = Tempo de jogo
+Last played = Jogado pela última vez
 
 # Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 Integer scaling = Escala inteira
@@ -1051,6 +1055,8 @@ The cover must be a JPEG or PNG image of at most 4096 x 4096 pixels. = La portad
 This file type cannot be uploaded here. = Este tipo de archivo no se puede subir aquí.
 The upload failed. = La subida ha fallado.
 Network error = Error de red
+Play time = Tiempo de juego
+Last played = Jugado por última vez
 
 # Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 Integer scaling = Escalado entero
@@ -1342,6 +1348,8 @@ The cover must be a JPEG or PNG image of at most 4096 x 4096 pixels. = La portad
 This file type cannot be uploaded here. = Este tipo de archivo no se puede subir aquí.
 The upload failed. = La subida falló.
 Network error = Error de red
+Play time = Tiempo de juego
+Last played = Jugado por última vez
 
 # Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 Integer scaling = Escalado entero
@@ -1633,6 +1641,8 @@ The cover must be a JPEG or PNG image of at most 4096 x 4096 pixels. = Das Cover
 This file type cannot be uploaded here. = Dieser Dateityp kann hier nicht hochgeladen werden.
 The upload failed. = Das Hochladen ist fehlgeschlagen.
 Network error = Netzwerkfehler
+Play time = Spielzeit
+Last played = Zuletzt gespielt
 
 # Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 Integer scaling = Ganzzahlige Skalierung
@@ -1924,6 +1934,8 @@ The cover must be a JPEG or PNG image of at most 4096 x 4096 pixels. = La jaquet
 This file type cannot be uploaded here. = Ce type de fichier ne peut pas être envoyé ici.
 The upload failed. = L'envoi a échoué.
 Network error = Erreur réseau
+Play time = Temps de jeu
+Last played = Dernière partie
 
 # Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 Integer scaling = Mise à l'échelle entière
@@ -2215,6 +2227,8 @@ The cover must be a JPEG or PNG image of at most 4096 x 4096 pixels. = La copert
 This file type cannot be uploaded here. = Questo tipo di file non può essere caricato qui.
 The upload failed. = Il caricamento non è riuscito.
 Network error = Errore di rete
+Play time = Tempo di gioco
+Last played = Ultima partita
 
 # Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 Integer scaling = Scalatura intera
@@ -2506,6 +2520,8 @@ The cover must be a JPEG or PNG image of at most 4096 x 4096 pixels. = カバー
 This file type cannot be uploaded here. = この種類のファイルはここにアップロードできません。
 The upload failed. = アップロードに失敗しました。
 Network error = ネットワークエラー
+Play time = プレイ時間
+Last played = 最終プレイ
 
 # Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 Integer scaling = 整数スケーリング
@@ -2797,6 +2813,8 @@ The cover must be a JPEG or PNG image of at most 4096 x 4096 pixels. = 커버는
 This file type cannot be uploaded here. = 이 파일 형식은 여기에 업로드할 수 없습니다.
 The upload failed. = 업로드에 실패했습니다.
 Network error = 네트워크 오류
+Play time = 플레이 시간
+Last played = 마지막 플레이
 
 # Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 Integer scaling = 정수 스케일링
@@ -3088,6 +3106,8 @@ The cover must be a JPEG or PNG image of at most 4096 x 4096 pixels. = De hoes m
 This file type cannot be uploaded here. = Dit bestandstype kan hier niet worden geüpload.
 The upload failed. = Het uploaden is mislukt.
 Network error = Netwerkfout
+Play time = Speeltijd
+Last played = Laatst gespeeld
 
 # Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 Integer scaling = Gehele schaling
@@ -3379,6 +3399,8 @@ The cover must be a JPEG or PNG image of at most 4096 x 4096 pixels. = Okładka 
 This file type cannot be uploaded here. = Tego typu pliku nie można tu wysłać.
 The upload failed. = Wysyłanie nie powiodło się.
 Network error = Błąd sieci
+Play time = Czas gry
+Last played = Ostatnia gra
 
 # Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 Integer scaling = Skalowanie całkowite
@@ -3670,6 +3692,8 @@ The cover must be a JPEG or PNG image of at most 4096 x 4096 pixels. = Обло�
 This file type cannot be uploaded here. = Файл такого типа нельзя загрузить сюда.
 The upload failed. = Не удалось загрузить файл.
 Network error = Ошибка сети
+Play time = Время игры
+Last played = Последний запуск
 
 # Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 Integer scaling = Целочисленное масштабирование
@@ -3961,6 +3985,8 @@ The cover must be a JPEG or PNG image of at most 4096 x 4096 pixels. = Kapak en 
 This file type cannot be uploaded here. = Bu dosya türü buraya yüklenemez.
 The upload failed. = Yükleme başarısız oldu.
 Network error = Ağ hatası
+Play time = Oynama süresi
+Last played = Son oynama
 
 # Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 Integer scaling = Tam sayı ölçekleme
@@ -4252,6 +4278,8 @@ The cover must be a JPEG or PNG image of at most 4096 x 4096 pixels. = 封面必
 This file type cannot be uploaded here. = 此类文件无法上传到这里。
 The upload failed. = 上传失败。
 Network error = 网络错误
+Play time = 游玩时间
+Last played = 上次游玩
 
 # Fix 213 (issue #54): integer scaling and post-scaling CRT scanlines.
 Integer scaling = 整数缩放
@@ -4553,3 +4581,5 @@ The cover must be a JPEG or PNG image of at most 4096 x 4096 pixels. = 封面必
 This file type cannot be uploaded here. = 此類檔案無法上傳到這裡。
 The upload failed. = 上傳失敗。
 Network error = 網路錯誤
+Play time = 遊玩時間
+Last played = 上次遊玩

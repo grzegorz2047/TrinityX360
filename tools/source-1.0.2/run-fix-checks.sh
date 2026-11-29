@@ -261,6 +261,7 @@ checks=(
   check-log-rotation.cpp           # fix 204
   check-log-prune-background.cpp   # fix 204b
   check-saves-zip.cpp              # fix 205
+  check-play-stats.cpp             # fix 206
   check-stick-tuning.cpp           # fix 208
   check-picture-features.cpp       # fix 213
   check-web-upload.cpp             # fix 212
@@ -316,6 +317,7 @@ declare -A arguments=(
   [check-stick-tuning.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-picture-features.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-web-upload.cpp]="$repo/tools/source-1.0.2/english/lang"
+  [check-play-stats.cpp]="$repo/tools/source-1.0.2/english/lang"
 )
 # The fix each of these checks belongs to: when a test build leaves that fix out
 # (assemble.py --skip-fix, SOURCES.json fixes_skipped) its check is not run.
@@ -505,6 +507,7 @@ declare -A fix_of=(
   [check-log-rotation.cpp]=204
   [check-log-prune-background.cpp]="204 204b"
   [check-saves-zip.cpp]=205
+  [check-play-stats.cpp]=206
   [check-stick-tuning.cpp]=208
   [check-picture-features.cpp]=213
   [check-web-upload.cpp]=212
