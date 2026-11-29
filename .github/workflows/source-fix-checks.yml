@@ -260,6 +260,7 @@ on:
       - 'tools/check-auto-scale-gpu.cpp'
       - 'tools/check-indirection-slot.cpp'
       - 'tools/check-log-rotation.cpp'
+      - 'tools/check-log-prune-background.cpp'
       - 'tools/check-saves-zip.cpp'
       - 'tools/check-stick-tuning.cpp'
       - 'tools/check-web-upload.cpp'

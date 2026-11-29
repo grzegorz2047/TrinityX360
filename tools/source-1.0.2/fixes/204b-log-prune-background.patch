@@ -1,0 +1,202 @@
+diff --git a/include/xbox360ps5/log_rotation.hpp b/include/xbox360ps5/log_rotation.hpp
+index 8995d6e..76a80d2 100644
+--- a/include/xbox360ps5/log_rotation.hpp
++++ b/include/xbox360ps5/log_rotation.hpp
+@@ -1,8 +1,9 @@
+ // SPDX-License-Identifier: MIT
+ // Fix 204 (issue #30): keep old Game-*.log sessions and boot.log from growing forever.
+ // 1. PruneGameLogs: keeps the newest kGameSessionsKept (30) game sessions and, counted
+-//    apart, the newest kLauncherSessionsKept (10) Launcher sessions (every process start
+-//    opens one, so they would otherwise use up half of the 30) in the logs folder, removing
++//    apart, the newest kLauncherSessionsKept (20 since fix 204b, 10 before) Launcher sessions
++//    (every process start opens one, and every game start is one such start, so they would
++//    otherwise use up half of the 30) in the logs folder, removing
+ //    older sessions together with any rolling .part1/.part2/.part3 segments
+ //    (session_log.hpp). Active/pending bug-report sessions, the current session log and
+ //    the kRecentByMtimeKept (3) most recently written sessions (a console clock set back
+@@ -13,7 +14,14 @@
+ //    via <file>.trim.new (written and fsync'ed before the rename, so a power cut cannot
+ //    leave an empty boot.log) + rename. Hysteresis avoids rewriting boot.log on normal starts
+ //    and preserves recent crash reports and bug_report's 4 MiB tail.
+-// Header-only, no Xenia headers: tools/check-log-rotation.cpp builds and runs it directly.
++// 3. Fix 204b: StartBackgroundPrune runs a PruneJob (a copy of everything it needs) on a
++//    detached thread and returns at once. In main() before the window (fix 204), the first
++//    start after an update removed the whole backlog there and the screen stayed black for
++//    about 12 s. The job spares, besides what PruneGameLogs spares, every session written
++//    since this start (spare_written_since): a game session this process opens while the
++//    thread runs is never removed.
++// Header-only, no Xenia headers: tools/check-log-rotation.cpp and
++// tools/check-log-prune-background.cpp build and run it directly.
+ #pragma once
+ 
+ #include <sys/stat.h>
+@@ -27,14 +35,19 @@
+ #include <algorithm>
+ #include <cctype>
+ #include <cerrno>
++#include <chrono>
+ #include <cstdint>
+ #include <cstdio>
++#include <ctime>
+ #include <filesystem>
+ #include <fstream>
++#include <functional>
+ #include <map>
+ #include <set>
+ #include <string>
+ #include <system_error>
++#include <thread>
++#include <utility>
+ #include <vector>
+ 
+ namespace xbox360ps5::log_rotation {
+@@ -42,7 +55,7 @@ namespace xbox360ps5::log_rotation {
+ namespace fs = std::filesystem;
+ 
+ inline constexpr size_t kGameSessionsKept = 30;
+-inline constexpr size_t kLauncherSessionsKept = 10;
++inline constexpr size_t kLauncherSessionsKept = 20;  // fix 204b: 10 before (one per game start)
+ inline constexpr size_t kRecentByMtimeKept = 3;
+ inline constexpr uintmax_t kBootLogMaxBytes = 4u << 20;   // 4 MiB threshold
+ inline constexpr uintmax_t kBootLogKeepBytes = 2u << 20;  // 2 MiB kept after trim
+@@ -138,7 +151,8 @@ inline PruneResult PruneGameLogs(
+     const fs::path& folder, size_t keep = kGameSessionsKept,
+     const std::vector<fs::path>& protected_logs = {},
+     size_t keep_launcher = kLauncherSessionsKept,
+-    size_t keep_recent = kRecentByMtimeKept) {
++    size_t keep_recent = kRecentByMtimeKept,
++    int64_t spare_written_since = -1) {
+   PruneResult result;
+   if (folder.empty()) return result;
+ 
+@@ -184,6 +198,19 @@ inline PruneResult PruneGameLogs(
+   result.sessions_found = groups.size();
+   if (groups.empty()) return result;
+ 
++  // Fix 204b: a session written since this start (spare_written_since, seconds since the epoch;
++  // -1 = off) is this process's own, such as a game it opened while the prune ran on its
++  // thread, and stays. A file dated after now was written before the console clock was set
++  // back, not by this start, and is ranked as before.
++  if (spare_written_since >= 0) {
++    const int64_t now = int64_t(std::time(nullptr)) + 2;
++    for (auto& kv : groups) {
++      if (kv.second.newest_mtime >= spare_written_since && kv.second.newest_mtime <= now) {
++        kv.second.is_protected = true;
++      }
++    }
++  }
++
+   // The most recently written sessions stay whatever their names say (clock set back).
+   if (keep_recent > 0) {
+     std::vector<SessionGroup*> by_mtime;
+@@ -244,6 +271,45 @@ inline PruneResult PruneGameLogs(
+   return result;
+ }
+ 
++// Fix 204b: the startup prune on a thread of its own. Everything the thread reads is in the job,
++// copied before it starts, so it shares nothing with the caller.
++struct PruneJob {
++  fs::path folder;
++  std::vector<fs::path> protected_logs;  // the current session and the bug report's sessions
++  int64_t spare_written_since = -1;      // sessions written since then (this start) stay
++  size_t keep = kGameSessionsKept;
++  size_t keep_launcher = kLauncherSessionsKept;
++  size_t keep_recent = kRecentByMtimeKept;
++  std::function<void()> before_scan;     // host check only: holds the thread before it scans
++};
++
++inline PruneResult RunPruneJob(const PruneJob& job) {
++  if (job.before_scan) job.before_scan();
++  return PruneGameLogs(job.folder, job.keep, job.protected_logs, job.keep_launcher,
++                       job.keep_recent, job.spare_written_since);
++}
++
++// Starts the job on a detached thread and returns at once; `done` gets the result and the
++// milliseconds the prune took, on that thread. False when the thread could not start: nothing
++// was pruned, and the next start tries again.
++inline bool StartBackgroundPrune(
++    PruneJob job, std::function<void(const PruneResult&, long long)> done = {}) {
++  try {
++    std::thread([job = std::move(job), done = std::move(done)] {
++      const auto start = std::chrono::steady_clock::now();
++      const PruneResult result = RunPruneJob(job);
++      const long long ms = static_cast<long long>(
++          std::chrono::duration_cast<std::chrono::milliseconds>(
++              std::chrono::steady_clock::now() - start)
++              .count());
++      if (done) done(result, ms);
++    }).detach();
++    return true;
++  } catch (...) {
++    return false;
++  }
++}
++
+ // Writes the whole file and flushes it to the disk before returning true.
+ inline bool WriteFileDurably(const fs::path& path, const std::string& data) {
+ #if defined(_WIN32)
+diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
+index 8a861ad..1f5b39b 100644
+--- a/src/canary_game_main.cpp
++++ b/src/canary_game_main.cpp
+@@ -3059,23 +3059,9 @@ int main(int argc, char** argv) {
+   xe::AddLogSink(std::make_unique<ConsoleLogSink>());
+   // Fix 186g: the elevation probe moved UP to the single-threaded window (see above); it no longer
+   // runs here (after InitializeLogging), where the async logger thread made the helper reject us.
+-  if (log_ready) {
+-    XELOGW("Logs: {}", game_log->session.Path().string());
+-    // Fix 204 (issue #30): keep the newest 30 game and 10 Launcher Game-*.log sessions
+-    // and spare any pending bug-report session logs plus the session opened right above.
+-    std::vector<std::filesystem::path> protected_logs;
+-    protected_logs.push_back(game_log->session.Path());
+-    for (const auto& p : bug_report_state.logs) protected_logs.emplace_back(p);
+-    const auto pruned = xbox360ps5::log_rotation::PruneGameLogs(
+-        log_root, xbox360ps5::log_rotation::kGameSessionsKept, protected_logs,
+-        xbox360ps5::log_rotation::kLauncherSessionsKept);
+-    if (pruned.removed_files > 0) {
+-      XELOGW("Logs (fix 204): pruned {} old Game-*.log file(s) across {} session(s) ({} KiB freed; {} session(s) kept, {} of {} found were Launcher sessions)",
+-             pruned.removed_files, pruned.removed_sessions,
+-             (unsigned long long)(pruned.removed_bytes >> 10), pruned.sessions_kept,
+-             pruned.launcher_sessions_found, pruned.sessions_found);
+-    }
+-  }
++  if (log_ready) XELOGW("Logs: {}", game_log->session.Path().string());
++  // Fix 204b: the prune of old Game-*.log sessions (fix 204) no longer runs here, before the
++  // window; it starts at "BOOT pad" below, on a thread of its own.
+   if (imported.plan.decision != xbox360ps5::official_import::Decision::kAlreadyDone) {
+     // What it did, why a folder could not be checked (the error and errno) and why no marker.
+     XELOGW("Import from PS5X360: {}", xbox360ps5::official_import::Summary(imported));
+@@ -3236,6 +3222,33 @@ int main(int argc, char** argv) {
+   Stage("BOOT pad");
+   NativePad pad;
+   BootTiming("pad");  // fix 93f
++  // Fix 204 (issue #30) and 204b: keep the newest 30 game sessions + the current one and, counted
++  // apart, the newest 20 Launcher sessions (every game start uses one). Fix 204b: on a thread of
++  // its own, once the window is up: in main() before the window, the first start after an update
++  // removed the whole backlog of old logs there and kept the screen black for about 12 s. The job
++  // is a copy made here. It spares the current session, the bug report's sessions (the report's
++  // archive thread above reads them) and every session written since this start (a game started
++  // while the thread runs).
++  if (log_ready) {
++    xbox360ps5::log_rotation::PruneJob prune;
++    prune.folder = log_root;
++    prune.protected_logs.push_back(game_log->session.Path());
++    for (const auto& p : bug_report_state.logs) prune.protected_logs.emplace_back(p);
++    prune.spare_written_since = int64_t(std::time(nullptr)) - 2;  // mtimes are whole seconds
++    prune.keep = xbox360ps5::log_rotation::kGameSessionsKept;
++    prune.keep_launcher = xbox360ps5::log_rotation::kLauncherSessionsKept;
++    const bool prune_started = xbox360ps5::log_rotation::StartBackgroundPrune(
++        std::move(prune), [](const xbox360ps5::log_rotation::PruneResult& pruned, long long ms) {
++          if (pruned.removed_files > 0) {
++            XELOGW("Logs (fix 204): pruned {} old Game-*.log file(s) across {} session(s) ({} KiB freed; {} session(s) kept, {} of {} found were Launcher sessions; in the background in {} ms, fix 204b)",
++                   pruned.removed_files, pruned.removed_sessions,
++                   (unsigned long long)(pruned.removed_bytes >> 10), pruned.sessions_kept,
++                   pruned.launcher_sessions_found, pruned.sessions_found, ms);
++          }
++        });
++    if (!prune_started)
++      XELOGW("Logs (fix 204b): the prune thread could not start; old logs stay until the next start");
++  }
+   int result = 0;
+   bool restart = false;
+   auto recover_gl_initialization = [&] {

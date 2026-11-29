@@ -259,6 +259,7 @@ checks=(
   check-auto-scale-gpu.cpp         # fix 217
   check-indirection-slot.cpp       # fix 219
   check-log-rotation.cpp           # fix 204
+  check-log-prune-background.cpp   # fix 204b
   check-saves-zip.cpp              # fix 205
   check-stick-tuning.cpp           # fix 208
   check-picture-features.cpp       # fix 213
@@ -494,6 +495,7 @@ declare -A fix_of=(
   [check-auto-scale-gpu.cpp]=217
   [check-indirection-slot.cpp]="191 219"
   [check-log-rotation.cpp]=204
+  [check-log-prune-background.cpp]="204 204b"
   [check-saves-zip.cpp]=205
   [check-stick-tuning.cpp]=208
   [check-picture-features.cpp]=213

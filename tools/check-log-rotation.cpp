@@ -433,7 +433,10 @@ void CheckAssembledTree() {
              std::string::npos,
          "(d) canary_game_main.cpp includes log_rotation.hpp");
   const size_t begin_pos = main_cc.find("game_log->session.Begin(candidate");
-  const size_t prune_pos = main_cc.find("PruneGameLogs(", begin_pos);
+  // Fix 204b moved the prune onto a thread of its own (StartBackgroundPrune, checked by
+  // tools/check-log-prune-background.cpp); without 204b main() calls PruneGameLogs itself.
+  size_t prune_pos = main_cc.find("StartBackgroundPrune(", begin_pos);
+  if (prune_pos == std::string::npos) prune_pos = main_cc.find("PruneGameLogs(", begin_pos);
   const size_t loop_pos = main_cc.find("game_log->session.Begin(log_root");
   Expect(begin_pos != std::string::npos && prune_pos != std::string::npos &&
              loop_pos != std::string::npos && prune_pos < loop_pos,
@@ -442,7 +445,7 @@ void CheckAssembledTree() {
          "(d) startup prune protects pending bug_report_state.logs");
   Expect(main_cc.find("Begin(candidate, \"Launcher\", \"\", \"library\"") != std::string::npos,
          "(d) the Launcher session is named from \"library\", as LauncherSessionPrefix assumes");
-  const size_t launcher_keep = main_cc.find("kLauncherSessionsKept", prune_pos);
+  const size_t launcher_keep = main_cc.find("kLauncherSessionsKept", begin_pos);
   Expect(launcher_keep != std::string::npos && launcher_keep < loop_pos,
          "(d) the startup prune keeps Launcher sessions apart");
 }
