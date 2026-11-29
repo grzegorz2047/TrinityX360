@@ -1,0 +1,542 @@
+diff --git a/include/xbox360ps5/cover_cache.hpp b/include/xbox360ps5/cover_cache.hpp
+new file mode 100644
+index 0000000..06d99cd
+--- /dev/null
++++ b/include/xbox360ps5/cover_cache.hpp
+@@ -0,0 +1,167 @@
++// SPDX-License-Identifier: MIT
++// Fix 231: the launcher keeps its decoded covers across a rescan of the library.
++// Launcher::Scan() used to free every cover texture and decode all of them again. At a start it
++// runs twice (before the library and for it), so a library of 46 covers spent about half a
++// second decoding the same files a second time. Now each cover remembers where it came from
++// (the file's path, or the package a thumbnail was read from) and that file's size and last
++// write time. A rescan moves the texture of an unchanged file over to the new list instead of
++// decoding it again; a file that changed (another size or time) is decoded again, and the
++// textures nothing asked for any more (the file is gone, changed, or its game was removed) are
++// freed at the end of the scan.
++// Freeing goes through the texture's own destructor, as Scan's textures_.clear() did before:
++// the immediate drawer keeps a texture a submitted frame still uses until that frame is done
++// (VulkanImmediateDrawer::OnImmediateTextureDestroyed queues it by its last submission), so
++// no frame in flight loses a texture. Scan runs between frames, never while a frame is built.
++// Header-only, no Xenia headers: tools/check-cover-cache.cpp drives it with fake textures.
++#pragma once
++#include <cstddef>
++#include <cstdint>
++#include <filesystem>
++#include <map>
++#include <memory>
++#include <string>
++#include <system_error>
++#include <utility>
++#include <vector>
++
++namespace xbox360ps5::cover_cache {
++namespace fs = std::filesystem;
++
++// The longer side, in pixels, a cover sent from the web page is stored at (cover_shrink.hpp);
++// the launcher names a bigger cover it decodes in the log.
++inline constexpr uint32_t kStoredLongestSide = 1024;
++
++// What a cover's source was when it was decoded: a file's size and last write time, or for a
++// picture inside a package its byte count and hash.
++struct Stamp {
++  uint64_t size = 0;
++  int64_t time = 0;
++  bool operator==(const Stamp& other) const { return size == other.size && time == other.time; }
++  bool operator!=(const Stamp& other) const { return !(*this == other); }
++};
++
++// The file's stamp; false when it is missing, not a regular file or empty (the launcher's
++// ReadFile finds no picture in those either).
++inline bool StampOf(const fs::path& file, Stamp* stamp) {
++  std::error_code ec;
++  const fs::directory_entry entry(file, ec);
++  if (ec) return false;
++  const bool regular = entry.is_regular_file(ec);
++  if (ec || !regular) return false;
++  const uintmax_t size = entry.file_size(ec);
++  if (ec || size == 0) return false;
++  const fs::file_time_type time = entry.last_write_time(ec);
++  if (ec) return false;
++  stamp->size = uint64_t(size);
++  stamp->time = int64_t(time.time_since_epoch().count());
++  return true;
++}
++
++// A picture's bytes (a package's thumbnail): their count and FNV-1a hash.
++inline Stamp StampOfBytes(const uint8_t* data, size_t size) {
++  uint64_t hash = 1469598103934665603ull;
++  for (size_t n = 0; n < size; ++n) {
++    hash ^= data[n];
++    hash *= 1099511628211ull;
++  }
++  return {uint64_t(size), int64_t(hash)};
++}
++
++// The launcher's textures and their arts (front and spine) stay in its own vectors, indexed by
++// GameEntry::cover; the cache only knows which index each source's texture has, and during a
++// scan it holds the previous scan's textures until they are taken over or freed.
++template <class Texture, class Art>
++class Cache {
++ public:
++  using Textures = std::vector<std::unique_ptr<Texture>>;
++  using Arts = std::vector<Art>;
++  struct Counts {
++    size_t kept = 0;   // taken over from the previous scan, not decoded again
++    size_t made = 0;   // decoded in this scan
++    size_t freed = 0;  // the previous scan's, not wanted any more
++  };
++
++  // A scan starts: the previous scan's textures move into the cache, `textures` and `arts`
++  // start empty (the scan fills them again).
++  void Begin(Textures& textures, Arts& arts) {
++    End();
++    old_textures_ = std::move(textures);
++    old_arts_ = std::move(arts);
++    old_arts_.resize(old_textures_.size());
++    textures.clear();
++    arts.clear();
++    previous_ = std::move(current_);
++    current_.clear();
++    counts_ = {};
++  }
++
++  // The texture index for `source` as `stamp` says it is now: the one this scan already has for
++  // it, else the previous scan's when the stamp is the same (moved into `textures`), else what
++  // make() returns: it decodes the picture, appends to `textures` and `arts`, and returns the
++  // new index or -1 (no picture: nothing is remembered, so the next scan tries again).
++  template <class Make>
++  int Get(const std::string& source, const Stamp& stamp, Textures& textures, Arts& arts, Make&& make) {
++    const auto now = current_.find(source);
++    if (now != current_.end() && now->second.stamp == stamp && now->second.index >= 0 &&
++        size_t(now->second.index) < textures.size() && textures[size_t(now->second.index)])
++      return now->second.index;
++    const auto before = previous_.find(source);
++    if (before != previous_.end()) {
++      const Entry entry = before->second;
++      previous_.erase(before);
++      if (entry.stamp == stamp && entry.index >= 0 && size_t(entry.index) < old_textures_.size() &&
++          old_textures_[size_t(entry.index)]) {
++        textures.push_back(std::move(old_textures_[size_t(entry.index)]));
++        arts.push_back(old_arts_[size_t(entry.index)]);
++        const int index = int(textures.size()) - 1;
++        current_[source] = {stamp, index};
++        ++counts_.kept;
++        return index;
++      }
++    }
++    const int index = make();
++    if (index >= 0) {
++      current_[source] = {stamp, index};
++      ++counts_.made;
++    }
++    return index;
++  }
++
++  // The scan ends: the previous scan's textures nobody took are freed (their destructors run
++  // here). What this scan kept, decoded and freed.
++  Counts End() {
++    for (const auto& texture : old_textures_)
++      if (texture) ++counts_.freed;
++    old_textures_.clear();
++    old_arts_.clear();
++    previous_.clear();
++    const Counts counts = counts_;
++    counts_ = {};
++    return counts;
++  }
++
++  // Forgets everything (the drawer that made the textures is going or changed). The textures
++  // themselves are the caller's to free.
++  void Clear() {
++    old_textures_.clear();
++    old_arts_.clear();
++    previous_.clear();
++    current_.clear();
++    counts_ = {};
++  }
++
++  // How many sources this scan's textures came from.
++  size_t Known() const { return current_.size(); }
++
++ private:
++  struct Entry {
++    Stamp stamp;
++    int index = -1;
++  };
++  std::map<std::string, Entry> previous_, current_;
++  Textures old_textures_;
++  Arts old_arts_;
++  Counts counts_;
++};
++
++}  // namespace xbox360ps5::cover_cache
+diff --git a/include/xbox360ps5/cover_shrink.hpp b/include/xbox360ps5/cover_shrink.hpp
+new file mode 100644
+index 0000000..00525e1
+--- /dev/null
++++ b/include/xbox360ps5/cover_shrink.hpp
+@@ -0,0 +1,177 @@
++// SPDX-License-Identifier: MIT
++// Fix 231: a cover sent from the web settings page (fix 212's Upload tab) is stored at most
++// 1024 pixels on its longer side. A phone photo (4032 x 3024, 1.6 MB) took the launcher 72 ms to
++// decode at every scan, and the launcher shows a front at 336 pixels at most (512 after its own
++// halving), so the full picture was never needed. A bigger picture is scaled down keeping its
++// aspect (an area average), then stored as a JPEG at quality 90, or as a PNG when it is a PNG
++// with transparent pixels. A picture already within 1024 pixels is kept byte for byte.
++// The file keeps its name (covers.cpp's CoverFile, <TITLE ID>.jpg): the launcher's decoder
++// reads PNG and JPEG by their contents. The new picture goes to a hidden part file first and
++// is renamed over the upload, so the launcher never reads half a picture.
++// Uses stb_image and stb_image_write: the translation unit defines their implementations
++// (STB_IMAGE_IMPLEMENTATION, STB_IMAGE_WRITE_IMPLEMENTATION, static) before including this.
++// tools/check-cover-cache.cpp builds and runs it directly.
++#pragma once
++// (stb's implementation part has no include guard: a second include with the define still set
++// would compile it twice, so the headers are only included here when the unit has not yet.)
++#ifndef STBI_INCLUDE_STB_IMAGE_H
++#include "third_party/stb/stb_image.h"
++#endif
++#ifndef INCLUDE_STB_IMAGE_WRITE_H
++#include "third_party/stb/stb_image_write.h"
++#endif
++#include "xbox360ps5/cover_cache.hpp"
++
++#include <cstdint>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <iterator>
++#include <string>
++#include <system_error>
++#include <vector>
++
++namespace xbox360ps5::cover_shrink {
++namespace fs = std::filesystem;
++
++inline constexpr uint32_t kLongestSide = cover_cache::kStoredLongestSide;
++inline constexpr int kJpegQuality = 90;
++
++struct Size {
++  uint32_t width = 0, height = 0;
++};
++
++// The size a cover is stored at: the same when its longer side is at most `longest`, else
++// scaled so that side is `longest`, keeping the aspect (rounded; each side at least 1).
++inline Size Fit(uint32_t width, uint32_t height, uint32_t longest = kLongestSide) {
++  if (width <= longest && height <= longest) return {width, height};
++  if (width >= height) {
++    const uint32_t h = uint32_t((uint64_t(height) * longest + width / 2) / width);
++    return {longest, h ? h : 1};
++  }
++  const uint32_t w = uint32_t((uint64_t(width) * longest + height / 2) / height);
++  return {w ? w : 1, longest};
++}
++
++// An RGBA picture scaled down to `to` by averaging the source pixels under each new one.
++inline std::vector<uint8_t> Downscale(const uint8_t* rgba, Size from, Size to) {
++  std::vector<uint8_t> out(size_t(to.width) * to.height * 4);
++  for (uint32_t y = 0; y < to.height; ++y) {
++    const uint32_t y0 = uint32_t(uint64_t(y) * from.height / to.height);
++    uint32_t y1 = uint32_t(uint64_t(y + 1) * from.height / to.height);
++    if (y1 <= y0) y1 = y0 + 1;
++    for (uint32_t x = 0; x < to.width; ++x) {
++      const uint32_t x0 = uint32_t(uint64_t(x) * from.width / to.width);
++      uint32_t x1 = uint32_t(uint64_t(x + 1) * from.width / to.width);
++      if (x1 <= x0) x1 = x0 + 1;
++      uint64_t sum[4] = {0, 0, 0, 0};
++      for (uint32_t sy = y0; sy < y1; ++sy) {
++        const uint8_t* row = rgba + (size_t(sy) * from.width + x0) * 4;
++        for (uint32_t sx = x0; sx < x1; ++sx, row += 4)
++          for (int c = 0; c < 4; ++c) sum[c] += row[c];
++      }
++      const uint64_t count = uint64_t(y1 - y0) * (x1 - x0);
++      uint8_t* to_pixel = out.data() + (size_t(y) * to.width + x) * 4;
++      for (int c = 0; c < 4; ++c) to_pixel[c] = uint8_t((sum[c] + count / 2) / count);
++    }
++  }
++  return out;
++}
++
++inline bool IsPng(const std::string& bytes) {
++  static const unsigned char kPng[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
++  return bytes.size() >= 8 && std::memcmp(bytes.data(), kPng, 8) == 0;
++}
++
++// Whether any pixel of an RGBA picture is not fully opaque.
++inline bool HasAlpha(const uint8_t* rgba, size_t pixels) {
++  for (size_t n = 0; n < pixels; ++n)
++    if (rgba[n * 4 + 3] != 255) return true;
++  return false;
++}
++
++enum class Result {
++  kKept,        // within kLongestSide already: left as it is
++  kShrunk,      // stored smaller
++  kUnreadable,  // the decoder cannot read it: left as it is (the launcher cannot show it either)
++  kFailed,      // the smaller picture could not be made or written: left as it is
++};
++
++namespace detail {
++inline void Append(void* context, void* data, int size) {
++  if (size > 0) static_cast<std::string*>(context)->append(static_cast<const char*>(data), size_t(size));
++}
++}  // namespace detail
++
++// The picture as it is stored: `out` gets the smaller picture when the result is kShrunk.
++// `from` and `to` (optional) get the sizes.
++inline Result Shrink(const std::string& bytes, std::string* out, Size* from = nullptr, Size* to = nullptr,
++                     uint32_t longest = kLongestSide) {
++  int width = 0, height = 0, channels = 0;
++  if (bytes.empty() || bytes.size() > size_t(INT32_MAX)) return Result::kUnreadable;
++  const auto* data = reinterpret_cast<const stbi_uc*>(bytes.data());
++  if (!stbi_info_from_memory(data, int(bytes.size()), &width, &height, &channels) || width <= 0 || height <= 0)
++    return Result::kUnreadable;
++  const Size source{uint32_t(width), uint32_t(height)};
++  const Size target = Fit(source.width, source.height, longest);
++  if (from) *from = source;
++  if (to) *to = target;
++  if (target.width == source.width && target.height == source.height) return Result::kKept;
++  stbi_uc* pixels = stbi_load_from_memory(data, int(bytes.size()), &width, &height, &channels, 4);
++  if (!pixels) return Result::kUnreadable;
++  std::vector<uint8_t> small = Downscale(pixels, source, target);
++  const bool alpha = IsPng(bytes) && HasAlpha(pixels, size_t(source.width) * source.height);
++  stbi_image_free(pixels);
++  std::string encoded;
++  int ok = 0;
++  if (alpha) {
++    ok = stbi_write_png_to_func(detail::Append, &encoded, int(target.width), int(target.height), 4, small.data(),
++                                int(target.width * 4));
++  } else {
++    std::vector<uint8_t> rgb(size_t(target.width) * target.height * 3);
++    for (size_t n = 0, pixels_count = size_t(target.width) * target.height; n < pixels_count; ++n)
++      std::memcpy(&rgb[n * 3], &small[n * 4], 3);
++    ok = stbi_write_jpg_to_func(detail::Append, &encoded, int(target.width), int(target.height), 3, rgb.data(),
++                                kJpegQuality);
++  }
++  if (!ok || encoded.empty()) return Result::kFailed;
++  if (out) *out = std::move(encoded);
++  return Result::kShrunk;
++}
++
++// The stored cover `file` made smaller in place when it is too big (see Shrink): written to a
++// hidden ".<name>.upload.part" beside it (web_upload.hpp's part name: a part left by a crash is
++// removed before the next upload) and renamed over it; on a failure the part is removed and the
++// file stays as it was.
++inline Result ShrinkFile(const fs::path& file, Size* from = nullptr, Size* to = nullptr) {
++  std::string bytes;
++  {
++    std::ifstream in(file, std::ios::binary);
++    if (!in) return Result::kUnreadable;
++    bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
++  }
++  std::string small;
++  const Result result = Shrink(bytes, &small, from, to);
++  if (result != Result::kShrunk) return result;
++  const fs::path part = file.parent_path() / ("." + file.filename().string() + ".upload.part");
++  std::error_code ec;
++  {
++    std::ofstream out(part, std::ios::binary | std::ios::trunc);
++    out.write(small.data(), std::streamsize(small.size()));
++    out.flush();
++    if (!out) {
++      out.close();
++      fs::remove(part, ec);
++      return Result::kFailed;
++    }
++  }
++  fs::rename(part, file, ec);
++  if (ec) {
++    std::error_code ignored;
++    fs::remove(part, ignored);
++    return Result::kFailed;
++  }
++  return Result::kShrunk;
++}
++
++}  // namespace xbox360ps5::cover_shrink
+diff --git a/include/xbox360ps5/launcher.hpp b/include/xbox360ps5/launcher.hpp
+index c314752..ca42018 100644
+--- a/include/xbox360ps5/launcher.hpp
++++ b/include/xbox360ps5/launcher.hpp
+@@ -5,6 +5,7 @@
+ #pragma once
+ #include "third_party/imgui/imgui.h"
+ #include "xbox360ps5/covers.hpp"
++#include "xbox360ps5/cover_cache.hpp"  // fix 231
+ #include "xbox360ps5/dlc_install.hpp"
+ #include "xbox360ps5/game_paths.hpp"
+ #include "xbox360ps5/game_patches.hpp"
+@@ -245,8 +246,12 @@ class Launcher {
+   // Loads the launcher's fonts into the atlas before its texture is made.
+   static Fonts LoadFonts(ImGuiIO& io);
+   Launcher(Fonts fonts, Settings& settings) : fonts_(fonts), settings_(settings) {}
+-  // The drawer makes the cover textures; they must be released before it goes.
+-  void SetDrawer(xe::ui::ImmediateDrawer* drawer) { drawer_ = drawer; if (!drawer) textures_.clear(); }
++  // The drawer makes the cover textures; they must be released before it goes (fix 231: and
++  // before another drawer comes, so a rescan never keeps a texture of another drawer).
++  void SetDrawer(xe::ui::ImmediateDrawer* drawer) {
++    if (!drawer || drawer != drawer_) { cover_cache_.Clear(); textures_.clear(); arts_.clear(); }
++    drawer_ = drawer;
++  }
+   void Scan();
+   // Every game found, ordered by path (a stable order for unattended runs).
+   std::vector<std::filesystem::path> GamePaths() const;
+@@ -349,11 +354,17 @@ class Launcher {
+   void DrawFolders(Canvas& c);
+   void RefreshFolders();
+   int LoadCover(const std::vector<uint8_t>& bytes);
++  // Fix 231: a cover from a file, or from a picture read out of a package (`source` names the
++  // package), the previous scan's texture when it is unchanged (cover_cache.hpp).
++  int CoverFromFile(const std::filesystem::path& file, std::vector<uint8_t>& bytes);
++  int CoverFromBytes(const std::string& source, const std::vector<uint8_t>& bytes);
++  int64_t cover_decode_ms_ = 0;  // Fix 231: this scan's time spent decoding covers.
+   Fonts fonts_;
+   Settings& settings_;
+   xe::ui::ImmediateDrawer* drawer_ = nullptr;
+   std::vector<std::unique_ptr<xe::ui::ImmediateTexture>> textures_;
+   std::vector<CoverArt> arts_;        // Front and spine of each texture.
++  cover_cache::Cache<xe::ui::ImmediateTexture, CoverArt> cover_cache_;  // Fix 231: kept across a rescan.
+   std::vector<int> view_;             // The games the current filter shows (fix 112: -1 - n is group n).
+   int filter_ = 0;
+   std::vector<GameEntry> games_;      // Recently played first, then by name.
+diff --git a/platform/ps5/web_settings.cpp b/platform/ps5/web_settings.cpp
+index 67ea7bd..5f8314c 100644
+--- a/platform/ps5/web_settings.cpp
++++ b/platform/ps5/web_settings.cpp
+@@ -13,6 +13,15 @@
+ #include "xbox360ps5/i18n.hpp"  // fix 147c: the page's texts
+ #include "xbox360ps5/user_storage.hpp"  // fix 212: the covers folder
+ #include "xbox360ps5/web_upload.hpp"  // fix 212
++// Fix 231: a cover sent from the page is stored at most 1024 pixels on its longer side
++// (cover_shrink.hpp), with this file's own copy of the picture decoder and encoder.
++#define STB_IMAGE_STATIC
++#define STB_IMAGE_IMPLEMENTATION
++#include "third_party/stb/stb_image.h"
++#define STB_IMAGE_WRITE_STATIC
++#define STB_IMAGE_WRITE_IMPLEMENTATION
++#include "third_party/stb/stb_image_write.h"
++#include "xbox360ps5/cover_shrink.hpp"  // fix 231
+ #include <algorithm>
+ #include <arpa/inet.h>
+ #include <atomic>
+@@ -465,7 +474,18 @@ void ReceiveUpload(int client, const std::string& request, size_t head_end, cons
+          "application/json", std::string("{\"error\":\"") + code + "\"}");
+     return;
+   }
+-  Send(client, "200 OK", "application/json", "{\"ok\":true,\"bytes\":" + std::to_string(written) + "}");
++  // Fix 231: a big cover is stored smaller (at most 1024 pixels on its longer side); one the
++  // decoder cannot read, or that cannot be rewritten, stays as it was sent.
++  bool shrunk = false;
++  if (kind == web_upload::Kind::kCover) {
++    try {
++      shrunk = cover_shrink::ShrinkFile(dest) == cover_shrink::Result::kShrunk;
++    } catch (...) {
++      // Out of memory: the cover stays as it was sent.
++    }
++  }
++  Send(client, "200 OK", "application/json",
++       "{\"ok\":true,\"bytes\":" + std::to_string(written) + (shrunk ? ",\"shrunk\":true}" : "}"));
+ }
+ // Fix 147c: the page that takes the Harmonix music keys (harmonix_keys.hpp). Only keys whose
+ // SHA-256 matches a built-in fingerprint are kept; the texts come translated in __KEYS_BOOT__.
+diff --git a/src/launcher.cpp b/src/launcher.cpp
+index 89de5ac..3b09e5a 100644
+--- a/src/launcher.cpp
++++ b/src/launcher.cpp
+@@ -1218,6 +1218,36 @@ int Launcher::LoadCover(const std::vector<uint8_t>& bytes) {
+   return int(textures_.size()) - 1;
+ }
+ 
++// Fix 231: a cover from a file: the previous scan's texture when the file's size and last write
++// time are the same, else decoded (and timed). -1 when the file is missing, empty or no picture.
++int Launcher::CoverFromFile(const fs::path& file, std::vector<uint8_t>& bytes) {
++  if (!drawer_) return -1;
++  cover_cache::Stamp stamp;
++  if (!cover_cache::StampOf(file, &stamp)) return -1;
++  return cover_cache_.Get(file.string(), stamp, textures_, arts_, [&]() -> int {
++    if (!ReadFile(file, bytes)) return -1;
++    const auto start = std::chrono::steady_clock::now();
++    const int made = LoadCover(bytes);
++    cover_decode_ms_ += std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
++    int width = 0, height = 0, channels = 0;
++    if (made >= 0 && stbi_info_from_memory(bytes.data(), int(bytes.size()), &width, &height, &channels) &&
++        (width > int(cover_cache::kStoredLongestSide) || height > int(cover_cache::kStoredLongestSide)))
++      XELOGW("LAUNCHER cover {} is {}x{} pixels (one sent from the web page now is stored at most {} pixels)",
++             file.string(), width, height, cover_cache::kStoredLongestSide);
++    return made;
++  });
++}
++// Fix 231: a picture read out of a package (its thumbnail), kept while its bytes are the same.
++int Launcher::CoverFromBytes(const std::string& source, const std::vector<uint8_t>& bytes) {
++  if (!drawer_ || bytes.empty()) return -1;
++  return cover_cache_.Get(source, cover_cache::StampOfBytes(bytes.data(), bytes.size()), textures_, arts_, [&]() -> int {
++    const auto start = std::chrono::steady_clock::now();
++    const int made = LoadCover(bytes);
++    cover_decode_ms_ += std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
++    return made;
++  });
++}
++
+ uint64_t LibrarySignature(const std::vector<std::string>& roots) {
+   uint64_t hash = 1469598103934665603ull;
+   const auto mix = [&hash](const std::string& text, uint64_t number) {
+@@ -1370,8 +1400,10 @@ void Launcher::Scan() {
+   const std::string keep = Kept();  // fix 112: a selected group is kept too
+   view_.clear();
+   games_.clear();
+-  textures_.clear();
+-  arts_.clear();
++  // Fix 231: the covers of the previous scan wait in the cache: an unchanged file's is taken
++  // over instead of decoded again, the others are freed when the scan ends.
++  cover_cache_.Begin(textures_, arts_);
++  cover_decode_ms_ = 0;
+   std::set<std::string> seen_games, seen_roots;
+   std::set<std::string> titled;  // fix 89: the games named by their first launch
+   std::map<std::string, std::string> game_roots;  // fix 112: each game's path, the game folder it was found in
+@@ -1411,25 +1443,27 @@ void Launcher::Scan() {
+     }
+     // Cover: a picture the user put beside the game, a downloaded one, the
+     // game's cached icon, or the thumbnail inside a package.
++    // Fix 231: each one through CoverFromFile, which takes over the previous scan's texture
++    // when the file is unchanged; the order is the same.
+     std::vector<uint8_t> bytes;
+     const fs::path beside = game.kind == "XEX" ? game.path.parent_path() / "cover" : fs::path(game.path).replace_extension();
+     for (const char* extension : {".png", ".jpg", ".jpeg"}) {
+       if (game.cover >= 0) break;
+-      if (ReadFile(beside.string() + extension, bytes)) game.cover = LoadCover(bytes);
++      game.cover = CoverFromFile(beside.string() + extension, bytes);
+     }
+     if (grouped && game.cover < 0) {
+       const fs::path parent_cover = fs::path(game.folder) / "cover";
+       for (const char* extension : {".png", ".jpg", ".jpeg"}) {
+         if (game.cover >= 0) break;
+-        if (ReadFile(parent_cover.string() + extension, bytes)) game.cover = LoadCover(bytes);
++        game.cover = CoverFromFile(parent_cover.string() + extension, bytes);
+       }
+     }
+     // Downloaded by the title, or sent from a computer (tools/console.py covers).
+-    if (game.cover < 0 && !game.title_id.empty() && ReadFile(CoverFile(game.title_id), bytes)) game.cover = LoadCover(bytes);
+-    if (game.cover < 0 && !game.title_id.empty() && ReadFile("/app0/assets/covers/" + game.title_id + ".jpg", bytes))
+-      game.cover = LoadCover(bytes);
+-    if (game.cover < 0 && ReadFile(cache.string() + ".png", bytes)) game.cover = LoadCover(bytes);
+-    if (game.cover < 0) game.cover = LoadCover(embedded_cover);
++    if (game.cover < 0 && !game.title_id.empty()) game.cover = CoverFromFile(CoverFile(game.title_id), bytes);
++    if (game.cover < 0 && !game.title_id.empty())
++      game.cover = CoverFromFile("/app0/assets/covers/" + game.title_id + ".jpg", bytes);
++    if (game.cover < 0) game.cover = CoverFromFile(cache.string() + ".png", bytes);
++    if (game.cover < 0) game.cover = CoverFromBytes("package:" + identity, embedded_cover);
+     games_.push_back(std::move(game));
+   };
+   const std::function<void(const fs::path&, int, const fs::path&)> scan =
+@@ -1729,6 +1763,11 @@ void Launcher::Scan() {
+     g_group = library_groups::StillThere(g_groups, g_group);
+     if (!g_groups.groups.empty()) XELOGW("LAUNCHER {} groups from the game folders' own folders", g_groups.groups.size());
+   }
++  // Fix 231: the previous scan's covers nobody took are freed here (the drawer keeps one a
++  // submitted frame still uses until that frame is done).
++  const auto cover_counts = cover_cache_.End();
++  XELOGW("LAUNCHER covers: {} kept from the last scan, {} decoded in {} ms, {} freed", cover_counts.kept, cover_counts.made,
++         cover_decode_ms_, cover_counts.freed);
+   ApplyFilter();
+   if (const int kept = FindKept(view_, games_, keep); kept >= 0) selected_ = kept;
+   scroll_ = float(selected_);
