@@ -240,6 +240,7 @@ checks=(
   check-camera-figure.cpp          # fix 185
   check-elevate-probe.cpp          # fix 186
   check-unlimited-write.cpp        # fix 186
+  check-root-elevate-retry.cpp     # fix 210
   check-hp-voice-skip.cpp          # fix 187 (assets/patches)
   check-title-memory-stats.cpp     # fix 188
   check-focus-gate.cpp             # fix 190
@@ -468,6 +469,7 @@ declare -A fix_of=(
   [check-camera-figure.cpp]=185
   [check-elevate-probe.cpp]=186
   [check-unlimited-write.cpp]=186
+  [check-root-elevate-retry.cpp]=210
   [check-title-memory-stats.cpp]=188
   [check-focus-gate.cpp]=190
   [check-xna-usermode.cpp]=191
