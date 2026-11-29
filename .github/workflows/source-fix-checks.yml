@@ -278,6 +278,7 @@ on:
       - 'tools/check-vulkan-tess-control-points.cpp'
       - 'tools/check-kernel-upstream-small.cpp'
       - 'tools/check-xam-net-upstream-small.cpp'
+      - 'tools/check-fps-resolution.cpp'
       - 'assets/patches/**'
       - 'tools/check-nui-device-status.cpp'
       - 'tools/check-kernel-timer.cpp'

@@ -454,6 +454,7 @@ Or\sa\sburned\sdisc\sin\sthe\sUSB\sDVD\sdrive\s(a\sburned\sgame,\sor\sa\sDVD\swi
 Original\sXbox\s360\sdisc\sin\sthe\sdrive:\sa\sregular\sdrive\scannot\sread\sthe\sgame.\sUse\sa\sburned\sdisc. = Original\sXbox\s360\sdisc\sin\sthe\sdrive:\sa\sregular\sdrive\scannot\sread\sthe\sgame.\sUse\sa\sburned\sdisc.
 Original\sdashboard = Original\sdashboard
 Other\scharacters = Other\scharacters
+Output = Output
 Overscan\scrop = Overscan\scrop
 Package\scopy\sfailed. = Package\scopy\sfailed.
 Patches = Patches
@@ -511,6 +512,7 @@ Remove\sDLC? = Remove\sDLC?
 Remove\sfrom\sfavorites = Remove\sfrom\sfavorites
 Remove\sprofile = Remove\sprofile
 Removing\sa\slocation\sdoes\snot\sdelete\sgames.\sLogs:\s/download0/xbox360ps5/LOGS = Removing\sa\slocation\sdoes\snot\sdelete\sgames.\sLogs:\s/download0/xbox360ps5/LOGS
+Render = Render
 Renderer = Renderer
 Renderer\sand\saccuracy = Renderer\sand\saccuracy
 Rendering = Rendering

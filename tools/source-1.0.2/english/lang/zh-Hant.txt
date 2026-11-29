@@ -452,6 +452,7 @@ Or\sa\sburned\sdisc\sin\sthe\sUSB\sDVD\sdrive\s(a\sburned\sgame,\sor\sa\sDVD\swi
 Original\sXbox\s360\sdisc\sin\sthe\sdrive:\sa\sregular\sdrive\scannot\sread\sthe\sgame.\sUse\sa\sburned\sdisc. = 光碟機中是\sXbox\s360\s原版光碟：一般光碟機無法讀取遊戲。請使用燒錄光碟。
 Original\sdashboard = 原版儀表板
 Other\scharacters = 其他字元
+Output = 輸出
 Overscan\scrop = 過掃描裁切
 Package\scopy\sfailed. = 複製包失敗。
 Patches = 修補程式
@@ -509,6 +510,7 @@ Remove\sDLC? = 移除\sDLC？
 Remove\sfrom\sfavorites = 從最愛移除
 Remove\sprofile = 移除玩家設定檔
 Removing\sa\slocation\sdoes\snot\sdelete\sgames.\sLogs:\s/download0/xbox360ps5/LOGS = 移除位置不會刪除遊戲。記錄：/download0/xbox360ps5/LOGS
+Render = 渲染
 Renderer = 渲染器
 Renderer\sand\saccuracy = 渲染器與準確度
 Rendering = 渲染

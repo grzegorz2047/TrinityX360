@@ -452,6 +452,7 @@ Or\sa\sburned\sdisc\sin\sthe\sUSB\sDVD\sdrive\s(a\sburned\sgame,\sor\sa\sDVD\swi
 Original\sXbox\s360\sdisc\sin\sthe\sdrive:\sa\sregular\sdrive\scannot\sread\sthe\sgame.\sUse\sa\sburned\sdisc. = Originele\sXbox\s360-disc\sin\sde\sspeler:\seen\sgewone\sspeler\skan\sde\sgame\sniet\slezen.\sGebruik\seen\sgebrande\sdisc.
 Original\sdashboard = Origineel\sdashboard
 Other\scharacters = Andere\stekens
+Output = Uitvoer
 Overscan\scrop = Overscan\sbijsnijden
 Package\scopy\sfailed. = Pakket\skopiëren\smislukt.
 Patches = Patches
@@ -509,6 +510,7 @@ Remove\sDLC? = DLC\sverwijderen?
 Remove\sfrom\sfavorites = Verwijderen\suit\sfavorieten
 Remove\sprofile = Profiel\sverwijderen
 Removing\sa\slocation\sdoes\snot\sdelete\sgames.\sLogs:\s/download0/xbox360ps5/LOGS = Een\slocatie\sverwijderen\swist\sgeen\sgames.\sLogs:\s/download0/xbox360ps5/LOGS
+Render = Rendering
 Renderer = Renderer
 Renderer\sand\saccuracy = Renderer\sen\snauwkeurigheid
 Rendering = Weergave

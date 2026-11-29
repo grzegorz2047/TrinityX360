@@ -452,6 +452,7 @@ Or\sa\sburned\sdisc\sin\sthe\sUSB\sDVD\sdrive\s(a\sburned\sgame,\sor\sa\sDVD\swi
 Original\sXbox\s360\sdisc\sin\sthe\sdrive:\sa\sregular\sdrive\scannot\sread\sthe\sgame.\sUse\sa\sburned\sdisc. = ドライブに\sXbox\s360\sのオリジナルディスク:\s通常のドライブではゲームを読めません。焼いたディスクを使ってください。
 Original\sdashboard = 元のダッシュボード
 Other\scharacters = その他の文字
+Output = 出力
 Overscan\scrop = オーバースキャン切り取り
 Package\scopy\sfailed. = パッケージのコピーに失敗しました。
 Patches = パッチ
@@ -509,6 +510,7 @@ Remove\sDLC? = DLC\sを削除しますか？
 Remove\sfrom\sfavorites = お気に入りから削除
 Remove\sprofile = プロファイルを削除
 Removing\sa\slocation\sdoes\snot\sdelete\sgames.\sLogs:\s/download0/xbox360ps5/LOGS = 場所を削除してもゲームは消えません。ログ：/download0/xbox360ps5/LOGS
+Render = 描画
 Renderer = レンダラー
 Renderer\sand\saccuracy = レンダラーと正確さ
 Rendering = 描画

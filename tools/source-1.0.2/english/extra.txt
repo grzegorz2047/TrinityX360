@@ -491,6 +491,10 @@ Medium = Médio
 Scales by a whole number with crisp pixels and black borders. = Escala por um número inteiro com pixels nítidos e bordas pretas.
 Adds horizontal CRT scanlines over the game after scaling. = Adiciona linhas CRT horizontais sobre o jogo após a escala.
 Integer scaling and scanlines work with the Vulkan renderer only. = Escala inteira e linhas de varredura funcionam apenas com o renderizador Vulkan.
+
+# Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
+Render = Renderização
+Output = Saída
 [added pt]
 Console storage = Armazenamento da consola
 Internal storage = Armazenamento interno
@@ -793,6 +797,10 @@ Medium = Médio
 Scales by a whole number with crisp pixels and black borders. = Escala por um número inteiro com píxeis nítidos e margens pretas.
 Adds horizontal CRT scanlines over the game after scaling. = Adiciona linhas CRT horizontais sobre o jogo após a escala.
 Integer scaling and scanlines work with the Vulkan renderer only. = Escala inteira e linhas de varrimento funcionam apenas com o renderizador Vulkan.
+
+# Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
+Render = Renderização
+Output = Saída
 [added es]
 Console storage = Almacenamiento de la consola
 Internal storage = Almacenamiento interno
@@ -1095,6 +1103,10 @@ Medium = Medio
 Scales by a whole number with crisp pixels and black borders. = Escala por un número entero con píxeles nítidos y bordes negros.
 Adds horizontal CRT scanlines over the game after scaling. = Añade líneas CRT horizontales sobre el juego tras el escalado.
 Integer scaling and scanlines work with the Vulkan renderer only. = El escalado entero y las líneas de escaneo solo funcionan con el renderizador Vulkan.
+
+# Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
+Render = Renderizado
+Output = Salida
 [added es-419]
 Console storage = Almacenamiento de la consola
 Internal storage = Almacenamiento interno
@@ -1397,6 +1409,10 @@ Medium = Medio
 Scales by a whole number with crisp pixels and black borders. = Escala por un número entero con píxeles nítidos y bordes negros.
 Adds horizontal CRT scanlines over the game after scaling. = Agrega líneas CRT horizontales sobre el juego después del escalado.
 Integer scaling and scanlines work with the Vulkan renderer only. = El escalado entero y las líneas de escaneo solo funcionan con el renderizador Vulkan.
+
+# Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
+Render = Renderizado
+Output = Salida
 [added de]
 Console storage = Konsolenspeicher
 Internal storage = Interner Speicher
@@ -1699,6 +1715,10 @@ Medium = Mittel
 Scales by a whole number with crisp pixels and black borders. = Skaliert ganzzahlig mit scharfen Pixeln und schwarzen Rändern.
 Adds horizontal CRT scanlines over the game after scaling. = Fügt nach der Skalierung horizontale CRT-Scanlines über das Spiel hinzu.
 Integer scaling and scanlines work with the Vulkan renderer only. = Ganzzahlige Skalierung und Scanlines funktionieren nur mit dem Vulkan-Renderer.
+
+# Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
+Render = Rendering
+Output = Ausgabe
 [added fr]
 Console storage = Stockage de la console
 Internal storage = Stockage interne
@@ -2001,6 +2021,10 @@ Medium = Moyen
 Scales by a whole number with crisp pixels and black borders. = Met à l'échelle par un entier avec des pixels nets et des bordures noires.
 Adds horizontal CRT scanlines over the game after scaling. = Ajoute des lignes CRT horizontales sur le jeu après la mise à l'échelle.
 Integer scaling and scanlines work with the Vulkan renderer only. = La mise à l'échelle entière et les lignes de balayage fonctionnent uniquement avec le moteur de rendu Vulkan.
+
+# Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
+Render = Rendu
+Output = Sortie
 [added it]
 Console storage = Memoria della console
 Internal storage = Memoria interna
@@ -2303,6 +2327,10 @@ Medium = Medio
 Scales by a whole number with crisp pixels and black borders. = Scala di un numero intero con pixel nitidi e bordi neri.
 Adds horizontal CRT scanlines over the game after scaling. = Aggiunge linee CRT orizzontali sul gioco dopo la scalatura.
 Integer scaling and scanlines work with the Vulkan renderer only. = La scalatura intera e le linee di scansione funzionano solo con il renderer Vulkan.
+
+# Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
+Render = Rendering
+Output = Uscita
 [added ja]
 Console storage = 本体ストレージ
 Internal storage = 内部ストレージ
@@ -2605,6 +2633,10 @@ Medium = 中
 Scales by a whole number with crisp pixels and black borders. = 整数倍で拡大し、くっきりしたピクセルと黒枠で表示します。
 Adds horizontal CRT scanlines over the game after scaling. = 拡大後のゲーム映像に横方向の CRT スキャンラインを重ねます。
 Integer scaling and scanlines work with the Vulkan renderer only. = 整数スケーリングとスキャンラインは Vulkan レンダラーでのみ動作します。
+
+# Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
+Render = 描画
+Output = 出力
 [added ko]
 Console storage = 본체 저장 공간
 Internal storage = 내부 저장 공간
@@ -2907,6 +2939,10 @@ Medium = 중간
 Scales by a whole number with crisp pixels and black borders. = 선명한 픽셀과 검은 테두리로 정수 배율 확대합니다.
 Adds horizontal CRT scanlines over the game after scaling. = 확대 후 게임 화면 위에 가로 CRT 스캔라인을 추가합니다.
 Integer scaling and scanlines work with the Vulkan renderer only. = 정수 스케일링과 스캔라인은 Vulkan 렌더러에서만 작동합니다.
+
+# Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
+Render = 렌더링
+Output = 출력
 [added nl]
 Console storage = Consoleopslag
 Internal storage = Interne opslag
@@ -3209,6 +3245,10 @@ Medium = Gemiddeld
 Scales by a whole number with crisp pixels and black borders. = Schaalt met een geheel getal met scherpe pixels en zwarte randen.
 Adds horizontal CRT scanlines over the game after scaling. = Voegt na het schalen horizontale CRT-scanlines over het spel toe.
 Integer scaling and scanlines work with the Vulkan renderer only. = Gehele schaling en scanlines werken alleen met de Vulkan-renderer.
+
+# Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
+Render = Rendering
+Output = Uitvoer
 [added pl]
 Console storage = Pamięć konsoli
 Internal storage = Pamięć wewnętrzna
@@ -3511,6 +3551,10 @@ Medium = Średnie
 Scales by a whole number with crisp pixels and black borders. = Skaluje całkowitokrotnie z ostrymi pikselami i czarnymi ramkami.
 Adds horizontal CRT scanlines over the game after scaling. = Dodaje poziome linie CRT na obrazie gry po skalowaniu.
 Integer scaling and scanlines work with the Vulkan renderer only. = Skalowanie całkowite i linie skanowania działają tylko z rendererem Vulkan.
+
+# Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
+Render = Renderowanie
+Output = Wyjście
 [added ru]
 Console storage = Память консоли
 Internal storage = Внутренняя память
@@ -3813,6 +3857,10 @@ Medium = Средние
 Scales by a whole number with crisp pixels and black borders. = Масштабирует в целое число раз с чёткими пикселями и чёрными полями.
 Adds horizontal CRT scanlines over the game after scaling. = Добавляет горизонтальные линии ЭЛТ поверх игры после масштабирования.
 Integer scaling and scanlines work with the Vulkan renderer only. = Целочисленное масштабирование и линии развёртки работают только с рендерером Vulkan.
+
+# Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
+Render = Отрисовка
+Output = Вывод
 [added tr]
 Console storage = Konsol depolama alanı
 Internal storage = Dahili depolama
@@ -4115,6 +4163,10 @@ Medium = Orta
 Scales by a whole number with crisp pixels and black borders. = Keskin pikseller ve siyah kenarlıklarla tam katında ölçekler.
 Adds horizontal CRT scanlines over the game after scaling. = Ölçeklemeden sonra oyunun üzerine yatay CRT tarama çizgileri ekler.
 Integer scaling and scanlines work with the Vulkan renderer only. = Tam sayı ölçekleme ve tarama çizgileri yalnızca Vulkan işleyicisi ile çalışır.
+
+# Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
+Render = Görüntü işleme
+Output = Çıkış
 [added zh-Hans]
 Console storage = 主机存储空间
 Internal storage = 内部存储空间
@@ -4417,6 +4469,10 @@ Medium = 中等
 Scales by a whole number with crisp pixels and black borders. = 按整数倍缩放，像素锐利并带黑边。
 Adds horizontal CRT scanlines over the game after scaling. = 缩放后在游戏画面上叠加水平 CRT 扫描线。
 Integer scaling and scanlines work with the Vulkan renderer only. = 整数缩放和扫描线仅在 Vulkan 渲染器下有效。
+
+# Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
+Render = 渲染
+Output = 输出
 [added zh-Hant]
 Console storage = 主機儲存空間
 Internal storage = 內部儲存空間
@@ -4718,3 +4774,7 @@ Disc images and extracted folders are checked; GOD packages are not. = 只檢查
 Open a game with Cross and press Square on its Play tab to add it. = 用叉鍵開啟遊戲，在「開始遊戲」分頁按方塊鍵即可加入。
 The favorites list is full. = 收藏清單已滿。
 Favorites could not be read, so nothing was changed. = 無法讀取收藏，因此沒有做任何變更。
+
+# Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
+Render = 渲染
+Output = 輸出
