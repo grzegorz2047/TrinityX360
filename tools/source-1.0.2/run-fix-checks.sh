@@ -256,6 +256,13 @@ checks=(
   check-sims-async-preset.cpp      # fix 215
   check-auto-scale-gpu.cpp         # fix 217
   check-indirection-slot.cpp       # fix 219
+  check-pm4-event-write-cfl.cpp    # fix 220
+  check-longjmp-resolve-guards.cpp # fix 221
+  check-xna-context-and-xam-wait.cpp  # fix 222
+  check-jit-upstream-small.cpp     # fix 223
+  check-gpu-upstream-small.cpp     # fix 224
+  check-kernel-upstream-small.cpp  # fix 225
+  check-xam-net-upstream-small.cpp # fix 226
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -480,6 +487,13 @@ declare -A fix_of=(
   [check-sims-async-preset.cpp]=215
   [check-auto-scale-gpu.cpp]=217
   [check-indirection-slot.cpp]="191 219"
+  [check-pm4-event-write-cfl.cpp]="75 96 220"
+  [check-longjmp-resolve-guards.cpp]=221
+  [check-xna-context-and-xam-wait.cpp]="191 222"
+  [check-jit-upstream-small.cpp]=223
+  [check-gpu-upstream-small.cpp]=224
+  [check-kernel-upstream-small.cpp]=225
+  [check-xam-net-upstream-small.cpp]=226
 )
 skipped_fixes=$("$python" -I -c 'import json, sys, os
 report = json.load(open(sys.argv[1], encoding="utf-8"))
