@@ -45,10 +45,14 @@ up to 32 registers and lswi up to 8, so they wrote past the end of the builder o
 is its last member). The entries past the end now all go to one overflow slot (NextTraceDest()).
 Nothing reads the list, so no generated code changes.
 
-Regular games: code without these instructions compiles to the same machine code, except
-functions that used vslb with non-uniform constant counts (no longer clobbering xmm4); merged
-blocks are the same; srad/sraw differ only for the shift-out case; lswi/stswi used to emit no
-code at all.
+Regular games: this reaches every game's JIT output. srad and sraw are common instructions:
+each one now compiles to one more compare and one more OR (the CA term for the shift-out case),
+in every game; the result differs only when the shift count is 64 or more (32 or more for
+sraw) and the source has only the sign bit set. Functions that used vslb with non-uniform
+constant counts no longer clobber xmm4 (fewer instructions); merged blocks are the same, and
+the pass is linear instead of quadratic (compile time only); lswi/stswi used to emit no code at
+all; loads recorded as MMIO accesses without a byte swap (lwbrx) now return the reversed value,
+like the exception path. Code without any of these compiles to the same machine code as before.
 
 Host check: tools/check-jit-upstream-small.cpp.
 

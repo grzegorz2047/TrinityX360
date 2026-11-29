@@ -1,7 +1,8 @@
-Fix 224 (issues #91 and #73): two small primitive processor fixes ported from upstream.
+Fix 224 (issues #73 and #91, part 2): two small primitive processor fixes ported from upstream.
 
-1. Indexed tessellated triangle strips are drawn (issue #91, Halo: Reach 4D53085B: the characters'
-   faces were missing in the campaign cinematics).
+1. Indexed tessellated triangle strips are drawn (Halo: Reach 4D53085B: the characters' faces
+   were missing in the campaign cinematics; no issue of ours tracks this: our #91, noise at 2x,
+   is a different problem).
 
    What went wrong: the game draws the faces as indexed, discrete-tessellated triangle strips. The
    tessellation path turns strips and fans into triangle list host draws, but only auto-indexed
@@ -28,7 +29,8 @@ Fix 224 (issues #91 and #73): two small primitive processor fixes ported from up
    Copyright Xenia Developers. Ported onto our tree, which already had the auto-indexed strip
    conversion and GetTriangleStripListIndexCount.
 
-2. Converted index buffer pages are 2 MiB instead of 12 MiB (issue #73, memory).
+2. Converted index buffer pages are 2 MiB instead of 12 MiB (issue #73, memory; plausibly
+   also #91, Halo: Reach running out of graphics memory at 2x, not confirmed).
 
    What went wrong: kMinRequiredConvertedIndexBufferSize, the largest converted index allocation
    one draw can need, was written as sizeof(uint32_t) * (UINT16_MAX - 2) * 3 *

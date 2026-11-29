@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
-// Fix 224 (tools/source-1.0.2/fixes/224-gpu-upstream-small.patch, issues #91 and #73): two small
-// primitive processor fixes from upstream.
+// Fix 224 (tools/source-1.0.2/fixes/224-gpu-upstream-small.patch; part 2: issues #73 and #91):
+// two small primitive processor fixes from upstream.
 //  1. Xenia Canary 9c30b16e16: indexed, discrete-tessellated triangle strips (Halo: Reach 4D53085B,
-//     the characters' faces in the campaign cinematics, #91) had no case in the converted index
-//     buffer path, so PrimitiveProcessor::Process refused the draw (assert_unhandled_case, return
-//     false) and the faces were never drawn. They now go through TriangleStripToList like fans,
+//     the characters' faces in the campaign cinematics; no issue of ours) had no case in the
+//     converted index buffer path, so PrimitiveProcessor::Process refused the draw
+//     (assert_unhandled_case, return false) and the faces were never drawn. They now go through TriangleStripToList like fans,
 //     line loops and quad lists, with 16-bit and 32-bit indices and primitive reset ranges.
 //  2. Xenia Edge 4ad875acb: kMinRequiredConvertedIndexBufferSize was
 //     4 * (0xFFFF - 2) * 3 * +16 (12 MiB) instead of 4 * (0xFFFF - 2) * 3 + 16 (768 KiB), so the
@@ -317,7 +317,7 @@ void CheckAssembledTree() {
       getter_default == std::string::npos ? std::string() : cc.substr(getter, getter_default - getter);
   const size_t strip_case = getter_switch.find("case xenos::PrimitiveType::kTriangleStrip:");
   Expect(strip_case != std::string::npos,
-         "the converted index switch has a kTriangleStrip case (#91)");
+         "the converted index switch has a kTriangleStrip case (Halo: Reach faces)");
   Expect(strip_case != std::string::npos &&
              getter_switch.find("host_index_count_getter = GetTriangleStripListIndexCount;",
                                 strip_case) != std::string::npos,
