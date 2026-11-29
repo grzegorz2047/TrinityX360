@@ -496,14 +496,14 @@ diff --git a/src/launcher.cpp b/src/launcher.cpp
 diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
 --- a/src/canary_game_main.cpp
 +++ b/src/canary_game_main.cpp
-@@ -27,6 +27,7 @@ bool LauncherShelfFocused();  // launcher.cpp
+@@ -26,6 +26,7 @@ namespace xbox360ps5 {
+ bool LauncherShelfFocused();  // launcher.cpp
  void LauncherSetRunningGame(const std::string& path, const std::string& name);  // launcher.cpp
  }
- #include "xbox360ps5/bug_report.hpp"  // fix 93: logs for a bug report
 +#include "xbox360ps5/play_stats.hpp"  // fix 206: per-Title ID play time and last-played date
+ #include "xbox360ps5/bug_report.hpp"  // fix 93: logs for a bug report
  #include "xbox360ps5/exit_cache_timing.hpp"  // fix 173
  #include "xbox360ps5/leaving_notice.hpp"  // fix 93b: "Returning to the menu..."
- namespace xbox360ps5 {
 @@ -4208,6 +4209,13 @@ int main(int argc, char** argv) {
          float fps_sum = 0.0f, fps_low = 1e9f, swaps_sum = 0.0f;
          const auto game_started = std::chrono::steady_clock::now();
