@@ -452,6 +452,7 @@ Or\sa\sburned\sdisc\sin\sthe\sUSB\sDVD\sdrive\s(a\sburned\sgame,\sor\sa\sDVD\swi
 Original\sXbox\s360\sdisc\sin\sthe\sdrive:\sa\sregular\sdrive\scannot\sread\sthe\sgame.\sUse\sa\sburned\sdisc. = Oryginalna\spłyta\sXbox\s360\sw\snapędzie:\szwykły\snapęd\snie\sodczyta\sgry.\sUżyj\swypalonej\spłyty.
 Original\sdashboard = Oryginalny\spanel
 Other\scharacters = Inne\sznaki
+Output = Wyjście
 Overscan\scrop = Przycięcie\soverscanu
 Package\scopy\sfailed. = Kopiowanie\spakietu\snie\spowiodło\ssię.
 Patches = Łatki
@@ -509,6 +510,7 @@ Remove\sDLC? = Usunąć\sDLC?
 Remove\sfrom\sfavorites = Usuń\sz\sulubionych
 Remove\sprofile = Usuń\sprofil
 Removing\sa\slocation\sdoes\snot\sdelete\sgames.\sLogs:\s/download0/xbox360ps5/LOGS = Usunięcie\slokalizacji\snie\susuwa\sgier.\sDzienniki:\s/download0/xbox360ps5/LOGS
+Render = Renderowanie
 Renderer = Renderer
 Renderer\sand\saccuracy = Renderer\si\sdokładność
 Rendering = Renderowanie

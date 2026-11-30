@@ -452,6 +452,7 @@ Or\sa\sburned\sdisc\sin\sthe\sUSB\sDVD\sdrive\s(a\sburned\sgame,\sor\sa\sDVD\swi
 Original\sXbox\s360\sdisc\sin\sthe\sdrive:\sa\sregular\sdrive\scannot\sread\sthe\sgame.\sUse\sa\sburned\sdisc. = Sürücüde\sorijinal\sXbox\s360\sdiski:\snormal\sbir\ssürücü\soyunu\sokuyamaz.\sYazılmış\sbir\sdisk\skullan.
 Original\sdashboard = Orijinal\spano
 Other\scharacters = Diğer\skarakterler
+Output = Çıkış
 Overscan\scrop = Overscan\skırpma
 Package\scopy\sfailed. = Paket\skopyalama\sbaşarısız\soldu.
 Patches = Yamalar
@@ -509,6 +510,7 @@ Remove\sDLC? = DLC\skaldırılsın\smı?
 Remove\sfrom\sfavorites = Favorilerden\sçıkar
 Remove\sprofile = Profili\skaldır
 Removing\sa\slocation\sdoes\snot\sdelete\sgames.\sLogs:\s/download0/xbox360ps5/LOGS = Bir\skonumu\skaldırmak\soyunları\ssilmez.\sGünlükler:\s/download0/xbox360ps5/LOGS
+Render = Görüntü\sişleme
 Renderer = Görüntü\sişleyici
 Renderer\sand\saccuracy = Görüntü\sişleyici\sve\sdoğruluk
 Rendering = Görüntü\sişleme
