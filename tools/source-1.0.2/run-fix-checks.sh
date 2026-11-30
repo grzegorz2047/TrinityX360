@@ -273,6 +273,7 @@ checks=(
   check-xna-context-and-xam-wait.cpp  # fix 222
   check-jit-upstream-small.cpp     # fix 223
   check-gpu-upstream-small.cpp     # fix 224
+  check-memexport-batch.cpp        # fix 235
   check-vulkan-tess-control-points.cpp # fix 224b
   check-kernel-upstream-small.cpp  # fix 225
   check-xam-net-upstream-small.cpp # fix 226
@@ -538,6 +539,7 @@ declare -A fix_of=(
   [check-display-request.cpp]=227
   [check-xex-load-headers.cpp]="230"
   [check-cover-cache.cpp]=231
+  [check-memexport-batch.cpp]=235
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
 # line in build/fix-checks/<check>.includes for compile-one.sh.
