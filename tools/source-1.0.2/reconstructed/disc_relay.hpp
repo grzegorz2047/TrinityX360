@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-// RECONSTRUCTED for the 1.0.2 source rebuild (tools/source-1.0.2, issue #7): the original
-// file lived in the author's unpublished build/disc-20261015/include and is included by
-// core mapped_memory_posix.cc (DiscDriveMemory) and reconstructed/disc_scan.hpp.
+// RECONSTRUCTED for the 1.0.2 source rebuild (tools/source-1.0.2, fix 237, issue #7): the
+// original file lived in the author's unpublished build/disc-20261015/include and is included
+// by core mapped_memory_posix.cc (DiscDriveMemory) and reconstructed/disc_scan.hpp.
 //
 // Written from the official 1.0.2 executable (eboot.elf, va 0x22faf0-0x22fea0 Connect/List/
 // destructor and 0x232ff0-0x2331d1 Read): TCP client to disc-helper.elf on 127.0.0.1:9302
@@ -12,6 +12,9 @@
 //     'R', u8 drive, u64 LE offset, u32 LE length; receive u32 LE status (stored in error_).
 //     Non-zero status returns false and keeps the socket open; status == 0 receives length
 //     bytes. Any transport error closes the socket and sets error_ = EIO.
+//
+// Switchable through tools/source-1.0.2/fixes/237-usb-dvd-disc-drive.patch (--skip-fix 237):
+// without fix 237, XBOX360PS5_DISC_DRIVE_ENABLED is 0 and Connect() refuses immediately.
 #pragma once
 #include <cerrno>
 #include <cstdint>
@@ -24,6 +27,10 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+
+#ifndef XBOX360PS5_DISC_DRIVE_ENABLED
+#define XBOX360PS5_DISC_DRIVE_ENABLED 0
+#endif
 
 namespace xbox360ps5::disc_relay {
 
@@ -66,6 +73,11 @@ class Client {
   bool connected() const { return fd_ >= 0; }
 
   bool Connect(uint16_t port = uint16_t(kPort)) {
+#if !XBOX360PS5_DISC_DRIVE_ENABLED
+    (void)port;
+    error_ = ECONNREFUSED;
+    return false;
+#else
     if (fd_ >= 0) return true;
     const int s = ::socket(AF_INET, SOCK_STREAM, 0);
     if (s < 0) {
@@ -94,10 +106,15 @@ class Client {
     fd_ = s;
     error_ = 0;
     return true;
+#endif
   }
 
   bool List(std::vector<std::pair<int, uint64_t>>& drives) {
     drives.clear();
+#if !XBOX360PS5_DISC_DRIVE_ENABLED
+    error_ = ENOTCONN;
+    return false;
+#else
     if (fd_ < 0) {
       error_ = ENOTCONN;
       return false;
@@ -126,9 +143,18 @@ class Client {
     }
     error_ = 0;
     return true;
+#endif
   }
 
   bool Read(int drive, uint64_t offset, void* out, uint32_t length) {
+#if !XBOX360PS5_DISC_DRIVE_ENABLED
+    (void)drive;
+    (void)offset;
+    (void)out;
+    (void)length;
+    error_ = ENOTCONN;
+    return false;
+#else
     if (drive < 0 || drive > 255 || (offset & (kSectorBytes - 1)) != 0 ||
         length > kMaxReadBytes || (length & (kSectorBytes - 1)) != 0 ||
         (length > 0 && out == nullptr)) {
@@ -162,6 +188,7 @@ class Client {
       return false;
     }
     return true;
+#endif
   }
 
   int error() const { return error_; }

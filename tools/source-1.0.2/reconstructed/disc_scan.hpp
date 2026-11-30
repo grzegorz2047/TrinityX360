@@ -1,20 +1,19 @@
 // SPDX-License-Identifier: MIT
-// RECONSTRUCTED for the 1.0.2 source rebuild (tools/source-1.0.2, issue #7): the original
-// file lived in the author's unpublished build/disc-20261015/include/disc_scan.hpp and is
-// included by src/launcher.cpp.
+// RECONSTRUCTED for the 1.0.2 source rebuild (tools/source-1.0.2, fix 237, issue #7): the
+// original file lived in the author's unpublished build/disc-20261015/include/disc_scan.hpp
+// and is included by src/launcher.cpp.
 //
-// Written from the official 1.0.2 executable (eboot.elf, va 0x1c8a80-0x1c9920 Scan,
-// 0x22ff90-0x230ae6 AddGame, 0x230af0-0x231738 ISO-9660 walk, 0x231740-0x2328ce UDF open
-// and walk, 0x232960-0x232fed Drive direct/relay open & read, 0x2331e0-0x2333f1 FNV-1a
-// fingerprint, 0x233400-0x2335d3 descriptor writer, 0x2335e0-0x233ebf GDFX default.xex
-// reader, 0x2344f0-0x2347a4 UDF FE/EFE parser):
+// Written from the official 1.0.2 executable (eboot.elf, va 0x1c8a80-0x1c9920 Scan and
+// va 0x22faf0-0x2347a4 disc_relay / AddGame / ISO-9660 / UDF / Drive / FNV-1a / descriptor /
+// GDFX default.xex / UDF FE-EFE):
 //   * probes /dev/cd0../dev/cd7 directly (stat/open/fstat + FreeBSD DIOCGMEDIASIZE and
-//     DIOCGSECTORSIZE == 2048) and falls back to disc-helper.elf on 127.0.0.1:9302;
+//     DIOCGSECTORSIZE == 2048) and falls back to the optional disc-helper.elf on 127.0.0.1:9302;
 //   * detects burned Xbox 360 discs directly at the 4 GDFX offsets (0x10000, 0x18310000,
 //     0x0fda0000, 0x02090000);
 //   * otherwise scans ISO-9660 (including contiguous multi-extent files > 4 GiB) and UDF
-//     (preferring UDF when it finds at least as many .iso files; rejecting UDF 2.5+ metadata
-//     partitions and fragmented .iso files);
+//     (preferring UDF when it finds at least as many .iso files; rejecting UDF 2.50+ metadata
+//     partitions, non-zero FSD partition references, non-recorded extents and fragmented .iso
+//     files);
 //   * detects pressed original Xbox 360 discs (ISO volume starting with "XGD" and visible
 //     media < 64 MiB) and reports "original" in Result::notes;
 //   * writes PS5X360-DISC 1 descriptors (cd<N>-<fnv1a64>.iso) for core mapped_memory_posix.cc
@@ -22,14 +21,21 @@
 //     callback.
 //
 // Departures from the official binary:
+//   * switchable through tools/source-1.0.2/fixes/237-usb-dvd-disc-drive.patch (--skip-fix 237);
 //   * OS calls go through a policy struct (SystemDiscOps), so host checks drive the exact
 //     scanner against synthetic drives and a loopback relay;
 //   * user-visible names are English ("Disc in drive", "Disc: ") instead of Portuguese
 //     (fix 25);
-//   * UDF partition map walking checks every map entry (catching UDF 2.50's second map) and
-//     supports inline (ad_type == 3) small UDF directories created by ImgBurn/mkudffs.
+//   * ECMA-167 LVD partition-map walking uses MapTableLength (0x108) and NumberOfPartitionMaps
+//     (0x10C), rejects non-zero FSD partition references (0x100), bounds directory extent reads
+//     by info_len, checks file extent totals against file_len, rejects extent types 1..3, and
+//     supports inline (ad_type == 3) small UDF directories created by ImgBurn/mkudffs;
+//   * per-drive scan caching (media size + quick probe fingerprint) and SkipProbeScope avoid
+//     repeated optical-drive / relay stalls on automatic or cover-finish library refreshes;
+//   * stale cd*.iso / cd*.xex files in the descriptor folder are pruned and I/O failures logged.
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <cstdint>
@@ -39,6 +45,7 @@
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -105,6 +112,17 @@ constexpr uint64_t kGdfxBases[4] = {
     0x02080000ULL,  // XGD3
 };
 
+// Quick probe offsets used to fingerprint a disc in <= 6 sector reads (12 KiB max) so
+// repeated library refreshes skip ISO/UDF/XEX re-scans while the same disc stays inserted.
+constexpr uint64_t kQuickProbeOffsets[6] = {
+    0x00008000ULL,  // ISO-9660 PVD
+    0x00010000ULL,  // plain XISO GDFX
+    0x00080000ULL,  // UDF AVDP
+    0x02090000ULL,  // XGD3 GDFX
+    0x0FDA0000ULL,  // XGD2 GDFX
+    0x18310000ULL,  // XGD1 GDFX
+};
+
 inline uint16_t ReadLe16(const uint8_t* p) {
   return uint16_t(p[0]) | (uint16_t(p[1]) << 8);
 }
@@ -131,6 +149,11 @@ inline bool HasIsoSuffix(const std::string& name) {
   if (name.size() < 5) return false;
   const std::string low = ToLowerAscii(name);
   return low.compare(low.size() - 4, 4, ".iso") == 0;
+}
+
+inline bool& SkipProbeFlag() {
+  thread_local bool skip = false;
+  return skip;
 }
 
 struct SystemDiscOps {
@@ -292,6 +315,21 @@ class Drive {
 };
 
 template <typename Ops>
+uint64_t QuickProbeFingerprint(Drive<Ops>& drive) {
+  uint64_t h = UINT64_C(0x14650fb0739d0383) ^ drive.media_bytes();
+  std::vector<uint8_t> sec;
+  for (uint64_t off : kQuickProbeOffsets) {
+    if (drive.media_bytes() < off + kSectorSize) continue;
+    if (!drive.Read(off, kSectorSize, sec)) continue;
+    for (uint8_t b : sec) {
+      h ^= uint64_t(b);
+      h *= UINT64_C(0x100000001b3);
+    }
+  }
+  return h;
+}
+
+template <typename Ops>
 bool FindGdfxBase(Drive<Ops>& drive, uint64_t image_offset, uint64_t image_length,
                   uint64_t& base_out) {
   std::vector<uint8_t> sec;
@@ -337,6 +375,36 @@ inline bool WriteDescriptor(const std::filesystem::path& path,
       << "length=" << length << "\n"
       << "media=" << media_bytes << "\n";
   return out.good();
+}
+
+inline bool IsDiscDescriptorName(const std::string& filename) {
+  if (filename.size() < 7 || filename.compare(0, 2, "cd") != 0) return false;
+  if (filename[2] < '0' || filename[2] > '7' || filename[3] != '-') return false;
+  const std::string low = ToLowerAscii(filename);
+  const bool is_iso = low.size() > 4 && low.compare(low.size() - 4, 4, ".iso") == 0;
+  const bool is_xex = low.size() > 4 && low.compare(low.size() - 4, 4, ".xex") == 0;
+  return is_iso || is_xex;
+}
+
+inline void PruneStaleDescriptors(const std::filesystem::path& folder,
+                                  const std::vector<Game>& active_games) {
+  std::error_code ec;
+  if (!std::filesystem::is_directory(folder, ec)) return;
+  std::set<std::string> keep;
+  for (const auto& g : active_games) {
+    const std::filesystem::path p(g.descriptor);
+    const std::string stem = p.stem().string();
+    keep.insert(p.filename().string());
+    keep.insert(stem + ".xex");
+  }
+  for (std::filesystem::directory_iterator it(folder, ec), end; !ec && it != end;
+       it.increment(ec)) {
+    const std::string name = it->path().filename().string();
+    if (!IsDiscDescriptorName(name)) continue;
+    if (keep.count(name) != 0) continue;
+    std::error_code rm_ec;
+    std::filesystem::remove(it->path(), rm_ec);
+  }
 }
 
 // Reads the XEX header of default.xex from a GDFX root directory (official va 0x2335e0).
@@ -520,6 +588,7 @@ class UdfReader {
     bool have_part = false;
     bool have_lvd = false;
     uint32_t fsd_block = 0;
+    uint16_t fsd_part_ref = 0;
 
     for (uint32_t n = 0; n < max_vds_secs; ++n, ++vds_loc) {
       if (!drive_.Read(uint64_t(vds_loc) * kSectorSize, kSectorSize, sec) ||
@@ -531,15 +600,20 @@ class UdfReader {
         partition_start_ = ReadLe32(sec.data() + 0xBC);
         have_part = true;
       } else if (tag == 6) {
+        // ECMA-167 3/10.6 Logical Volume Descriptor:
+        //   0xD4 LogicalBlockSize, 0xFC FSD logicalBlockNum, 0x100 FSD partitionRefNum,
+        //   0x108 MapTableLength (bytes), 0x10C NumberOfPartitionMaps, 0x1B8 PartitionMaps.
         block_size_ = ReadLe32(sec.data() + 0xD4);
         fsd_block = ReadLe32(sec.data() + 0xFC);
-        const uint32_t map_table_len = ReadLe32(sec.data() + 0x10C);
+        fsd_part_ref = ReadLe16(sec.data() + 0x100);
+        const uint32_t map_table_len = ReadLe32(sec.data() + 0x108);
+        const uint32_t num_maps = ReadLe32(sec.data() + 0x10C);
         have_lvd = true;
-        if (map_table_len > 0) {
+        if (map_table_len > 0 && num_maps > 0) {
           const size_t limit =
               std::min<size_t>(sec.size(), size_t(0x1B8) + map_table_len);
           size_t mp = 0x1B8;
-          while (mp < limit) {
+          for (uint32_t m = 0; m < num_maps && mp < limit; ++m) {
             const uint8_t map_type = sec[mp];
             if (map_type != 1) {
               error_ = "UDF partition map type " + std::to_string(unsigned(map_type)) +
@@ -548,9 +622,14 @@ class UdfReader {
             }
             if (mp + 1 >= limit) break;
             const uint8_t map_len = sec[mp + 1];
-            if (map_len < 2) break;
+            if (map_len < 2 || mp + map_len > limit) break;
             mp += map_len;
           }
+        }
+        if (fsd_part_ref != 0) {
+          error_ = "UDF file set on partition " + std::to_string(unsigned(fsd_part_ref)) +
+                   " (metadata partition) not supported";
+          return false;
         }
       } else if (tag == 8) {
         break;
@@ -603,9 +682,15 @@ class UdfReader {
       } else {
         std::vector<uint8_t> chunk;
         for (const auto& ext : extents) {
-          if (!drive_.Read(ext.byte_offset, ext.byte_length, chunk)) break;
-          dir_buf.insert(dir_buf.end(), chunk.begin(), chunk.end());
           if (dir_buf.size() >= info_len) break;
+          const uint64_t remaining = info_len - dir_buf.size();
+          const uint64_t capped = std::min<uint64_t>(ext.byte_length, remaining);
+          const uint64_t to_read =
+              (capped + (kSectorSize - 1)) & ~uint64_t(kSectorSize - 1);
+          if (to_read == 0 || !drive_.Read(ext.byte_offset, to_read, chunk)) break;
+          const size_t take = size_t(std::min<uint64_t>(chunk.size(), remaining));
+          dir_buf.insert(dir_buf.end(), chunk.begin(),
+                         chunk.begin() + std::ptrdiff_t(take));
         }
       }
       if (dir_buf.size() > info_len) dir_buf.resize(size_t(info_len));
@@ -641,18 +726,20 @@ class UdfReader {
         bool file_is_dir = false;
         if (!ReadFileEntry(child_icb, file_extents, file_inline, file_len,
                            file_is_dir) ||
-            file_is_dir || file_extents.empty()) {
+            file_is_dir || file_extents.empty() || file_len == 0) {
           continue;
         }
         bool contiguous = true;
+        uint64_t extent_sum = file_extents[0].byte_length;
         for (size_t k = 1; k < file_extents.size(); ++k) {
           if (file_extents[k].byte_offset !=
               file_extents[k - 1].byte_offset + file_extents[k - 1].byte_length) {
             contiguous = false;
             break;
           }
+          extent_sum += file_extents[k].byte_length;
         }
-        if (!contiguous) {
+        if (!contiguous || extent_sum < file_len) {
           XELOGW("DISC {}: {} is stored in pieces; not launchable from the disc",
                  drive_.path(), name);
           continue;
@@ -727,11 +814,14 @@ class UdfReader {
       const uint32_t ext_len = raw_len & 0x3FFFFFFFU;
       if (ext_len == 0) break;
       const uint32_t ext_type = raw_len >> 30;
-      if (ext_type == 0) {
-        const uint32_t loc = ReadLe32(sec.data() + p + 4);
-        extents.push_back(
-            {(partition_start_ + uint64_t(loc)) * kSectorSize, uint64_t(ext_len)});
+      if (ext_type != 0) {
+        // Reject unrecorded (1), unallocated (2), and chained-extent (3) descriptors
+        // rather than silently dropping them.
+        return false;
       }
+      const uint32_t loc = ReadLe32(sec.data() + p + 4);
+      extents.push_back(
+          {(partition_start_ + uint64_t(loc)) * kSectorSize, uint64_t(ext_len)});
       p += ad_step;
     }
     return true;
@@ -748,7 +838,7 @@ template <typename Ops>
 void AddDiscGame(Drive<Ops>& drive, int drive_index, const std::filesystem::path& folder,
                  const std::function<std::string(const std::filesystem::path&)>& read_title_id,
                  const std::string& display_name, uint64_t offset, uint64_t length,
-                 Result& result) {
+                 std::vector<Game>& out_games) {
   uint64_t gdfx_base = 0;
   if ((offset & (kSectorSize - 1)) != 0 || length == 0 ||
       offset > drive.media_bytes() || length > drive.media_bytes() - offset ||
@@ -759,6 +849,11 @@ void AddDiscGame(Drive<Ops>& drive, int drive_index, const std::filesystem::path
 
   std::error_code ec;
   std::filesystem::create_directories(folder, ec);
+  if (ec) {
+    XELOGW("DISC {}: cannot create descriptor folder {} (errno {})", drive.path(),
+           folder.string(), ec.value());
+    return;
+  }
 
   const uint64_t fp = FingerprintImage(drive, offset, length);
   char stem[40];
@@ -768,6 +863,8 @@ void AddDiscGame(Drive<Ops>& drive, int drive_index, const std::filesystem::path
 
   const std::filesystem::path desc_path = folder / (base_name + ".iso");
   if (!WriteDescriptor(desc_path, drive.path(), offset, length, drive.media_bytes())) {
+    XELOGW("DISC {}: cannot write descriptor {} (errno {})", drive.path(),
+           desc_path.string(), errno);
     return;
   }
 
@@ -781,21 +878,78 @@ void AddDiscGame(Drive<Ops>& drive, int drive_index, const std::filesystem::path
                     std::streamsize(xex.size()));
       xex_out.close();
       title_id = read_title_id(xex_path);
+    } else {
+      XELOGW("DISC {}: cannot write XEX header {} (errno {})", drive.path(),
+             xex_path.string(), errno);
     }
   }
 
   XELOGW("DISC {}: game \"{}\" at byte {} ({} bytes), title {}", drive.path(),
          display_name, offset, length, title_id.empty() ? std::string("?") : title_id);
-  result.games.push_back({display_name, desc_path.string(), length, std::move(title_id)});
+  out_games.push_back({display_name, desc_path.string(), length, std::move(title_id)});
 }
 
 }  // namespace detail
+
+// Per-drive scan cache so repeated Launcher::Scan() calls reuse the previous scan while
+// the same disc stays in the drive, and SkipProbeScope can bypass drive/relay I/O during
+// automatic folder-change or cover-finish refreshes.
+struct ScanCache {
+  struct DriveEntry {
+    bool valid = false;
+    uint64_t media_bytes = 0;
+    uint64_t quick_fp = 0;
+    std::string folder;
+    std::vector<Game> games;
+    std::vector<std::string> notes;
+  };
+  std::array<DriveEntry, detail::kMaxDrives> drives{};
+  Result last_result;
+  bool has_last_result = false;
+
+  void Clear() {
+    for (auto& d : drives) d = DriveEntry{};
+    last_result = {};
+    has_last_result = false;
+  }
+};
+
+inline ScanCache& DefaultCache() {
+  static ScanCache cache;
+  return cache;
+}
+
+class SkipProbeScope {
+ public:
+  explicit SkipProbeScope(bool enable = true) : prev_(detail::SkipProbeFlag()) {
+    if (enable) detail::SkipProbeFlag() = true;
+  }
+  ~SkipProbeScope() { detail::SkipProbeFlag() = prev_; }
+  SkipProbeScope(const SkipProbeScope&) = delete;
+  SkipProbeScope& operator=(const SkipProbeScope&) = delete;
+
+ private:
+  bool prev_ = false;
+};
 
 template <typename Ops>
 inline Result ScanWithOps(
     const std::filesystem::path& folder,
     const std::function<std::string(const std::filesystem::path&)>& read_title_id,
-    const Ops& ops, uint16_t relay_port = uint16_t(disc_relay::kPort)) {
+    const Ops& ops, uint16_t relay_port = uint16_t(disc_relay::kPort),
+    ScanCache* cache = nullptr) {
+#if !XBOX360PS5_DISC_DRIVE_ENABLED
+  (void)folder;
+  (void)read_title_id;
+  (void)ops;
+  (void)relay_port;
+  (void)cache;
+  return {};
+#else
+  if (detail::SkipProbeFlag() && cache && cache->has_last_result) {
+    return cache->last_result;
+  }
+
   Result result;
 
   std::vector<std::pair<int, uint64_t>> relay_drives;
@@ -825,6 +979,7 @@ inline Result ScanWithOps(
       }
     }
     if (!drive.is_open()) {
+      if (cache) cache->drives[size_t(i)] = ScanCache::DriveEntry{};
       if (visible) {
         XELOGW("DISC {}: not readable (errno {}): no disc, or the drive refused",
                device_path, drive.error());
@@ -832,67 +987,111 @@ inline Result ScanWithOps(
       continue;
     }
 
+    // Fast path: reuse cached result when media size, quick probe fingerprint and
+    // existing descriptors match.
+    const uint64_t quick_fp = detail::QuickProbeFingerprint(drive);
+    if (cache) {
+      const auto& cached = cache->drives[size_t(i)];
+      if (cached.valid && cached.media_bytes == drive.media_bytes() &&
+          cached.quick_fp == quick_fp && cached.folder == folder.string()) {
+        bool descriptors_intact = true;
+        for (const auto& g : cached.games) {
+          std::error_code ec;
+          if (!std::filesystem::is_regular_file(g.descriptor, ec)) {
+            descriptors_intact = false;
+            break;
+          }
+        }
+        if (descriptors_intact) {
+          result.games.insert(result.games.end(), cached.games.begin(),
+                              cached.games.end());
+          result.notes.insert(result.notes.end(), cached.notes.begin(),
+                              cached.notes.end());
+          continue;
+        }
+      }
+    }
+
     XELOGW("DISC {}: {} bytes{}", device_path, drive.media_bytes(),
            drive.via_relay() ? " (through the disc helper)" : "");
+
+    std::vector<Game> drive_games;
+    std::vector<std::string> drive_notes;
 
     // 1. Direct burned Xbox 360 disc (GDFX directly on the disc medium).
     uint64_t direct_gdfx_base = 0;
     if (detail::FindGdfxBase(drive, 0, drive.media_bytes(), direct_gdfx_base)) {
       detail::AddDiscGame(drive, i, folder, read_title_id, "Disc in drive", 0,
-                          drive.media_bytes(), result);
-      continue;
-    }
-
-    // 2. Data DVD holding .iso files (ISO-9660 and/or UDF).
-    std::vector<detail::DiscFileEntry> iso_entries;
-    std::string volume_label;
-    detail::ScanIso9660(drive, iso_entries, volume_label);
-
-    detail::UdfReader<Ops> udf(drive);
-    uint32_t root_icb = 0;
-    if (udf.Open(root_icb)) {
-      std::vector<detail::DiscFileEntry> udf_entries;
-      udf.Walk(root_icb, udf_entries);
-      if (udf_entries.size() >= iso_entries.size()) {
-        iso_entries = std::move(udf_entries);
-      }
-    } else if (!udf.error().empty()) {
-      XELOGW("DISC {}: {}", device_path, udf.error());
-    }
-
-    if (!iso_entries.empty()) {
-      for (const auto& entry : iso_entries) {
-        const std::string stem = std::filesystem::path(entry.name).stem().string();
-        const std::string display = "Disc: " + stem;
-        detail::AddDiscGame(drive, i, folder, read_title_id, display, entry.offset,
-                            entry.length, result);
-      }
-      continue;
-    }
-
-    // 3. No game found: distinguish pressed Xbox 360 discs (< 64 MiB video partition).
-    if (volume_label.size() >= 3 && volume_label.compare(0, 3, "XGD") == 0 &&
-        drive.media_bytes() < detail::kPressedLimitBytes) {
-      XELOGW("DISC {}: pressed Xbox 360 disc ({}); this drive does not give access to the game",
-             device_path, volume_label);
-      result.notes.push_back("original");
+                          drive.media_bytes(), drive_games);
     } else {
-      XELOGW("DISC {}: no game found (volume \"{}\")", device_path, volume_label);
-      result.notes.push_back("nothing");
+      // 2. Data DVD holding .iso files (ISO-9660 and/or UDF).
+      std::vector<detail::DiscFileEntry> iso_entries;
+      std::string volume_label;
+      detail::ScanIso9660(drive, iso_entries, volume_label);
+
+      detail::UdfReader<Ops> udf(drive);
+      uint32_t root_icb = 0;
+      if (udf.Open(root_icb)) {
+        std::vector<detail::DiscFileEntry> udf_entries;
+        udf.Walk(root_icb, udf_entries);
+        if (udf_entries.size() >= iso_entries.size()) {
+          iso_entries = std::move(udf_entries);
+        }
+      } else if (!udf.error().empty()) {
+        XELOGW("DISC {}: {}", device_path, udf.error());
+      }
+
+      if (!iso_entries.empty()) {
+        for (const auto& entry : iso_entries) {
+          const std::string stem = std::filesystem::path(entry.name).stem().string();
+          const std::string display = "Disc: " + stem;
+          detail::AddDiscGame(drive, i, folder, read_title_id, display, entry.offset,
+                              entry.length, drive_games);
+        }
+      } else if (volume_label.size() >= 3 && volume_label.compare(0, 3, "XGD") == 0 &&
+                 drive.media_bytes() < detail::kPressedLimitBytes) {
+        // 3. No game found: distinguish pressed Xbox 360 discs (< 64 MiB video partition).
+        XELOGW("DISC {}: pressed Xbox 360 disc ({}); this drive does not give access to the game",
+               device_path, volume_label);
+        drive_notes.push_back("original");
+      } else {
+        XELOGW("DISC {}: no game found (volume \"{}\")", device_path, volume_label);
+        drive_notes.push_back("nothing");
+      }
     }
+
+    if (cache) {
+      auto& slot = cache->drives[size_t(i)];
+      slot.valid = true;
+      slot.media_bytes = drive.media_bytes();
+      slot.quick_fp = quick_fp;
+      slot.folder = folder.string();
+      slot.games = drive_games;
+      slot.notes = drive_notes;
+    }
+
+    result.games.insert(result.games.end(), drive_games.begin(), drive_games.end());
+    result.notes.insert(result.notes.end(), drive_notes.begin(), drive_notes.end());
   }
+
+  detail::PruneStaleDescriptors(folder, result.games);
 
   if (visible_drives == 0 && relay_drives.empty()) {
-    XELOGW("DISC: no drive visible to the emulator; with a USB drive connected, send disc-helper.elf to port 9021");
+    XELOGW("DISC: no drive visible to the emulator; with a USB drive connected, send the optional disc-helper.elf payload to elfldr (port 9021, serves 127.0.0.1:9302)");
+  }
+  if (cache) {
+    cache->last_result = result;
+    cache->has_last_result = true;
   }
   return result;
+#endif
 }
 
 inline Result Scan(
     const std::filesystem::path& folder,
     const std::function<std::string(const std::filesystem::path&)>& read_title_id) {
   return ScanWithOps(folder, read_title_id, detail::SystemDiscOps{},
-                     uint16_t(disc_relay::kPort));
+                     uint16_t(disc_relay::kPort), &DefaultCache());
 }
 
 }  // namespace xbox360ps5::disc_scan

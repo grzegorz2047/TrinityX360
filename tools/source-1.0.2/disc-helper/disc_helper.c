@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
-// disc-helper.elf: optional user-loaded PS5 payload serving /dev/cd0../dev/cd7 over
-// 127.0.0.1:9302 for TrinityX360 (issue #7), matching the disc_relay protocol observed in
-// official PS5X360 v1.0.2 (reconstructed/disc_relay.hpp and core mapped_memory_posix.cc).
+// disc-helper.elf: optional user-loaded PS5 test payload serving /dev/cd0../dev/cd7 over
+// 127.0.0.1:9302 for TrinityX360 (fix 237, issue #7), matching the disc_relay protocol
+// observed in official PS5X360 v1.0.2 (reconstructed/disc_relay.hpp and core
+// mapped_memory_posix.cc).
 //
 // Wire protocol (little-endian, TCP 127.0.0.1:9302):
 //   * 'L' (1 byte):
@@ -11,12 +12,19 @@
 //       -> u32 status (0 = OK, else errno; connection stays open on non-zero status),
 //          followed by length bytes when status == 0.
 //
-// On PS5 (sent to elfldr on port 9021), the payload runs unsandboxed, exposes /dev/cd0..7
-// to a sandboxed emulator, and stops cleanly if /data/disc-helper.stop appears. Log:
-// /data/disc-helper.log. If port 9302 is already taken, the second instance exits cleanly.
+// Drive-handle policy (eject safety on FreeBSD cd(4)):
+//   * 'L' probes each /dev/cdN and closes it immediately before replying;
+//   * 'R' opens /dev/cdN lazily and releases it as soon as all clients disconnect or the
+//     drive has been idle for IDLE_CLOSE_MS (2000 ms), avoiding PR_PREVENT eject locks on
+//     an internal Blu-ray drive (/dev/cd0 on Disc Edition PS5).
+//
+// Controls on the console (send to elfldr on port 9021):
+//   * Log file: /data/disc-helper.log (second instance appends without truncating).
+//   * Stop trigger: /data/disc-helper.stop (any stale stop file is unlinked on startup
+//     after bind/listen succeed, before serving).
 //
 // Under DISC_HELPER_HOST (host check tools/check-disc-helper.py), port, log path, stop path,
-// and drive image paths (DISC_HELPER_DRIVE_0..7) are read from the environment.
+// idle timeout, and drive image paths (DISC_HELPER_DRIVE_0..7) are read from the environment.
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -31,6 +39,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #define DEFAULT_PORT 9302
@@ -39,6 +48,7 @@
 #define SECTOR_BYTES 2048U
 #define MAX_READ_BYTES (1024U * 1024U)
 #define IO_TIMEOUT_SEC 20
+#define DEFAULT_IDLE_CLOSE_MS 2000LL
 
 /* FreeBSD / PS5 sys/disk.h ioctls */
 #define PS5_DIOCGMEDIASIZE 0x40086481UL
@@ -47,22 +57,42 @@
 static const char *g_log_path = "/data/disc-helper.log";
 static const char *g_stop_path = "/data/disc-helper.stop";
 static int g_port = DEFAULT_PORT;
+static int64_t g_idle_close_ms = DEFAULT_IDLE_CLOSE_MS;
 static int g_log_fd = -1;
 static uint8_t g_read_buf[MAX_READ_BYTES];
 
-static void say(const char *fmt, ...) {
+static int64_t now_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
+}
+
+static void write_log_line(int fd, const char *fmt, va_list ap) {
+  if (fd < 0) return;
   char line[256];
-  va_list ap;
-  va_start(ap, fmt);
   int n = vsnprintf(line, sizeof(line) - 1, fmt, ap);
-  va_end(ap);
   if (n < 0) return;
   if (n > (int)sizeof(line) - 2) n = (int)sizeof(line) - 2;
   line[n++] = '\n';
-  if (g_log_fd >= 0) {
-    if (write(g_log_fd, line, (size_t)n) < 0) return;
-    fsync(g_log_fd);
-  }
+  if (write(fd, line, (size_t)n) < 0) return;
+  fsync(fd);
+}
+
+static void say(const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  write_log_line(g_log_fd, fmt, ap);
+  va_end(ap);
+}
+
+static void append_log_once(const char *fmt, ...) {
+  int fd = open(g_log_path, O_WRONLY | O_CREAT | O_APPEND, 0666);
+  if (fd < 0) return;
+  va_list ap;
+  va_start(ap, fmt);
+  write_log_line(fd, fmt, ap);
+  va_end(ap);
+  close(fd);
 }
 
 #ifdef DISC_HELPER_HOST
@@ -192,22 +222,37 @@ static int open_drive(int index, uint64_t *media_out, int *err_out) {
 typedef struct {
   int fd;
   uint64_t media;
+  int64_t last_used_ms;
 } CachedDrive;
 
 static CachedDrive g_drives[MAX_DRIVES];
 
+static void close_drive_slot(int index) {
+  if (g_drives[index].fd >= 0) {
+    close(g_drives[index].fd);
+    g_drives[index].fd = -1;
+  }
+  g_drives[index].media = 0;
+  g_drives[index].last_used_ms = 0;
+}
+
 static void close_all_drives(void) {
   for (int i = 0; i < MAX_DRIVES; ++i) {
-    if (g_drives[i].fd >= 0) {
-      close(g_drives[i].fd);
-      g_drives[i].fd = -1;
+    close_drive_slot(i);
+  }
+}
+
+static void close_idle_drives(int64_t now) {
+  for (int i = 0; i < MAX_DRIVES; ++i) {
+    if (g_drives[i].fd >= 0 && now - g_drives[i].last_used_ms >= g_idle_close_ms) {
+      close_drive_slot(i);
     }
-    g_drives[i].media = 0;
   }
 }
 
 static int handle_list(int client_fd) {
-  /* Re-probe drives on every 'L' so disc swaps are picked up immediately. */
+  /* Release cached handles and probe each drive briefly, closing it immediately so
+     no /dev/cdN stays pinned with PR_PREVENT after listing. */
   close_all_drives();
 
   uint8_t reply[4 + MAX_DRIVES * 9];
@@ -217,8 +262,7 @@ static int handle_list(int client_fd) {
     int err = 0;
     int fd = open_drive(i, &media, &err);
     if (fd >= 0) {
-      g_drives[i].fd = fd;
-      g_drives[i].media = media;
+      close(fd);
       uint8_t *slot = reply + 4 + count * 9;
       slot[0] = (uint8_t)i;
       write_le64(slot + 1, media);
@@ -255,6 +299,7 @@ static int handle_read(int client_fd) {
     g_drives[drive].fd = fd;
     g_drives[drive].media = media;
   }
+  g_drives[drive].last_used_ms = now_ms();
 
   if (offset > g_drives[drive].media ||
       length > g_drives[drive].media - offset) {
@@ -273,21 +318,18 @@ static int handle_read(int client_fd) {
         continue;
       }
       int err = errno ? errno : EIO;
-      close(g_drives[drive].fd);
-      g_drives[drive].fd = -1;
-      g_drives[drive].media = 0;
+      close_drive_slot(drive);
       write_le32(status_buf, (uint32_t)err);
       return send_all(client_fd, status_buf, sizeof(status_buf));
     }
     if (got == 0 || ((size_t)got & (SECTOR_BYTES - 1)) != 0) {
-      close(g_drives[drive].fd);
-      g_drives[drive].fd = -1;
-      g_drives[drive].media = 0;
+      close_drive_slot(drive);
       write_le32(status_buf, (uint32_t)EIO);
       return send_all(client_fd, status_buf, sizeof(status_buf));
     }
     done += (uint32_t)got;
   }
+  g_drives[drive].last_used_ms = now_ms();
 
   write_le32(status_buf, 0);
   if (send_all(client_fd, status_buf, sizeof(status_buf)) != 0) return -1;
@@ -317,6 +359,7 @@ int main(void) {
   for (int i = 0; i < MAX_DRIVES; ++i) {
     g_drives[i].fd = -1;
     g_drives[i].media = 0;
+    g_drives[i].last_used_ms = 0;
   }
 
 #ifdef DISC_HELPER_HOST
@@ -330,11 +373,19 @@ int main(void) {
     if (p) g_log_path = p;
     p = getenv("DISC_HELPER_STOP");
     if (p) g_stop_path = p;
+    p = getenv("DISC_HELPER_IDLE_MS");
+    if (p) {
+      long long parsed = atoll(p);
+      if (parsed >= 50 && parsed <= 60000) g_idle_close_ms = (int64_t)parsed;
+    }
   }
 #endif
 
   int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-  if (listen_fd < 0) return 1;
+  if (listen_fd < 0) {
+    append_log_once("disc-helper socket failed (errno %d)", errno);
+    return 1;
+  }
 
   int reuse = 1;
   (void)setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
@@ -346,14 +397,19 @@ int main(void) {
   addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
   if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-    /* Do not truncate the active instance's log when port is already bound. */
+    /* Append without truncating so the running instance's log stays intact. */
+    append_log_once("already running on 127.0.0.1:%d (errno %d)", g_port, errno);
     close(listen_fd);
     return 0;
   }
   if (listen(listen_fd, 8) != 0) {
+    append_log_once("disc-helper listen failed (errno %d)", errno);
     close(listen_fd);
     return 1;
   }
+
+  /* Clear any stale stop file left by a previous shutdown after taking the port. */
+  if (g_stop_path && g_stop_path[0]) unlink(g_stop_path);
 
   g_log_fd = open(g_log_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
   say("disc-helper listening on 127.0.0.1:%d", g_port);
@@ -366,6 +422,7 @@ int main(void) {
     struct pollfd pfds[1 + MAX_CLIENTS];
     int slot_of[1 + MAX_CLIENTS];
     nfds_t nfds = 0;
+    int active_clients = 0;
 
     pfds[nfds].fd = listen_fd;
     pfds[nfds].events = POLLIN;
@@ -380,7 +437,14 @@ int main(void) {
         pfds[nfds].revents = 0;
         slot_of[nfds] = i;
         ++nfds;
+        ++active_clients;
       }
+    }
+
+    if (active_clients == 0) {
+      close_all_drives();
+    } else {
+      close_idle_drives(now_ms());
     }
 
     int ready = poll(pfds, nfds, 250);

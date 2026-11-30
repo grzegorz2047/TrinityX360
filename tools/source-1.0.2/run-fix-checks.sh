@@ -281,7 +281,7 @@ checks=(
   check-display-request.cpp        # fix 227
   check-xex-load-headers.cpp       # fix 230
   check-cover-cache.cpp            # fix 231
-  check-disc-drive.cpp             # issue #7 (reconstructed disc_scan/disc_relay)
+  check-disc-drive.cpp             # fix 237
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -539,6 +539,7 @@ declare -A fix_of=(
   [check-display-request.cpp]=227
   [check-xex-load-headers.cpp]="230"
   [check-cover-cache.cpp]=231
+  [check-disc-drive.cpp]=237
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
 # line in build/fix-checks/<check>.includes for compile-one.sh.
@@ -885,8 +886,11 @@ else
   echo "FAIL check-kinect-fake-relay.py"
   status=1
 fi
+# Fix 237: standalone disc-helper.elf relay test payload (tools/source-1.0.2/disc-helper/disc_helper.c).
 echo "=== check-disc-helper.py"
-if "$python" -I "$repo/tools/check-disc-helper.py"; then
+if [[ " $skipped_fixes " == *" 237 "* ]]; then
+  echo "skip check-disc-helper.py (fix 237 left out of this build)"
+elif "$python" -I "$repo/tools/check-disc-helper.py"; then
   echo "pass check-disc-helper.py"
 else
   echo "FAIL check-disc-helper.py"

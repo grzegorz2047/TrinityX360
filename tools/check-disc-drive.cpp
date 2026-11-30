@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Host check for issue #7: reconstructed disc_relay.hpp and disc_scan.hpp.
+// Host check for fix 237 (issue #7): reconstructed disc_relay.hpp and disc_scan.hpp.
 // Built and run from the assembled tree's root (tools/source-1.0.2/run-fix-checks.sh):
 //   * disc_relay::Client over a real loopback TCP server (List 0/2/8 drives, >8 rejected
 //     with EIO, Read valid 2048-aligned sectors up to 1 MiB, non-zero status keeps socket
@@ -13,14 +13,20 @@
 //         fragmented multi-extent .iso rejected, non-Xbox .iso rejected, subdirectory walk;
 //       - UDF data DVD: Short AD, Long AD, FE (0x105), EFE (0x10A), inline directory
 //         (ad_type == 3), OSTA CS0 8-bit & 16-bit names, UDF preferred over ISO-9660 on a
-//         bridge disc, fragmented UDF .iso rejected, UDF 2.50 metadata partition (map 0 and
-//         map 1) rejected with the official message;
+//         bridge disc, fragmented UDF .iso rejected, unrecorded extent type rejected,
+//         extent sum < file_len rejected, bounded directory extent read (1 GiB extent capped
+//         by info_len), real ECMA-167 UDF 2.50 metadata partition (MapTableLength at 0x108,
+//         NumberOfPartitionMaps at 0x10C) and non-zero FSD partition reference (0x100)
+//         rejected;
+//       - per-drive ScanCache hit (skips ISO/UDF/XEX re-scan), cache invalidation and stale
+//         descriptor pruning on disc swap, and SkipProbeScope zero-I/O fast path;
 //       - pressed original Xbox 360 disc ("XGD2DVD_NTSC", < 64 MiB) -> "original" note;
 //       - non-game DVD -> "nothing" note;
 //       - direct open error paths (EACCES, wrong sector size, misaligned media, EINTR retry),
 //         relay fallback when /dev/cd* is invisible or refused, and no-drive notice naming
-//         disc-helper.elf;
-//   * assembled tree wiring in launcher.cpp and mapped_memory_posix.cc.
+//         disc-helper.elf and both ports (9021 / 9302);
+//   * assembled tree wiring in launcher.cpp (including fix 237 SkipProbeScope) and
+//     mapped_memory_posix.cc.
 #define XBOX360PS5_DISC_SCAN_HOST_LOG
 #include <arpa/inet.h>
 #include <array>
@@ -173,8 +179,18 @@ struct FakeDiscOps {
   std::map<std::string, SparseDisc> drives;
   mutable std::map<int, SparseDisc*> fds;
   mutable int next_fd = 100;
+  mutable size_t stat_calls = 0;
+  mutable size_t pread_calls = 0;
+  mutable size_t max_pread_size = 0;
+
+  void ResetCounters() const {
+    stat_calls = 0;
+    pread_calls = 0;
+    max_pread_size = 0;
+  }
 
   bool IsCharDevice(const char* path) const {
+    ++stat_calls;
     auto it = drives.find(path);
     return it != drives.end() && it->second.visible;
   }
@@ -204,6 +220,8 @@ struct FakeDiscOps {
     return true;
   }
   ssize_t Pread(int fd, void* buf, size_t count, uint64_t offset) const {
+    ++pread_calls;
+    if (count > max_pread_size) max_pread_size = count;
     auto it = fds.find(fd);
     if (it == fds.end()) {
       errno = EBADF;
@@ -237,15 +255,12 @@ static void WriteGdfxPartition(SparseDisc& disc, uint64_t image_offset, uint64_t
   std::memcpy(vd.data() + 0x7EC, "MICROSOFT*XBOX*MEDIA", 20);
   disc.Write(part + 0x10000ULL, vd.data(), vd.size());
 
-  // Root BST at sector 40:
-  //   node 0 (offset 0x00): "readme.txt", left = 0x08 (offset 0x20 -> DEFAULT.XEX)
-  //   node 1 (offset 0x20): "DEFAULT.XEX", sector = 42, size = 256
   std::array<uint8_t, 2048> root{};
   PutLe16(root.data() + 0x00, 0x0008);  // left word offset = 8 -> byte 0x20
-  PutLe16(root.data() + 0x02, 0x0000);  // right = 0
-  PutLe32(root.data() + 0x04, 41);      // sector
-  PutLe32(root.data() + 0x08, 16);      // size
-  root[0x0C] = 0x20;                    // normal file
+  PutLe16(root.data() + 0x02, 0x0000);
+  PutLe32(root.data() + 0x04, 41);
+  PutLe32(root.data() + 0x08, 16);
+  root[0x0C] = 0x20;
   root[0x0D] = 10;
   std::memcpy(root.data() + 0x0E, "readme.txt", 10);
 
@@ -258,7 +273,6 @@ static void WriteGdfxPartition(SparseDisc& disc, uint64_t image_offset, uint64_t
   std::memcpy(root.data() + 0x2E, "DEFAULT.XEX", 11);
   disc.Write(part + 40ULL * 2048, root.data(), root.size());
 
-  // Synthetic XEX2 header (header_size = 0x80 at BE offset +8)
   std::array<uint8_t, 256> xex{};
   std::memcpy(xex.data(), "XEX2", 4);
   PutBe32(xex.data() + 8, 0x80);
@@ -280,7 +294,6 @@ static void AppendIsoDirRecord(std::vector<uint8_t>& dir, const std::string& nam
                                uint32_t lba, uint32_t len, uint8_t flags) {
   size_t rec_len = 33 + name.size();
   if (rec_len & 1) ++rec_len;
-  // Don't cross a 2048-byte sector boundary.
   const size_t in_sec = dir.size() % 2048;
   if (in_sec + rec_len > 2048) {
     dir.resize(dir.size() + (2048 - in_sec), 0);
@@ -332,45 +345,47 @@ static void AppendUdfFid(std::vector<uint8_t>& buf, const std::string& name,
   buf[base + 0x12] = file_chars;
   buf[base + 0x13] = uint8_t(id.size());
   PutLe32(buf.data() + base + 0x18, icb_block);
-  PutLe16(buf.data() + base + 0x24, 0);  // imp_use_len
+  PutLe16(buf.data() + base + 0x24, 0);
   if (!id.empty()) {
     std::memcpy(buf.data() + base + 0x26, id.data(), id.size());
   }
 }
 
+// ECMA-167 LVD layout:
+//   0xFC = FSD logicalBlockNum, 0x100 = FSD partitionRefNum,
+//   0x108 = MapTableLength (bytes), 0x10C = NumberOfPartitionMaps, 0x1B8 = PartitionMaps.
 static void WriteUdfBoilerplate(SparseDisc& disc, uint32_t part_start,
                                 uint32_t fsd_block, uint32_t root_icb_block,
-                                const std::vector<uint8_t>& partition_maps = {1, 6, 0, 0, 0, 0}) {
-  // AVDP at sector 256 (0x80000) -> VDS at sector 32, length 4 sectors
+                                const std::vector<uint8_t>& partition_maps = {1, 6, 0, 0, 0, 0},
+                                uint32_t num_partition_maps = 1,
+                                uint16_t fsd_part_ref = 0) {
   std::array<uint8_t, 2048> sec{};
   PutLe16(sec.data(), 2);
   PutLe32(sec.data() + 0x10, 4 * 2048);
   PutLe32(sec.data() + 0x14, 32);
   disc.Write(0x80000ULL, sec.data(), sec.size());
 
-  // VDS sector 32: Partition Descriptor (tag 5)
   sec.fill(0);
   PutLe16(sec.data(), 5);
   PutLe32(sec.data() + 0xBC, part_start);
   disc.Write(32ULL * 2048, sec.data(), sec.size());
 
-  // VDS sector 33: Logical Volume Descriptor (tag 6)
   sec.fill(0);
   PutLe16(sec.data(), 6);
   PutLe32(sec.data() + 0xD4, 2048);
   PutLe32(sec.data() + 0xFC, fsd_block);
-  PutLe32(sec.data() + 0x10C, uint32_t(partition_maps.size()));
+  PutLe16(sec.data() + 0x100, fsd_part_ref);
+  PutLe32(sec.data() + 0x108, uint32_t(partition_maps.size()));
+  PutLe32(sec.data() + 0x10C, num_partition_maps);
   if (!partition_maps.empty()) {
     std::memcpy(sec.data() + 0x1B8, partition_maps.data(), partition_maps.size());
   }
   disc.Write(33ULL * 2048, sec.data(), sec.size());
 
-  // VDS sector 34: Terminating Descriptor (tag 8)
   sec.fill(0);
   PutLe16(sec.data(), 8);
   disc.Write(34ULL * 2048, sec.data(), sec.size());
 
-  // FSD at part_start + fsd_block
   sec.fill(0);
   PutLe16(sec.data(), 0x100);
   PutLe32(sec.data() + 0x194, root_icb_block);
@@ -398,8 +413,8 @@ static void WriteUdfFe(SparseDisc& disc, uint32_t part_start, uint32_t block,
     const size_t step = (ad_type == 0) ? 8 : 16;
     PutLe32(sec.data() + ad_len_off, uint32_t(extents.size() * step));
     size_t p = ad_off;
-    for (const auto& [loc, len] : extents) {
-      PutLe32(sec.data() + p, len);
+    for (const auto& [loc, raw_len] : extents) {
+      PutLe32(sec.data() + p, raw_len);
       PutLe32(sec.data() + p + 4, loc);
       p += step;
     }
@@ -407,7 +422,6 @@ static void WriteUdfFe(SparseDisc& disc, uint32_t part_start, uint32_t block,
   disc.Write((uint64_t(part_start) + block) * 2048, sec.data(), sec.size());
 }
 
-// Minimal loopback TCP relay server for testing disc_relay::Client & ScanWithOps relay fallback.
 class LoopbackRelayServer {
  public:
   std::map<int, SparseDisc> drives;
@@ -422,7 +436,7 @@ class LoopbackRelayServer {
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;  // ephemeral port
+    addr.sin_port = 0;
     ::bind(listen_fd_, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
     socklen_t alen = sizeof(addr);
     ::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &alen);
@@ -534,7 +548,6 @@ static void TestRelayClient() {
   std::printf("== TestRelayClient ==\n");
   LoopbackRelayServer server;
 
-  // Empty drive list
   {
     disc_relay::Client client;
     std::vector<std::pair<int, uint64_t>> list;
@@ -547,7 +560,6 @@ static void TestRelayClient() {
     CHECK(client.error() == 0);
   }
 
-  // Two drives + valid reads + alignment/size checks + non-zero status keeps socket open
   SparseDisc d0;
   d0.media_bytes = 2 * 1024 * 1024;
   std::vector<uint8_t> pat(4096, 0x5A);
@@ -571,7 +583,6 @@ static void TestRelayClient() {
     CHECK(list[0].first == 0 && list[0].second == d0.media_bytes);
     CHECK(list[1].first == 3 && list[1].second == d3.media_bytes);
 
-    // Invalid alignment / oversize rejected locally without closing socket
     std::vector<uint8_t> out(4096, 0);
     CHECK(!client.Read(0, 512, out.data(), 2048));
     CHECK(client.error() == EINVAL && client.connected());
@@ -580,36 +591,29 @@ static void TestRelayClient() {
     CHECK(!client.Read(0, 0, out.data(), disc_relay::kMaxReadBytes + 2048));
     CHECK(client.error() == EINVAL && client.connected());
 
-    // Valid read of 4096 bytes at offset 4096
     CHECK(client.Read(0, 4096, out.data(), 4096));
     CHECK(client.error() == 0 && out == pat);
 
-    // Zero-length aligned read succeeds
     CHECK(client.Read(0, 4096, nullptr, 0));
     CHECK(client.error() == 0 && client.connected());
 
-    // Full 1 MiB read succeeds
     std::vector<uint8_t> big(disc_relay::kMaxReadBytes, 0);
     CHECK(client.Read(0, 0, big.data(), disc_relay::kMaxReadBytes));
     CHECK(big[4096] == 0xDE && big[4096 + 4095] == 0xEF);
 
-    // Non-zero drive status returns false, records errno, and keeps connection open
     server.inject_read_status = EAGAIN;
     CHECK(!client.Read(0, 4096, out.data(), 2048));
     CHECK(client.error() == EAGAIN && client.connected());
 
-    // Subsequent read on same socket still succeeds
     std::fill(out.begin(), out.end(), 0);
     CHECK(client.Read(0, 4096, out.data(), 4096));
     CHECK(out == pat);
 
-    // Mid-payload EOF drops socket and sets EIO
     server.drop_after_status = true;
     CHECK(!client.Read(0, 4096, out.data(), 4096));
     CHECK(client.error() == EIO && !client.connected());
   }
 
-  // Count > 8 rejected with EIO and closes socket
   {
     server.override_list_count = 9;
     disc_relay::Client client;
@@ -628,17 +632,17 @@ static void TestBurnedGdfxAllOffsets(const fs::path& tmp_root) {
     uint64_t media;
     const char* title_id;
   } cases[] = {
-      {0x00000000ULL, 1024ULL * 1024, "4D5307E6"},       // plain XISO
-      {0x18300000ULL, 0x19000000ULL, "41560855"},        // XGD1
-      {0x0FD90000ULL, 0x10100000ULL, "45410950"},        // XGD2
-      {0x02080000ULL, 0x03000000ULL, "545408A7"},        // XGD3
+      {0x00000000ULL, 1024ULL * 1024, "4D5307E6"},
+      {0x18300000ULL, 0x19000000ULL, "41560855"},
+      {0x0FD90000ULL, 0x10100000ULL, "45410950"},
+      {0x02080000ULL, 0x03000000ULL, "545408A7"},
   };
 
   for (size_t i = 0; i < 4; ++i) {
     FakeDiscOps ops;
     SparseDisc& d = ops.drives["/dev/cd1"];
     d.media_bytes = cases[i].media;
-    d.eintr_once = 2;  // verify EINTR retry on direct pread
+    d.eintr_once = 2;
     WriteGdfxPartition(d, 0, cases[i].base, cases[i].title_id);
 
     host_log::Clear();
@@ -671,23 +675,16 @@ static void TestIso9660AndMultiExtent(const fs::path& tmp_root) {
   std::printf("== TestIso9660AndMultiExtent ==\n");
   FakeDiscOps ops;
   SparseDisc& d = ops.drives["/dev/cd0"];
-  // 5 GiB virtual DVD+R DL for testing >4 GiB multi-extent ISO-9660 files!
   d.media_bytes = 5ULL * 1024 * 1024 * 1024;
 
-  // Root dir at sector 20:
-  //   - '.' and '..'
-  //   - SUBDIR (sector 22) containing "NESTED.ISO;1" (single extent, valid XISO)
-  //   - "BIG_GAME.ISO;1" split into 2 contiguous multi-extents: 3 GiB + 1.5 GiB = 4.5 GiB
-  //   - "BROKEN.ISO;1" split into 2 non-contiguous extents (gap!) -> rejected
-  //   - "NOT_XBOX.ISO;1" contiguous but no GDFX magic -> rejected
   const uint32_t nested_lba = 100;
   const uint32_t nested_len = 256 * 2048;
   WriteGdfxPartition(d, uint64_t(nested_lba) * 2048, 0, "584111F7");
 
   const uint32_t big_lba1 = 1000;
-  const uint32_t big_len1 = 3U * 1024 * 1024 * 1024;          // 3 GiB (1572864 sectors)
-  const uint32_t big_lba2 = big_lba1 + (big_len1 / 2048);     // contiguous!
-  const uint32_t big_len2 = 1536U * 1024 * 1024;              // 1.5 GiB
+  const uint32_t big_len1 = 3U * 1024 * 1024 * 1024;
+  const uint32_t big_lba2 = big_lba1 + (big_len1 / 2048);
+  const uint32_t big_len2 = 1536U * 1024 * 1024;
   WriteGdfxPartition(d, uint64_t(big_lba1) * 2048, 0x0FD90000ULL, "4D530877");
 
   std::vector<uint8_t> sub_dir;
@@ -729,60 +726,62 @@ static void TestIso9660AndMultiExtent(const fs::path& tmp_root) {
   CHECK(saw_big && saw_nested);
 }
 
-static void TestUdfAndBridgePreference(const fs::path& tmp_root) {
-  std::printf("== TestUdfAndBridgePreference ==\n");
+static void TestUdfAndBridgeAndSafety(const fs::path& tmp_root) {
+  std::printf("== TestUdfAndBridgeAndSafety ==\n");
 
-  // Case A: UDF + ISO-9660 bridge disc. ISO has 8.3 "HALO_3.ISO", UDF has full "Halo 3.iso"
-  // (EFE + Long AD, 2 contiguous extents) + inline subdir containing UTF-16 "Forza.iso" +
-  // fragmented "Split.iso" (rejected). UDF finds more entries -> UDF wins!
+  // Case A: UDF + ISO-9660 bridge + FE/EFE/inline/UTF-16 + fragmented + unrecorded extent +
+  // short extent sum + bounded 1 GiB directory extent (I3).
   {
     FakeDiscOps ops;
     SparseDisc& d = ops.drives["/dev/cd2"];
-    d.media_bytes = 128ULL * 1024 * 1024;
+    d.media_bytes = 2ULL * 1024 * 1024 * 1024;  // 2 GiB sparse
     const uint32_t part_start = 300;
 
-    // Place Halo 3 at partition block 100..228 (contiguous 2 extents: 64 + 64 sectors)
-    const uint64_t halo_off = uint64_t(part_start + 100) * 2048;
-    WriteGdfxPartition(d, halo_off, 0, "4D5307E6");
-    // Place Forza at partition block 300..428 (128 sectors)
-    const uint64_t forza_off = uint64_t(part_start + 300) * 2048;
-    WriteGdfxPartition(d, forza_off, 0, "4D530910");
+    WriteGdfxPartition(d, uint64_t(part_start + 100) * 2048, 0, "4D5307E6");
+    WriteGdfxPartition(d, uint64_t(part_start + 300) * 2048, 0, "4D530910");
 
-    // ISO-9660 bridge side with 8.3 name pointing at Halo 3
     std::vector<uint8_t> iso_root;
     AppendIsoDirRecord(iso_root, "HALO_3.ISO;1", part_start + 100, 128 * 2048, 0x00);
     d.Write(20ULL * 2048, iso_root.data(), iso_root.size());
     WriteIsoPvd(d, "BRIDGE_DVD", 20, uint32_t(iso_root.size()));
 
-    // UDF side: FSD at block 0, root ICB at block 1, root dir data at block 2
     WriteUdfBoilerplate(d, part_start, 0, 1);
 
     std::vector<uint8_t> udf_root;
-    AppendUdfFid(udf_root, "", 1, 0x0A);                  // parent (ignored)
-    AppendUdfFid(udf_root, "Halo 3.iso", 10, 0x00);       // 8-bit CS0 -> EFE Long AD
-    AppendUdfFid(udf_root, "Split.iso", 11, 0x00);        // fragmented -> rejected
-    AppendUdfFid(udf_root, "Deleted.iso", 10, 0x04);      // deleted -> ignored
-    AppendUdfFid(udf_root, "Racing", 12, 0x02);           // inline subdir (ad_type == 3)
+    AppendUdfFid(udf_root, "", 1, 0x0A);
+    AppendUdfFid(udf_root, "Halo 3.iso", 10, 0x00);
+    AppendUdfFid(udf_root, "Split.iso", 11, 0x00);
+    AppendUdfFid(udf_root, "Deleted.iso", 10, 0x04);
+    AppendUdfFid(udf_root, "Unrecorded.iso", 14, 0x00);  // extent type 1 -> rejected
+    AppendUdfFid(udf_root, "ShortSum.iso", 15, 0x00);    // extent sum < file_len -> rejected
+    AppendUdfFid(udf_root, "Racing", 12, 0x02);
     d.Write((uint64_t(part_start) + 2) * 2048, udf_root.data(), udf_root.size());
-    WriteUdfFe(d, part_start, 1, 0x105, true, 0, udf_root.size(), {{2, uint32_t(udf_root.size())}});
+    // I3 test: root directory info_len = udf_root.size() (< 2048), but extent claims ~1 GiB!
+    // Must be bounded by info_len rounded up to 2048 (never read/allocate 1 GiB).
+    WriteUdfFe(d, part_start, 1, 0x105, true, 0, udf_root.size(), {{2, 0x3FFFF800U}});
 
-    // Block 10: Halo 3.iso (EFE 0x10A, Long AD, 2 contiguous extents)
     WriteUdfFe(d, part_start, 10, 0x10A, false, 1, 128 * 2048,
                {{100, 64 * 2048}, {164, 64 * 2048}});
-    // Block 11: Split.iso (FE 0x105, Short AD, 2 non-contiguous extents)
     WriteUdfFe(d, part_start, 11, 0x105, false, 0, 128 * 2048,
                {{500, 64 * 2048}, {700, 64 * 2048}});
-    // Block 12: Racing subdir with inline FIDs (ad_type == 3) & UTF-16 "Forza.iso"
+    // Block 14: extent type 1 (top 2 bits = 01 -> unrecorded, must be rejected)
+    WriteUdfFe(d, part_start, 14, 0x105, false, 0, 128 * 2048,
+               {{100, (1U << 30) | (128 * 2048)}});
+    // Block 15: extent sum (64 sectors) < file_len (128 sectors) -> rejected
+    WriteUdfFe(d, part_start, 15, 0x105, false, 0, 128 * 2048, {{100, 64 * 2048}});
+
     std::vector<uint8_t> sub_fids;
     AppendUdfFid(sub_fids, "Forza.iso", 13, 0x00, true);
     WriteUdfFe(d, part_start, 12, 0x105, true, 3, sub_fids.size(), {}, sub_fids);
-    // Block 13: Forza.iso (FE 0x105, Short AD)
     WriteUdfFe(d, part_start, 13, 0x105, false, 0, 128 * 2048, {{300, 128 * 2048}});
 
+    ops.ResetCounters();
     host_log::Clear();
     const auto res = disc_scan::ScanWithOps(tmp_root / "udf_bridge", FakeReadTitleId, ops, 1);
+    CHECK(ops.max_pread_size <= 2048);  // I3: 1 GiB dir extent was capped to 2048 B!
     CHECK(res.games.size() == 2);
     CHECK(host_log::HasSubstring("Split.iso is stored in pieces; not launchable from the disc"));
+    CHECK(host_log::HasSubstring("ShortSum.iso is stored in pieces; not launchable from the disc"));
 
     bool saw_halo = false, saw_forza = false;
     for (const auto& g : res.games) {
@@ -797,33 +796,97 @@ static void TestUdfAndBridgePreference(const fs::path& tmp_root) {
     CHECK(saw_halo && saw_forza);
   }
 
-  // Case B: UDF 2.50 metadata partition (Type 1 map followed by Type 2 metadata map)
+  // Case B (I1): real ECMA-167 UDF 2.50 LVD layout:
+  //   0x108 MapTableLength = 70, 0x10C NumberOfPartitionMaps = 2
+  //   map 0: Type 1 (len 6), map 1: Type 2 Metadata Partition (len 64).
   {
     FakeDiscOps ops;
     SparseDisc& d = ops.drives["/dev/cd0"];
     d.media_bytes = 64ULL * 1024 * 1024;
     std::vector<uint8_t> maps(70, 0);
     maps[0] = 1;
-    maps[1] = 6;   // map 0: Type 1 (6 bytes)
+    maps[1] = 6;
     maps[6] = 2;
-    maps[7] = 64;  // map 1: Type 2 Metadata Partition (64 bytes)
-    WriteUdfBoilerplate(d, 300, 0, 1, maps);
+    maps[7] = 64;
+    WriteUdfBoilerplate(d, 300, 0, 1, maps, /*num_partition_maps=*/2, /*fsd_part_ref=*/0);
 
     host_log::Clear();
     const auto res = disc_scan::ScanWithOps(tmp_root / "udf_meta", FakeReadTitleId, ops, 1);
     CHECK(res.games.empty());
     CHECK(host_log::HasSubstring("UDF partition map type 2 (metadata partition) not supported"));
   }
+
+  // Case C (I1): non-zero FSD partition reference (LVD 0x100 = 1) rejected cleanly.
+  {
+    FakeDiscOps ops;
+    SparseDisc& d = ops.drives["/dev/cd0"];
+    d.media_bytes = 64ULL * 1024 * 1024;
+    WriteUdfBoilerplate(d, 300, 0, 1, {1, 6, 0, 0, 0, 0}, /*num_partition_maps=*/1,
+                        /*fsd_part_ref=*/1);
+
+    host_log::Clear();
+    const auto res = disc_scan::ScanWithOps(tmp_root / "udf_partref", FakeReadTitleId, ops, 1);
+    CHECK(res.games.empty());
+    CHECK(host_log::HasSubstring("UDF file set on partition 1 (metadata partition) not supported"));
+  }
+}
+
+static void TestCacheAndSkipProbeAndPruning(const fs::path& tmp_root) {
+  std::printf("== TestCacheAndSkipProbeAndPruning ==\n");
+  const fs::path folder = tmp_root / "cache_test";
+  disc_scan::ScanCache cache;
+  int title_id_calls = 0;
+  auto counting_tid = [&](const fs::path& p) {
+    ++title_id_calls;
+    return FakeReadTitleId(p);
+  };
+
+  FakeDiscOps ops;
+  SparseDisc& d = ops.drives["/dev/cd1"];
+  d.media_bytes = 4ULL * 1024 * 1024;
+  WriteGdfxPartition(d, 0, 0, "4D5307E6");
+
+  // 1st scan: full scan, calls read_title_id once, creates descriptor.
+  const auto r1 = disc_scan::ScanWithOps(folder, counting_tid, ops, 1, &cache);
+  CHECK(r1.games.size() == 1 && title_id_calls == 1);
+  const std::string first_desc = r1.games.empty() ? std::string{} : r1.games[0].descriptor;
+  CHECK(!first_desc.empty() && fs::exists(first_desc));
+
+  // 2nd scan with same disc: per-drive cache HIT -> read_title_id NOT called again!
+  ops.ResetCounters();
+  const auto r2 = disc_scan::ScanWithOps(folder, counting_tid, ops, 1, &cache);
+  CHECK(r2.games.size() == 1 && title_id_calls == 1);
+  CHECK(r2.games[0].descriptor == first_desc && r2.games[0].title_id == "4D5307E6");
+  CHECK(ops.pread_calls <= 6);  // quick probe only, no GDFX root/XEX walk!
+
+  // SkipProbeScope (automatic / cover-finish refresh): ZERO drive syscalls!
+  ops.ResetCounters();
+  {
+    disc_scan::SkipProbeScope skip(true);
+    const auto r3 = disc_scan::ScanWithOps(folder, counting_tid, ops, 1, &cache);
+    CHECK(r3.games.size() == 1 && r3.games[0].descriptor == first_desc);
+    CHECK(ops.stat_calls == 0 && ops.pread_calls == 0);
+  }
+
+  // Swap disc to a different game -> cache MISS, new descriptor created, old descriptor pruned!
+  d.sectors.clear();
+  d.media_bytes = 8ULL * 1024 * 1024;
+  WriteGdfxPartition(d, 0, 0, "45410950");
+  const auto r4 = disc_scan::ScanWithOps(folder, counting_tid, ops, 1, &cache);
+  CHECK(r4.games.size() == 1 && title_id_calls == 2);
+  CHECK(r4.games[0].title_id == "45410950");
+  CHECK(r4.games[0].descriptor != first_desc);
+  CHECK(fs::exists(r4.games[0].descriptor));
+  CHECK(!fs::exists(first_desc));  // stale descriptor pruned!
 }
 
 static void TestPressedOriginalAndErrorsAndRelayFallback(const fs::path& tmp_root) {
   std::printf("== TestPressedOriginalAndErrorsAndRelayFallback ==\n");
 
-  // 1. Pressed original Xbox 360 disc: ISO-9660 volume "XGD2DVD_NTSC", visible media < 64 MiB
   {
     FakeDiscOps ops;
     SparseDisc& d = ops.drives["/dev/cd0"];
-    d.media_bytes = 5ULL * 1024 * 1024;  // 5 MiB video partition
+    d.media_bytes = 5ULL * 1024 * 1024;
     std::vector<uint8_t> empty_root;
     AppendIsoDirRecord(empty_root, std::string(1, '\0'), 20, 2048, 0x02);
     d.Write(20ULL * 2048, empty_root.data(), empty_root.size());
@@ -837,7 +900,6 @@ static void TestPressedOriginalAndErrorsAndRelayFallback(const fs::path& tmp_roo
         "pressed Xbox 360 disc (XGD2DVD_NTSC); this drive does not give access to the game"));
   }
 
-  // 2. Plain non-game DVD -> "nothing" note
   {
     FakeDiscOps ops;
     SparseDisc& d = ops.drives["/dev/cd0"];
@@ -854,13 +916,12 @@ static void TestPressedOriginalAndErrorsAndRelayFallback(const fs::path& tmp_roo
     CHECK(host_log::HasSubstring("no game found (volume \"MOVIE_DVD\")"));
   }
 
-  // 3. Direct open failures (EACCES, wrong sector size, misaligned media) + no drives notice
   {
     FakeDiscOps ops;
     ops.drives["/dev/cd0"].open_errno = EACCES;
     ops.drives["/dev/cd1"].media_bytes = 4 * 1024 * 1024;
-    ops.drives["/dev/cd1"].sector_bytes = 512;  // wrong sector size
-    ops.drives["/dev/cd2"].media_bytes = 2049;  // misaligned media
+    ops.drives["/dev/cd1"].sector_bytes = 512;
+    ops.drives["/dev/cd2"].media_bytes = 2049;
 
     host_log::Clear();
     const auto res = disc_scan::ScanWithOps(tmp_root / "bad_direct", FakeReadTitleId, ops, 1);
@@ -872,18 +933,18 @@ static void TestPressedOriginalAndErrorsAndRelayFallback(const fs::path& tmp_roo
     FakeDiscOps empty_ops;
     host_log::Clear();
     (void)disc_scan::ScanWithOps(tmp_root / "no_drives", FakeReadTitleId, empty_ops, 1);
-    CHECK(host_log::HasSubstring(
-        "DISC: no drive visible to the emulator; with a USB drive connected, send disc-helper.elf to port 9021"));
+    CHECK(host_log::HasSubstring("optional disc-helper.elf payload"));
+    CHECK(host_log::HasSubstring("9021"));
+    CHECK(host_log::HasSubstring("9302"));
   }
 
-  // 4. Sandboxed direct failure -> fallback to disc-helper relay over loopback TCP!
   {
     LoopbackRelayServer server;
     SparseDisc& d = server.drives[1];
     d.media_bytes = 2ULL * 1024 * 1024;
     WriteGdfxPartition(d, 0, 0, "425307E6");
 
-    FakeDiscOps sandbox_ops;  // no /dev/cd* visible inside sandbox
+    FakeDiscOps sandbox_ops;
     host_log::Clear();
     const auto res =
         disc_scan::ScanWithOps(tmp_root / "relay_fallback", FakeReadTitleId, sandbox_ops,
@@ -906,11 +967,15 @@ static void TestTreeWiring() {
                        std::istreambuf_iterator<char>());
   };
 
+  CHECK(XBOX360PS5_DISC_DRIVE_ENABLED == 1);
+
   const std::string launcher = read_all("src/launcher.cpp");
   CHECK(!launcher.empty());
   CHECK(launcher.find("#include \"disc_scan.hpp\"") != std::string::npos);
   CHECK(launcher.find("xbox360ps5::disc_scan::Scan(") != std::string::npos);
   CHECK(launcher.find("xbox360ps5::disc_scan::SizeText(") != std::string::npos);
+  CHECK(launcher.find("SkipProbeScope skip_disc(automatic)") != std::string::npos);
+  CHECK(launcher.find("SkipProbeScope skip_disc(true)") != std::string::npos);
   CHECK(launcher.find("\"original\"") != std::string::npos);
 
   const std::string mapped = read_all(".deps/xenia-canary/src/xenia/base/mapped_memory_posix.cc");
@@ -936,7 +1001,8 @@ int main() {
   TestRelayClient();
   TestBurnedGdfxAllOffsets(tmp_root);
   TestIso9660AndMultiExtent(tmp_root);
-  TestUdfAndBridgePreference(tmp_root);
+  TestUdfAndBridgeAndSafety(tmp_root);
+  TestCacheAndSkipProbeAndPruning(tmp_root);
   TestPressedOriginalAndErrorsAndRelayFallback(tmp_root);
   TestTreeWiring();
 
@@ -945,6 +1011,6 @@ int main() {
     std::printf("FAILED: %d check(s)\n", failures);
     return 1;
   }
-  std::printf("PASS: disc_relay, disc_scan (GDFX/ISO-9660/UDF/pressed/relay) and tree wiring\n");
+  std::printf("PASS: fix 237 disc_relay, disc_scan (GDFX/ISO-9660/UDF/cache/pressed/relay) and tree wiring\n");
   return 0;
 }
