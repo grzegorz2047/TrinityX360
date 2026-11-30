@@ -411,7 +411,9 @@ int main(void) {
   /* Clear any stale stop file left by a previous shutdown after taking the port. */
   if (g_stop_path && g_stop_path[0]) unlink(g_stop_path);
 
-  g_log_fd = open(g_log_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+  /* Open with O_APPEND alongside O_TRUNC so lines appended by duplicate launches
+     are never overwritten when this instance later logs shutdown. */
+  g_log_fd = open(g_log_path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0666);
   say("disc-helper listening on 127.0.0.1:%d", g_port);
   notify("TrinityX360 disc helper ready (port 9302)");
 
