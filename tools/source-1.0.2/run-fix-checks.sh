@@ -280,7 +280,7 @@ checks=(
   check-null-device-cluster.cpp    # fix 226d
   check-display-request.cpp        # fix 227
   check-xex-load-headers.cpp       # fix 230
-  check-cover-cache.cpp            # fix 231
+  check-cover-cache.cpp            # fixes 231, 231b
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -537,7 +537,7 @@ declare -A fix_of=(
   [check-null-device-cluster.cpp]=226d
   [check-display-request.cpp]=227
   [check-xex-load-headers.cpp]="230"
-  [check-cover-cache.cpp]=231
+  [check-cover-cache.cpp]="231 231b"
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
 # line in build/fix-checks/<check>.includes for compile-one.sh.
