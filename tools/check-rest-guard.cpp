@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: MIT
 // Host check of fix 238 (tools/source-1.0.2/fixes/238-rest-mode-guard.patch, issue #96): the rest
 // guard. Drives the real include/xbox360ps5/rest_guard.hpp (the switch, the packed reading, the
-// Tracker's suspend gap, away and grace rules, the gates, PlanExit, SkipSecond, the log lines),
+// Tracker's suspend gap, away and grace rules (the long grace after a rest mode, the short one
+// after the home screen, steady progress), the breaks, the gates (Stopped at the wake), the exit's
+// hold (only a refusal releases it, or 15 s), PlanExit, SampleSecond, the log lines),
 // fix 238's parts of hang_watch.hpp (Watcher::Rebase), frame_watch.hpp (FrameWatch::Rebase) and
 // frame_cost.hpp (GpuBusy after the GPU's counter restarted), then reads the assembled tree (run
 // from its root) for the wiring: every LoadExec quiesces first, the window paints nothing while
 // held, the only SIGUSR2 senders are gated, the GPU thread holds and drains without a wait of its
-// own, the exit checkpoint asks PlanExit, the pad poll publishes, and the monitor never submits.
+// own, the exit checkpoint asks PlanExit, the pad poll publishes, the monitor never submits, its
+// tick never writes or idles a queue (a slow sync read as a rest mode), the queues are idled only
+// at an exit, and the Vulkan device is held for the emulator's whole scope (the return to the
+// menu's LoadExec too).
 // A tree without fix 238 (assemble.py --skip-fix 238) has no rest_guard.hpp: nothing to check,
 // unless its SOURCES.json lists fix 238 as applied (then the header is missing: a failure).
 #undef NDEBUG
@@ -124,6 +129,10 @@ void CheckDetector() {
   // A second stop during the grace starts it again (the 20-30 s pause after a wake).
   Expect(t.Tick(at + 8000) == 8000 && t.grace_start() == at + 8000, "a stop during the grace restarts it");
   Expect(t.resumes() == 2, "both stops counted");
+  Expect(t.breaks() == 2 && t.grace_after_rest() && t.grace_min_ms() == rg::kGraceMinMs,
+         "each resume is a break; the long grace");
+  // Ticks from two threads under one lock, in either order: an earlier one is no gap.
+  Expect(t.Tick(at + 8000 - 50) == 0 && t.Tick(at + 8100) == 0, "an earlier tick is no gap, nor the next");
 
   // A gap while away: resumed, still away; the grace starts when the app is back on top.
   rg::Tracker a;
@@ -136,6 +145,9 @@ void CheckDetector() {
              a.grace_start() == 4628300,
          "back on top: the grace starts");
   Expect(a.away_ms() == 4628300 - 100, "away from the first background reading");
+  Expect(a.grace_after_rest() && a.grace_min_ms() == 15000 && a.grace_settle_ms() == 5000,
+         "a rest mode fell into the away: the long grace");
+  Expect(a.breaks() == 3, "away, the resume, back: three breaks");
   // resumed is sticky.
   for (uint64_t now = 4628400; now < 4628400 + 200000; now += 100) a.Advance(now, rg::Progress());
   Expect(a.state() == rg::State::kPresent && a.resumed(), "the grace ends; resumed stays");
@@ -199,13 +211,15 @@ void CheckAway() {
   Expect(confirm_fresh.Confirm(50, Background()) == T::kNone, "Confirm keeps fail-open too");
 }
 
-// Steps the grace with a tick every 100 ms from `from` to `to`; unsteady at the listed times.
-T StepGrace(rg::Tracker& t, uint64_t from, uint64_t to, uint64_t unsteady_at = UINT64_MAX, bool gpu_moves = true,
-            uint64_t* ended = nullptr) {
+// Steps the grace with a tick every 100 ms from `from` to `to`; the UI loop stands still from
+// still_from to still_to (inclusive); the GPU thread moves every gpu_every-th tick (0: never).
+T StepGrace(rg::Tracker& t, uint64_t from, uint64_t to, uint64_t still_from = UINT64_MAX, bool gpu_moves = true,
+            uint64_t* ended = nullptr, uint64_t still_to = 0, uint64_t gpu_every = 1) {
+  if (still_to < still_from) still_to = still_from;
   for (uint64_t now = from; now <= to; now += 100) {
     rg::Progress p;
-    p.gpu_moved = gpu_moves;
-    if (now == unsteady_at) p.ui_moved = false;
+    p.gpu_moved = gpu_moves && gpu_every && (now / 100) % gpu_every == 0;
+    if (now >= still_from && now <= still_to) p.ui_moved = false;
     const T step = t.Advance(now, p);
     if (step != T::kNone) {
       if (ended) *ended = now;
@@ -234,8 +248,27 @@ void CheckGrace() {
   {
     rg::Tracker t = fresh();
     uint64_t ended = 0;
-    Expect(StepGrace(t, 6100, 6000 + 30000, 6000 + 14000, true, &ended) == T::kGraceOver && ended == 6000 + 19000,
-           "an unsteady tick at 14 s moves the end to 19 s");
+    Expect(StepGrace(t, 6100, 6000 + 30000, 6000 + 14000, true, &ended) == T::kGraceOver && ended == 6000 + 15000,
+           "one unmoved tick (a frame bound by its fences) is still steady");
+  }
+  {
+    // The UI loop stands 13.0-14.5 s (last moved at 12.9 s): unsteady from 14.0 s to 14.5 s.
+    rg::Tracker t = fresh();
+    uint64_t ended = 0;
+    Expect(StepGrace(t, 6100, 6000 + 30000, 6000 + 13000, true, &ended, 6000 + 14500) == T::kGraceOver &&
+               ended == 6000 + 19500,
+           "a stand of over 1 s moves the end 5 s past it");
+  }
+  {
+    // 1.0 s exactly between two moves is steady; the GPU thread moves once a second.
+    rg::Tracker t = fresh();
+    uint64_t ended = 0;
+    Expect(StepGrace(t, 6100, 6000 + 30000, UINT64_MAX, true, &ended, 0, 10) == T::kGraceOver &&
+               ended == 6000 + 15000,
+           "a GPU thread that moves once a second is steady");
+    rg::Tracker slow = fresh();
+    Expect(StepGrace(slow, 6100, 6000 + 130000, UINT64_MAX, true, &ended, 0, 12) == T::kGraceCapped,
+           "one that moves every 1.2 s is not: the cap");
   }
   {
     rg::Tracker t = fresh();
@@ -266,6 +299,42 @@ void CheckGrace() {
            "a stop in the grace starts it again");
     Expect(t.epoch() == 1, "one epoch");
   }
+  {
+    // The home screen without a rest mode: the short grace, 3 s and 2 s of steady progress.
+    rg::Tracker t;
+    t.Tick(0);
+    t.Read(0, OnTop());
+    t.Read(100, Background());
+    Expect(t.Read(400, Background()) == T::kAway && t.breaks() == 1, "away: a break");
+    for (uint64_t now = 100; now <= 30000; now += 100) t.Tick(now);
+    Expect(t.Read(30000, OnTop()) == T::kBackOnTop && !t.grace_after_rest() && t.grace_min_ms() == 3000 &&
+               t.grace_settle_ms() == 2000 && t.breaks() == 2,
+           "back without a rest: the short grace, a break");
+    uint64_t ended = 0;
+    Expect(StepGrace(t, 30100, 40000, UINT64_MAX, true, &ended) == T::kGraceOver && ended == 33000,
+           "over at 3 s with steady progress");
+    Expect(t.epoch() == 1 && !t.Quiet(), "the epoch moves");
+  }
+  {
+    // A short grace that a rest mode interrupts becomes the long one.
+    rg::Tracker t;
+    t.Tick(0);
+    t.Read(0, OnTop());
+    t.Read(100, Background());
+    t.Read(400, Background());
+    t.Tick(1000);
+    Expect(t.Read(1000, OnTop()) == T::kBackOnTop && !t.grace_after_rest(), "short");
+    t.Tick(2000);
+    Expect(t.Tick(9000) == 7000 && t.grace_after_rest() && t.grace_start() == 9000, "a rest in it: long, from the wake");
+    uint64_t ended = 0;
+    Expect(StepGrace(t, 9100, 40000, UINT64_MAX, true, &ended) == T::kGraceOver && ended == 9000 + 15000,
+           "and it ends at 15 s");
+    // An away after the rest, without a new one: the short grace again.
+    t.Read(50000, Background());
+    t.Read(50300, Background());
+    Expect(t.Away(), "away");
+    Expect(t.Read(51000, OnTop()) == T::kBackOnTop && !t.grace_after_rest(), "back: short (no rest in this away)");
+  }
 }
 
 void CheckGates() {
@@ -288,11 +357,35 @@ void CheckGates() {
   rg::hold_requested.store(true);
   Expect(rg::HoldGpu() && rg::HoldFlips(), "the exit's hold holds the GPU and the flips");
   Expect(rg::ReleaseExitHold() && !rg::HoldGpu() && !rg::exit_hold.load(), "a refused LoadExec releases it");
+  // Only an error releases the exit's hold; the monitor lets go 15 s later.
+  Expect(!rg::RefusedLoadExec(0) && rg::RefusedLoadExec(-2147352567) && rg::RefusedLoadExec(1),
+         "LoadExec's 0 keeps the hold, an error releases it");
+  Expect(!rg::ExitHoldExpired(1000, 0) && !rg::ExitHoldExpired(1000 + 14999, 1000) &&
+             rg::ExitHoldExpired(1000 + 15000, 1000) && !rg::ExitHoldExpired(500, 1000),
+         "the exit's hold expires 15 s after it was taken");
+  // The wake: the monitor's last tick 5 s old or more is quiet, before it ran.
+  rg::last_tick_ms.store(0);
+  Expect(!rg::Stopped(1000000) && !rg::QuietAt(1000000), "no monitor: never stopped");
+  rg::last_tick_ms.store(1000);
+  Expect(!rg::Stopped(1000 + 4999) && rg::Stopped(1000 + 5000) && rg::QuietAt(1000 + 5000) && !rg::Stopped(900),
+         "a tick 5 s old: stopped");
+  rg::last_tick_ms.store(rg::SteadyMs() - 6000);
+  Expect(rg::SignalsQuiet(), "stopped: no signals");
+  rg::last_tick_ms.store(rg::SteadyMs());
+  Expect(!rg::SignalsQuiet(), "ticking: signals as before");
+  rg::last_tick_ms.store(0);
+  Expect(rg::SteadyMs() >= hw::NowMs() - 1 && rg::SteadyMs() <= hw::NowMs() + 1000, "one clock with the hang watch");
+  // The one-second sample.
+  using K = rg::SampleKind;
   uint32_t seen = 0;
-  Expect(!rg::SkipSecond(false, 0, &seen), "on top, same epoch: the second counts");
-  Expect(rg::SkipSecond(true, 0, &seen), "quiet: skipped");
-  Expect(rg::SkipSecond(false, 1, &seen) && seen == 1, "the second the grace ended: skipped, epoch taken");
-  Expect(!rg::SkipSecond(false, 1, &seen), "then counted again");
+  Expect(rg::SampleSecond(false, false, false, 0, &seen) == K::kCount, "on top, no break: the second counts");
+  Expect(rg::SampleSecond(true, true, false, 1, &seen) == K::kSkip && seen == 1, "away: skipped");
+  Expect(rg::SampleSecond(true, true, false, 1, &seen) == K::kSkip, "still away: skipped");
+  Expect(rg::SampleSecond(false, true, false, 2, &seen) == K::kSkip && seen == 2, "the second that spans the return: skipped");
+  Expect(rg::SampleSecond(false, true, false, 2, &seen) == K::kNoVerdicts, "in the grace: counted, no verdicts");
+  Expect(rg::SampleSecond(false, false, true, 2, &seen) == K::kSkip, "stopped (the wake before the tick): skipped");
+  Expect(rg::SampleSecond(false, true, false, 3, &seen) == K::kSkip && seen == 3, "a resume while on top: skipped");
+  Expect(rg::SampleSecond(false, false, false, 3, &seen) == K::kCount, "the grace over: counted as before");
 }
 
 void CheckExitPlan() {
@@ -409,22 +502,24 @@ void CheckLines() {
   const std::vector<std::string> lines = {
       rg::StartLine(rg::kOn, true), rg::StartLine(rg::kOn, false), rg::StartLine(rg::kNoHold, true), rg::OffLine(),
       rg::AwayLine(123.4, Background(9), true), rg::AwayLine(1, Overlaid(), false), rg::ResumedLine(4628200),
-      rg::BackOnTopLine(37000), rg::GraceOverLine(15000, 4700.2), rg::GraceCappedLine(12, 0, 1200, 4800),
-      rg::DrainedLine(12, 41000, 41000, 3), rg::DrainedLine(2000, 40998, 41000, -1),
-      rg::DrainedLine(5, 1, 1, -2), rg::NotDrainedLine(40998, 41000), rg::NotStoppedLine("submit", 2100),
-      rg::NotStoppedLine(nullptr, 0), rg::QueuesNotIdleLine(), rg::ReleasedLine(37000, 2312),
+      rg::BackOnTopLine(37000, true), rg::BackOnTopLine(37000, false), rg::GraceOverLine(15000, 5000, 4700.2),
+      rg::GraceCappedLine(12, 0, 1200, 4800), rg::DrainedLine(12, 41000, 41000), rg::HeldNoGpuLine(),
+      rg::NotDrainedLine(40998, 41000), rg::NotStoppedLine("submit", 2100),
+      rg::NotStoppedLine(nullptr, 0), rg::ReleasedLine(37000, 2312), rg::ExitStillRunningLine(15000),
+      rg::ExitQuiescedLine("PROCESS LoadExec(exit) from canary_game_main.cpp:5124", 0, true, 0, 0, -2, 3),
       rg::CounterRestartLine(1), rg::StallQuietLine(), rg::StallNoProbesLine(), rg::MeasureQuietLine(),
       rg::CheckpointSkippedLine(2400, "fence"), rg::CheckpointSkippedLine(2400, nullptr),
       rg::ExitQuiescedLine("PROCESS LoadExec(exit) from canary_game_main.cpp:5124", 40, true, 41000, 41000, 6, 52),
-      rg::ExitNotQuiescedLine(false, false), rg::ExitRefusedLine()};
+      rg::ExitNotQuiescedLine(false, false), rg::ExitRefusedLine(-2147352567)};
   for (const auto& line : lines) Expect(Fits(line, 399), "a line fits its buffer, uncut: " + line);
   const std::vector<std::string> hang = {rg::HangQuietLine(), rg::HangDueAwayLine(), rg::HangWatchingAgainLine(4712.5),
                                          rg::HangNoProbesLine()};
   for (const auto& line : hang)
     Expect(Fits(line, 380) && line.rfind("HANG watch (fix 238): ", 0) == 0, "a hang-watch line fits HangWatchRaw: " + line);
   Expect(rg::StartLine(rg::kOn, true) ==
-             "Rest guard (fix 238): on; a tick every 100 ms, a stop of 5 s or more is a suspend; grace 15 s, then 5 s "
-             "of steady progress (120 s at most); GPU and picture held while away; status call found",
+             "Rest guard (fix 238): on; a tick every 100 ms, a stop of 5 s or more is a suspend; grace 15 s after a "
+             "rest mode (3 s after the home screen), then 5 s (2 s) of steady progress, 120 s at most; GPU and picture "
+             "held while away; status call found",
          "the start line");
   Expect(rg::AwayLine(123.4, Background(9), true) ==
              "Rest guard (fix 238): away at +123.4 s (the system is in front: background 1, overlaid 0, eventNum 9); "
@@ -432,15 +527,26 @@ void CheckLines() {
          "the away line");
   Expect(rg::AwayLine(1, Overlaid(), false).find("; nothing held (no-hold)") != std::string::npos, "no-hold's away");
   Expect(rg::ResumedLine(4628200).find("resumed after 4628.2 s") != std::string::npos, "the resume's length");
-  Expect(rg::BackOnTopLine(37000).find("back on top after 37.0 s away") != std::string::npos, "back on top");
-  Expect(rg::GraceOverLine(15000, 4700.2).find("grace over after 15.0 s") != std::string::npos &&
-             rg::GraceOverLine(15000, 4700.2).find("measure from +4700.2 s") != std::string::npos,
+  Expect(rg::BackOnTopLine(37000, true).find("back on top after 37.0 s away (a rest mode fell into it); watchdogs "
+                                             "quiet for at least 15 s and until the game moves steadily for 5 s") !=
+             std::string::npos,
+         "back on top after a rest");
+  Expect(rg::BackOnTopLine(37000, false).find("(no rest mode); watchdogs quiet for at least 3 s and until the game moves "
+                                              "steadily for 2 s") != std::string::npos,
+         "back on top from the home screen");
+  Expect(rg::GraceOverLine(2000 + 1000, 2000, 4700.2).find("grace over after 3.0 s (UI loop and GPU thread moving for 2 s)") !=
+                 std::string::npos &&
+             rg::GraceOverLine(15000, 5000, 4700.2).find("measure from +4700.2 s") != std::string::npos,
          "the grace's end");
-  Expect(rg::DrainedLine(12, 41000, 41000, 3) ==
+  Expect(rg::DrainedLine(12, 41000, 41000) ==
              "GPU hold (fix 238): the GPU thread stopped taking work; drained in 12 ms (submission 41000 of 41000 "
-             "complete); queues idle in 3 ms",
-         "the drain line");
-  Expect(rg::DrainedLine(2000, 1, 2, -1).find("queues not idle in the bound") != std::string::npos, "not idle");
+             "complete)",
+         "the drain line: no queue idled while away");
+  Expect(rg::ExitQuiescedLine("x", 0, true, 0, 0, -2, 3).find("no Vulkan device to idle (the graphics system is gone)") !=
+             std::string::npos,
+         "an exit after main returned says why there is no device");
+  Expect(rg::ExitRefusedLine(-2147352567) == "Exit (fix 238): LoadExec refused (80020009); the hold is released",
+         "the refusal's code");
   Expect(rg::NotStoppedLine("submit", 2100).find("(it is in submit for 2100 ms)") != std::string::npos, "stuck call");
   Expect(rg::ReleasedLine(37000, 2312).find("released after 37.0 s held; the picture resumes (2312 paints skipped)") !=
              std::string::npos,
@@ -503,7 +609,10 @@ void CheckTreeWiring() {
   Expect(Before(loadexec, "xbox360ps5::rest_guard::BeforeExit(text);", "xbox360ps5::Stage(text);") &&
              Before(loadexec, "xbox360ps5::rest_guard::BeforeExit(text);", "(sceSystemServiceLoadExec)(path, argv)"),
          "LoadExecLogged calls BeforeExit before Stage and LoadExec");
-  Expect(loadexec.find("ReleaseExitHold()") != std::string::npos, "a refused LoadExec releases the hold");
+  Expect(Before(loadexec, "(sceSystemServiceLoadExec)(path, argv)",
+                "if (xbox360ps5::rest_guard::RefusedLoadExec(result) && xbox360ps5::rest_guard::ReleaseExitHold())") &&
+             loadexec.find("~RefusedRelease") == std::string::npos,
+         "only a refused LoadExec (an error) releases the hold, after it returned");
   Expect(main_cpp.find("#define sceSystemServiceLoadExec(path, argv) LoadExecLogged(path, argv, __LINE__)") !=
              std::string::npos,
          "every later LoadExec goes through the macro");
@@ -516,11 +625,43 @@ void CheckTreeWiring() {
   for (const char* banned : {"vkQueueSubmit", "vkCreateFence", "vkWaitForFences", "AwaitAllQueueOperationsCompletion"})
     Expect(monitor.find(banned) == std::string::npos, std::string("the monitor never calls ") + banned);
   Expect(monitor.find("vkQueueWaitIdle(") != std::string::npos, "the queues are idled with vkQueueWaitIdle");
+  // The tick: decisions only (finding: a slow sync or an idle wait on it read as a rest mode).
+  const std::string tick = Between(monitor, "void Monitor() {", "\n}\n");
+  Expect(!tick.empty() && tick.find("TickLocked(now, lines);") != std::string::npos && tick.find("Queue(lines);") != std::string::npos,
+         "the monitor ticks and queues its lines");
+  for (const char* banned : {" Line(", " Lines(", "StageBlock(", "QueuesIdle(", "WatchHold(", "DeviceMutex()", "XELOG"})
+    Expect(tick.find(banned) == std::string::npos, std::string("the monitor's tick never calls ") + banned);
+  const std::string tick_locked = Between(monitor, "void TickLocked(", "\n}\n");
+  Expect(tick_locked.find("tracker.Tick(now_ms)") != std::string::npos &&
+             tick_locked.find("rg::last_tick_ms.store(now_ms") != std::string::npos,
+         "TickLocked ticks and publishes the tick's time");
+  const std::string confirm = Between(monitor, "bool Confirm() {", "\n}\n");
+  Expect(Before(confirm, "TickLocked(now, lines);", "tracker.Confirm(now, ReadStatus())") &&
+             confirm.find("Queue(lines);") != std::string::npos,
+         "Confirm checks the gap first (the wake before the monitor's tick)");
+  const std::string writer = Between(monitor, "void Writer() {", "\n}\n");
+  Expect(writer.find("Lines(taken);") != std::string::npos && writer.find("WatchHold(NowMs());") != std::string::npos,
+         "the writer writes the lines and watches the hold");
+  Expect(monitor.find("std::thread(Writer).detach();") != std::string::npos, "the writer starts");
+  const std::string watch_hold = Between(monitor, "void WatchHold(uint64_t now) {", "\n}\n");
+  Expect(!watch_hold.empty() && watch_hold.find("QueuesIdle(") == std::string::npos,
+         "while away no queue is idled (only the GPU thread's own drain)");
+  const std::string quiesce = Between(monitor, "void QuiesceBeforeExit(const char* why) {", "\n}\n");
+  Expect(quiesce.find("QueuesIdle(left)") != std::string::npos && quiesce.find("rg::exit_hold_ms.store(start);") != std::string::npos &&
+             quiesce.find("FlushQueued();") != std::string::npos,
+         "the exit's quiesce idles the queues, times its hold and writes the queued lines");
+  Expect(Count(monitor, "QueuesIdle(") == 2, "QueuesIdle: its definition and the exit's call only");
+  Expect(tick.find("rg::ExitHoldExpired(now, exit_since) && rg::ReleaseExitHold()") != std::string::npos,
+         "the monitor lets go of an exit's hold 15 s on");
   Expect(monitor.find("XBOX360PS5_DATA_ROOT \"/rest-guard.txt\"") != std::string::npos, "the switch file");
   Expect(monitor.find("rg::before_exit.store(&QuiesceBeforeExit") != std::string::npos, "the exit hook is set");
   Expect(Before(main_cpp, "XELOGW(\"Logs: {}\", game_log->session.Path().string());", "rest238::Start();"),
          "the monitor starts after the Logs line");
-  Expect(main_cpp.find("rest238::Holding rest_holding(") != std::string::npos, "the Vulkan device is held for it");
+  Expect(Count(main_cpp, "rest238::Holding rest_holding(") == 1, "the Vulkan device is held for it, once");
+  Expect(Before(main_cpp, "XELOGI(\"ENGINE SETUP {:08X}\", status);", "rest238::Holding rest_holding(") &&
+             Before(main_cpp, "rest238::Holding rest_holding(", "if (status) { recover_gl_initialization(); result = 4; }") &&
+             Before(main_cpp, "rest238::Holding rest_holding(", "XELOGI(\"ENGINE RESTART\");"),
+         "held in the emulator's scope, from its setup: the return to the menu's LoadExec comes before it ends");
 
   // Paint: nothing while held.
   const std::string paint = Between(main_cpp, "  void Paint() {", "\n  }\n");
@@ -535,8 +676,8 @@ void CheckTreeWiring() {
 
   // The hang watch.
   const std::string run = Between(main_cpp, "  void Run() {\n    namespace hw = xbox360ps5::hang_watch;", "\n  }\n  // The command processor's ring");
-  Expect(Before(run, "xbox360ps5::rest_guard::quiet.load(", "auto step = watcher.Observe(now);"),
-         "the hang watch is quiet before it observes");
+  Expect(Before(run, "if (xbox360ps5::rest_guard::QuietAt(now)) {", "auto step = watcher.Observe(now);"),
+         "the hang watch is quiet before it observes (at the wake too)");
   Expect(Before(run, "auto step = watcher.Observe(now);", "if (step.probe && rest238::Confirm())") &&
              Before(run, "if (step.probe && rest238::Confirm())", "HangWatchRawBatch(step.lines);"),
          "a due report is confirmed against the status first");
@@ -554,9 +695,15 @@ void CheckTreeWiring() {
   Expect(Before(main_cpp, "case xbox360ps5::FrameWatch::capture:\n                if (rest238::Confirm())",
                 "ReportStall(emulator, 1);"),
          "the STALL capture is confirmed first");
-  Expect(main_cpp.find("xbox360ps5::rest_guard::SkipSecond(") != std::string::npos &&
+  Expect(main_cpp.find("rest_sample = rg::SampleSecond(") != std::string::npos &&
+             main_cpp.find("rg::Stopped(rg::SteadyMs())") != std::string::npos &&
              main_cpp.find("frame_watch.Rebase(sampled_frames,") != std::string::npos,
-         "the one-second sample skips quiet seconds and rebases the frame watch");
+         "the one-second sample skips the seconds of an away, a return or a rest and rebases the frame watch");
+  Expect(main_cpp.find("if (rest_sample == xbox360ps5::rest_guard::SampleKind::kCount)  // fix 238: no verdict in the "
+                           "grace\n                xbox360ps5::auto_scale::session().watch.Gpu(") != std::string::npos &&
+             main_cpp.find("if (rest_sample == xbox360ps5::rest_guard::SampleKind::kCount)\n              "
+                           "NoteAutoScaleVerdict(xbox360ps5::auto_scale::session().watch.Second(") != std::string::npos,
+         "in the grace the frame rate counts but the automatic scale gets no verdict");
 
   // The exit checkpoint asks PlanExit after a rest.
   const std::string checkpoint = Between(main_cpp, "void CheckpointExitCache(", "RequestPipelineCacheSnapshot()");
@@ -576,6 +723,9 @@ void CheckTreeWiring() {
   // The disc-read-failure relaunch.
   Expect(Before(title_switch, "xbox360ps5::rest_guard::BeforeExit(", "sceSystemServiceLoadExec(\"/app0/eboot.bin\", nullptr)"),
          "RelaunchInto quiesces before its LoadExec");
+  Expect(title_switch.find("if (xbox360ps5::rest_guard::RefusedLoadExec(refused) && xbox360ps5::rest_guard::ReleaseExitHold())") !=
+             std::string::npos,
+         "RelaunchInto releases the hold only on an error");
 
   // The GPU thread.
   const std::string worker = Between(cp, "void CommandProcessor::WorkerThreadMain() {", "\n}\n");

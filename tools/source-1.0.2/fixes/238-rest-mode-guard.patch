@@ -116,10 +116,10 @@ index 6dae7c7..87ed9af 100644
  
 diff --git a/include/xbox360ps5/rest_guard.hpp b/include/xbox360ps5/rest_guard.hpp
 new file mode 100644
-index 0000000..faedd95
+index 0000000..f4418d8
 --- /dev/null
 +++ b/include/xbox360ps5/rest_guard.hpp
-@@ -0,0 +1,412 @@
+@@ -0,0 +1,488 @@
 +// SPDX-License-Identifier: MIT
 +// Fix 238 (tools/source-1.0.2/fixes/238-rest-mode-guard.patch, issue #96): the rest-mode guard.
 +//
@@ -135,22 +135,30 @@ index 0000000..faedd95
 +//     kAwayConfirmMs, once a reading has said "on top" (fix 190's fail-open rule), is Away;
 +//     after a resume the system's overlay counts as away too (PS button > control center >
 +//     Close). kMaxFailures failed readings in a row make the status unknown, never away.
-+//     Back on top, or at a resume while on top, comes Grace: at least kGraceMinMs, then until
-+//     the UI loop and the GPU thread have moved at every tick for kGraceSettleMs, kGraceMaxMs at
-+//     most; a new stop during it starts it again (a wake pauses the app 20-30 s on some
-+//     consoles). Its end moves `epoch`, from which the watchdogs measure again.
++//     Back on top, or at a resume while on top, comes Grace: after a rest mode at least
++//     kGraceMinMs, then until neither the UI loop nor the GPU thread has stood still for over
++//     kSteadyStopMs in kGraceSettleMs; after an away without a rest mode (the home screen)
++//     kGraceShortMinMs and kGraceShortSettleMs; kGraceMaxMs at most. A new stop during it starts
++//     it again (a wake pauses the app 20-30 s on some consoles). Its end moves `epoch`, from which
++//     the watchdogs measure again. Each away, return and resume moves `breaks`: the one-second
++//     sample drops the second that spans one (SampleSecond); in the grace it counts the frame
++//     rate but gives fix 163/217's automatic scale no verdict.
 +//   * Quiet (Away or Grace): no watchdog report, probe, shader dump or STALL capture. After a
-+//     resume no SIGUSR2 for the rest of the process (SignalsQuiet).
++//     resume no SIGUSR2 for the rest of the process (SignalsQuiet). A monitor tick older than
++//     kSuspendGapMs (the wake, before the monitor ran again) is quiet too (Stopped).
 +//   * The hold (Away, unless rest-guard.txt says no-hold, or an exit after a resume): the GPU
-+//     command thread drains (bounded) and parks, the window paints nothing; never a submission
-+//     of its own. BeforeExit: every LoadExec of the title first quiesces after a resume
-+//     (bounded); PlanExit is the exit's one decision.
++//     command thread ends the game's open submission, drains it (bounded) and parks, the window
++//     paints nothing; never a submission of fix 238's own. BeforeExit: every LoadExec of the
++//     title first quiesces after a resume (bounded; the queues are idled then, only then); the
++//     exit's hold stays unless LoadExec returns an error, or the process still runs
++//     kExitHoldMaxMs later; PlanExit is the exit's one decision.
 +// Nothing changes while the app is on top and no suspend happened: the gates read one relaxed
 +// atomic each.
 +#pragma once
 +#include <algorithm>
 +#include <atomic>
 +#include <cctype>
++#include <chrono>
 +#include <cstdarg>
 +#include <cstdint>
 +#include <cstdio>
@@ -170,6 +178,10 @@ index 0000000..faedd95
 +constexpr uint64_t kGraceMinMs = 15000;    // grace after the app is back on top
 +constexpr uint64_t kGraceSettleMs = 5000;  // and this long of steady progress
 +constexpr uint64_t kGraceMaxMs = 120000;   // the grace's cap
++constexpr uint64_t kGraceShortMinMs = 3000;     // after an away without a rest mode (home screen)
++constexpr uint64_t kGraceShortSettleMs = 2000;  // and this long of steady progress
++constexpr uint64_t kSteadyStopMs = 1000;   // a beat standing still longer: no steady progress
++constexpr uint64_t kExitHoldMaxMs = 15000; // LoadExec returned 0 and the process still runs: let go
 +constexpr uint64_t kDrainMs = 2000;        // the GPU drain's bound when the app goes away
 +constexpr uint64_t kExitQuiesceMs = 3000;  // the exit quiesce's bound
 +constexpr uint64_t kExitGpuStuckMs = 2000; // after a resume: a GPU thread this still skips the checkpoint
@@ -193,8 +205,12 @@ index 0000000..faedd95
 +inline std::atomic<bool> quiet{false};         // Away or Grace
 +inline std::atomic<uint32_t> epoch{0};         // moves at each grace end
 +inline std::atomic<bool> resumed{false};       // a suspend was seen in this process
++inline std::atomic<bool> away{false};          // Away (the one-second sample skips)
++inline std::atomic<uint32_t> breaks{0};        // moves at each away, return and resume
++inline std::atomic<uint64_t> last_tick_ms{0};  // the monitor's last tick (steady ms; 0: none)
 +inline std::atomic<bool> hold_requested{false};  // the GPU thread parks, the window paints nothing
 +inline std::atomic<bool> exit_hold{false};     // the hold of an exit's quiesce
++inline std::atomic<uint64_t> exit_hold_ms{0};  // when it was taken (steady ms)
 +// The GPU command thread's answer (CommandProcessor::HoldWhileAway).
 +inline std::atomic<bool> gpu_worker_running{false};
 +inline std::atomic<bool> gpu_parked{false}, gpu_drained{false};
@@ -211,21 +227,41 @@ index 0000000..faedd95
 +inline std::atomic<uint64_t> published{0}, published_ms{0};
 +
 +inline bool Enabled() { return mode.load(std::memory_order_relaxed) != kOff; }
++// Steady milliseconds, the clock of hang_watch::NowMs and the monitor.
++inline uint64_t SteadyMs() {
++  return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
++                      std::chrono::steady_clock::now().time_since_epoch())
++                      .count());
++}
++// The monitor has not ticked for kSuspendGapMs: the process was stopped and the monitor has not
++// run since (all threads wake together; the hang watch or the UI loop may come first). Never
++// without a monitor (fix 238 off: no tick at all).
++inline bool Stopped(uint64_t now_ms) {
++  const uint64_t at = last_tick_ms.load(std::memory_order_relaxed);
++  return at && now_ms > at && now_ms - at >= kSuspendGapMs;
++}
++// The watchdogs' gate: away, settling, or stopped and not yet ticked.
++inline bool QuietAt(uint64_t now_ms) { return quiet.load(std::memory_order_relaxed) || Stopped(now_ms); }
 +// The SIGUSR2 gate (crash_report.cpp ProbeThread and SampleThread).
 +inline bool SignalsQuiet() {
-+  return quiet.load(std::memory_order_relaxed) || resumed.load(std::memory_order_relaxed);
++  return quiet.load(std::memory_order_relaxed) || resumed.load(std::memory_order_relaxed) || Stopped(SteadyMs());
 +}
 +inline bool HoldGpu() { return hold_requested.load(std::memory_order_relaxed); }
 +inline bool HoldFlips() { return hold_requested.load(std::memory_order_relaxed); }
 +inline void BeforeExit(const char* why) {
 +  if (ExitHook hook = before_exit.load(std::memory_order_acquire)) hook(why);
 +}
-+// LoadExec came back (refused): the exit's hold goes, so the process can still run. True when
-+// there was one.
++// LoadExec returned an error (refused), or the process still runs kExitHoldMaxMs after the hold
++// was taken: the exit's hold goes, so the process can still run. True when there was one. A 0
++// keeps it: the system may be ending the process ("exit"), and the GPU must stay parked for it.
 +inline bool ReleaseExitHold() {
 +  if (!exit_hold.exchange(false)) return false;
 +  hold_requested.store(false);
 +  return true;
++}
++inline bool RefusedLoadExec(int result) { return result != 0; }
++inline bool ExitHoldExpired(uint64_t now_ms, uint64_t since_ms) {
++  return since_ms && now_ms > since_ms && now_ms - since_ms >= kExitHoldMaxMs;
 +}
 +
 +// A status reading: fix 190's flags and the record's first int32 (eventNum).
@@ -270,6 +306,8 @@ index 0000000..faedd95
 +  bool ui_moved = true;   // the UI loop's beat moved, or no game loop runs
 +  bool gpu_moved = true;  // the GPU thread's beat moved, or no GPU thread runs
 +};
++// b - a, 0 when b is earlier (two threads' readings under one lock, in either order).
++inline uint64_t Elapsed(uint64_t a, uint64_t b) { return b > a ? b - a : 0; }
 +
 +// The decision. Not thread-safe: the title calls it under one lock.
 +class Tracker {
@@ -281,12 +319,13 @@ index 0000000..faedd95
 +      last_tick_ = now_ms;
 +      return 0;
 +    }
-+    const uint64_t gap = now_ms > last_tick_ ? now_ms - last_tick_ : 0;
-+    last_tick_ = now_ms;
++    const uint64_t gap = Elapsed(last_tick_, now_ms);
++    if (now_ms > last_tick_) last_tick_ = now_ms;
 +    if (gap < kSuspendGapMs) return 0;
 +    resumed_ = true;
 +    ++resumes_;
-+    if (state_ != State::kAway) StartGrace(now_ms);  // on top or unknown: a fresh grace
++    ++breaks_;
++    if (state_ != State::kAway) StartGrace(now_ms, true);  // on top or unknown: a fresh grace
 +    return gap;
 +  }
 +  // A status reading (a failed call too).
@@ -309,7 +348,7 @@ index 0000000..faedd95
 +    }
 +    if (state_ == State::kAway) return Transition::kNone;
 +    if (!away_since_) away_since_ = now_ms;
-+    if (now_ms - away_since_ < kAwayConfirmMs) return Transition::kNone;
++    if (Elapsed(away_since_, now_ms) < kAwayConfirmMs) return Transition::kNone;
 +    return GoAway(away_since_);
 +  }
 +  // A synchronous reading before a watchdog acts: away at once (no kAwayConfirmMs wait).
@@ -322,15 +361,23 @@ index 0000000..faedd95
 +    if (!IsAway(r)) return Transition::kNone;
 +    return GoAway(away_since_ ? away_since_ : now_ms);
 +  }
-+  // Once a tick: the grace's progress.
++  // Once a tick: the grace's progress. Steady: neither beat has stood still for over
++  // kSteadyStopMs (a game bound by its GPU fences moves its beats less often than every tick).
 +  Transition Advance(uint64_t now_ms, const Progress& p) {
 +    if (state_ != State::kGrace) return Transition::kNone;
 +    ++grace_ticks_;
-+    if (p.ui_moved) ++ui_moved_ticks_;
-+    if (p.gpu_moved) ++gpu_moved_ticks_;
-+    if (!p.ui_moved || !p.gpu_moved) last_unsteady_ = now_ms;
-+    const uint64_t in_grace = now_ms - grace_start_;
-+    if (in_grace >= kGraceMinMs && now_ms - last_unsteady_ >= kGraceSettleMs)
++    if (p.ui_moved) {
++      ++ui_moved_ticks_;
++      ui_moved_ms_ = now_ms;
++    }
++    if (p.gpu_moved) {
++      ++gpu_moved_ticks_;
++      gpu_moved_ms_ = now_ms;
++    }
++    if (Elapsed(ui_moved_ms_, now_ms) > kSteadyStopMs || Elapsed(gpu_moved_ms_, now_ms) > kSteadyStopMs)
++      last_unsteady_ = now_ms;
++    const uint64_t in_grace = Elapsed(grace_start_, now_ms);
++    if (in_grace >= grace_min_ && Elapsed(last_unsteady_, now_ms) >= grace_settle_)
 +      return EndGrace(now_ms, Transition::kGraceOver);
 +    if (in_grace >= kGraceMaxMs) return EndGrace(now_ms, Transition::kGraceCapped);
 +    return Transition::kNone;
@@ -343,6 +390,10 @@ index 0000000..faedd95
 +  bool unknown() const { return unknown_; }
 +  uint32_t epoch() const { return epoch_; }
 +  uint32_t resumes() const { return resumes_; }
++  uint32_t breaks() const { return breaks_; }
++  bool grace_after_rest() const { return grace_min_ == kGraceMinMs; }
++  uint64_t grace_min_ms() const { return grace_min_; }
++  uint64_t grace_settle_ms() const { return grace_settle_; }
 +  uint64_t away_start() const { return away_start_; }
 +  uint64_t away_ms() const { return away_ms_; }
 +  uint64_t grace_start() const { return grace_start_; }
@@ -358,20 +409,28 @@ index 0000000..faedd95
 +    state_ = State::kAway;
 +    away_start_ = since_ms;
 +    away_since_ = 0;
++    resumes_at_away_ = resumes_;
++    ++breaks_;
 +    return Transition::kAway;
 +  }
++  // Back on top: the long grace when a rest mode fell into the away, else the short one.
 +  Transition Back(uint64_t now_ms) {
-+    away_ms_ = now_ms - away_start_;
-+    StartGrace(now_ms);
++    away_ms_ = Elapsed(away_start_, now_ms);
++    StartGrace(now_ms, resumes_ != resumes_at_away_);
++    ++breaks_;
 +    return Transition::kBackOnTop;
 +  }
-+  void StartGrace(uint64_t now_ms) {
++  void StartGrace(uint64_t now_ms, bool after_rest) {
++    // A short grace that a rest mode interrupts becomes the long one, never the other way.
++    const bool long_grace = after_rest || (state_ == State::kGrace && grace_min_ == kGraceMinMs);
 +    state_ = State::kGrace;
-+    grace_start_ = last_unsteady_ = now_ms;
++    grace_min_ = long_grace ? kGraceMinMs : kGraceShortMinMs;
++    grace_settle_ = long_grace ? kGraceSettleMs : kGraceShortSettleMs;
++    grace_start_ = last_unsteady_ = ui_moved_ms_ = gpu_moved_ms_ = now_ms;
 +    grace_ticks_ = ui_moved_ticks_ = gpu_moved_ticks_ = 0;
 +  }
 +  Transition EndGrace(uint64_t now_ms, Transition why) {
-+    grace_ms_ = now_ms - grace_start_;
++    grace_ms_ = Elapsed(grace_start_, now_ms);
 +    state_ = State::kPresent;
 +    ++epoch_;
 +    return why;
@@ -380,21 +439,28 @@ index 0000000..faedd95
 +  State state_ = State::kPresent;
 +  bool ticked_ = false, resumed_ = false, unknown_ = false, seen_on_top_ = false;
 +  int failures_ = 0;
-+  uint32_t epoch_ = 0, resumes_ = 0;
++  uint32_t epoch_ = 0, resumes_ = 0, resumes_at_away_ = 0, breaks_ = 0;
 +  uint64_t last_tick_ = 0, away_since_ = 0, away_start_ = 0, away_ms_ = 0;
 +  uint64_t grace_start_ = 0, last_unsteady_ = 0, grace_ms_ = 0;
++  uint64_t grace_min_ = kGraceMinMs, grace_settle_ = kGraceSettleMs, ui_moved_ms_ = 0, gpu_moved_ms_ = 0;
 +  uint64_t grace_ticks_ = 0, ui_moved_ticks_ = 0, gpu_moved_ticks_ = 0;
 +  Reading last_;
 +};
 +// The monitor's statics outlive exit()'s static destruction (its thread is never joined).
 +static_assert(std::is_trivially_destructible_v<Tracker>, "the tracker must survive exit()");
 +
-+// The game loop's one-second sample: skipped while quiet and in the second the grace ended (the
-+// watchdogs and the frame counters start again from it).
-+inline bool SkipSecond(bool now_quiet, uint32_t now_epoch, uint32_t* seen_epoch) {
-+  if (!now_quiet && now_epoch == *seen_epoch) return false;
-+  *seen_epoch = now_epoch;
-+  return true;
++// The game loop's one-second sample. kSkip: while away, while stopped (the wake before the
++// monitor's tick) and in the second that spans an away, a return or a resume (a rest mode's
++// "second" lasted 4628 s): the counters start again from it. kNoVerdicts: in the grace the frame
++// rate and the overlay count, but the automatic scale gets no verdict and no STALL is captured.
++enum class SampleKind { kCount, kNoVerdicts, kSkip };
++inline SampleKind SampleSecond(bool away_now, bool quiet_now, bool stopped, uint32_t breaks_now,
++                               uint32_t* breaks_seen) {
++  if (away_now || stopped || breaks_now != *breaks_seen) {
++    *breaks_seen = breaks_now;
++    return SampleKind::kSkip;
++  }
++  return quiet_now ? SampleKind::kNoVerdicts : SampleKind::kCount;
 +}
 +
 +// The exit's decision, its only place.
@@ -434,8 +500,9 @@ index 0000000..faedd95
 +  if (m == kNoHold)
 +    return Printf("Rest guard (fix 238): on without the hold (rest-guard.txt says no-hold); a tick every 100 ms, "
 +                  "a stop of 5 s or more is a suspend; status call %s", status);
-+  return Printf("Rest guard (fix 238): on; a tick every 100 ms, a stop of 5 s or more is a suspend; grace 15 s, then "
-+                "5 s of steady progress (120 s at most); GPU and picture held while away; status call %s", status);
++  return Printf("Rest guard (fix 238): on; a tick every 100 ms, a stop of 5 s or more is a suspend; grace 15 s after a "
++                "rest mode (3 s after the home screen), then 5 s (2 s) of steady progress, 120 s at most; GPU and picture "
++                "held while away; status call %s", status);
 +}
 +inline std::string OffLine() { return "Rest guard (fix 238): off (rest-guard.txt): nothing of fix 238 runs"; }
 +inline std::string AwayLine(double t, const Reading& r, bool held) {
@@ -447,13 +514,14 @@ index 0000000..faedd95
 +  return Printf("Rest guard (fix 238): resumed after %.1f s (a stop of the process: the console was in rest mode); "
 +                "watchdog signals off for the rest of this process", Seconds(gap_ms));
 +}
-+inline std::string BackOnTopLine(uint64_t away_ms) {
-+  return Printf("Rest guard (fix 238): back on top after %.1f s away; watchdogs quiet for at least 15 s and until the "
-+                "game moves steadily (120 s at most)", Seconds(away_ms));
++inline std::string BackOnTopLine(uint64_t away_ms, bool after_rest) {
++  return Printf("Rest guard (fix 238): back on top after %.1f s away (%s); watchdogs quiet for at least %d s and until "
++                "the game moves steadily for %d s (120 s at most)", Seconds(away_ms),
++                after_rest ? "a rest mode fell into it" : "no rest mode", after_rest ? 15 : 3, after_rest ? 5 : 2);
 +}
-+inline std::string GraceOverLine(uint64_t grace_ms, double t) {
-+  return Printf("Rest guard (fix 238): grace over after %.1f s (UI loop and GPU thread moving for 5 s); watchdogs "
-+                "measure from +%.1f s", Seconds(grace_ms), t);
++inline std::string GraceOverLine(uint64_t grace_ms, uint64_t settle_ms, double t) {
++  return Printf("Rest guard (fix 238): grace over after %.1f s (UI loop and GPU thread moving for %.0f s); watchdogs "
++                "measure from +%.1f s", Seconds(grace_ms), Seconds(settle_ms), t);
 +}
 +inline std::string GraceCappedLine(uint64_t ui_ticks, uint64_t gpu_ticks, uint64_t ticks, double t) {
 +  return Printf("Rest guard (fix 238): grace over at the 120 s cap without steady progress (UI loop moved: %llu of %llu "
@@ -461,16 +529,21 @@ index 0000000..faedd95
 +                (unsigned long long)ui_ticks, (unsigned long long)ticks, (unsigned long long)gpu_ticks,
 +                (unsigned long long)ticks, t);
 +}
-+// idle_ms: the queues' wait, -1 not idle within the bound, -2 no Vulkan device held.
++// The exit's queues: idle_ms the wait, -1 not idle within the bound, -2 no Vulkan device held
++// (the graphics system is gone: main returned).
 +inline std::string IdlePart(int64_t idle_ms) {
-+  if (idle_ms == -2) return "no Vulkan device to idle";
++  if (idle_ms == -2) return "no Vulkan device to idle (the graphics system is gone)";
 +  if (idle_ms < 0) return "queues not idle in the bound";
 +  return Printf("queues idle in %lld ms", (long long)idle_ms);
 +}
-+inline std::string DrainedLine(uint64_t drain_ms, uint64_t completed, uint64_t target, int64_t idle_ms) {
++// While away only the GPU thread's own drain: the queues are not idled then (a flip may finish
++// only when the app has the screen again, and an idle wait holds the queue's lock).
++inline std::string DrainedLine(uint64_t drain_ms, uint64_t completed, uint64_t target) {
 +  return Printf("GPU hold (fix 238): the GPU thread stopped taking work; drained in %llu ms (submission %llu of %llu "
-+                "complete); %s", (unsigned long long)drain_ms, (unsigned long long)completed,
-+                (unsigned long long)target, IdlePart(idle_ms).c_str());
++                "complete)", (unsigned long long)drain_ms, (unsigned long long)completed, (unsigned long long)target);
++}
++inline std::string HeldNoGpuLine() {
++  return "GPU hold (fix 238): no GPU thread runs (no game); the picture is held";
 +}
 +inline std::string NotDrainedLine(uint64_t completed, uint64_t target) {
 +  return Printf("GPU hold (fix 238): not drained within 2000 ms (submission %llu of %llu complete); holding anyway",
@@ -480,9 +553,6 @@ index 0000000..faedd95
 +  if (!call) return "GPU hold (fix 238): the GPU thread did not stop within 2000 ms (it is in no watched call); holding when it does";
 +  return Printf("GPU hold (fix 238): the GPU thread did not stop within 2000 ms (it is in %s for %llu ms); holding "
 +                "when it does", call, (unsigned long long)in_call_ms);
-+}
-+inline std::string QueuesNotIdleLine() {
-+  return "GPU hold (fix 238): queues not idle within the bound (a helper still waits); going on";
 +}
 +inline std::string ReleasedLine(uint64_t held_ms, uint64_t paints) {
 +  return Printf("GPU hold (fix 238): released after %.1f s held; the picture resumes (%llu paints skipped)",
@@ -529,7 +599,13 @@ index 0000000..faedd95
 +  return Printf("Exit (fix 238): after a rest mode, not quiesced within 3000 ms (GPU thread stopped: %s, queues idle: "
 +                "%s); exiting anyway", stopped ? "yes" : "no", idle ? "yes" : "no");
 +}
-+inline std::string ExitRefusedLine() { return "Exit (fix 238): LoadExec refused; the hold is released"; }
++inline std::string ExitRefusedLine(int result) {
++  return Printf("Exit (fix 238): LoadExec refused (%08x); the hold is released", unsigned(result));
++}
++inline std::string ExitStillRunningLine(uint64_t held_ms) {
++  return Printf("Exit (fix 238): the process still runs %.1f s after its exit's hold (LoadExec returned 0); the hold "
++                "is released", Seconds(held_ms));
++}
 +
 +}  // namespace xbox360ps5::rest_guard
 diff --git a/platform/ps5/crash_report.cpp b/platform/ps5/crash_report.cpp
@@ -563,7 +639,7 @@ index 2fa5297..264cc2b 100644
    if (!thread) return;
    probe_name = name;
 diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
-index 1dba5a7..c89dc76 100644
+index 1dba5a7..3991f97 100644
 --- a/src/canary_game_main.cpp
 +++ b/src/canary_game_main.cpp
 @@ -160,6 +160,8 @@ int PictureState();  // 1: a picture with content was shown; -1: only black for
@@ -609,7 +685,7 @@ index 1dba5a7..c89dc76 100644
    for (const auto& thread : threads) {
      if (!thread->thread()) continue;
      char name[24];
-@@ -2021,12 +2043,286 @@ void HangWatchRawBatch(const std::vector<std::string>& lines) {
+@@ -2021,13 +2043,365 @@ void HangWatchRawBatch(const std::vector<std::string>& lines) {
  // exit() (Canary's HalReturnToFirmware calls it) and quick_exit() leave a line too.
  void HangWatchAtExit() { xbox360ps5::hang_watch::Raw("PROCESS exit(): atexit handlers run"); }
  void HangWatchAtQuickExit() { xbox360ps5::hang_watch::Raw("PROCESS quick_exit(): handlers run"); }
@@ -629,7 +705,8 @@ index 1dba5a7..c89dc76 100644
 +uint64_t start_ms = 0;
 +double Since(uint64_t now_ms) { return double(now_ms - start_ms) / 1000.0; }
 +// One line to the game log (boot.log outside a game), hang-watch.txt, the kernel log and the
-+// stream, written and synced: transitions are rare.
++// stream, written and synced: transitions are rare. The monitor's tick never writes (a slow sync
++// would stop its tick and read as a rest mode): its lines go to the writer thread (Queue).
 +void Line(const std::string& text) {
 +  const char* line = text.c_str();
 +  xbox360ps5::StageBlock(&line, 1, true);
@@ -637,7 +714,8 @@ index 1dba5a7..c89dc76 100644
 +void Lines(const std::vector<std::string>& lines) {
 +  for (const auto& line : lines) Line(line);
 +}
-+// Never destroyed: the monitor is never joined and may run during exit()'s static destruction.
++// Never destroyed: the monitor and the writer are never joined and may run during exit()'s static
++// destruction.
 +std::mutex& Mutex() {
 +  static auto* const mutex = new std::mutex;
 +  return *mutex;
@@ -645,6 +723,38 @@ index 1dba5a7..c89dc76 100644
 +std::mutex& DeviceMutex() {
 +  static auto* const mutex = new std::mutex;
 +  return *mutex;
++}
++std::mutex& QueueMutex() {
++  static auto* const mutex = new std::mutex;
++  return *mutex;
++}
++std::condition_variable& QueueWake() {
++  static auto* const wake = new std::condition_variable;
++  return *wake;
++}
++std::vector<std::string>& Queued() {
++  static auto* const queued = new std::vector<std::string>;
++  return *queued;
++}
++// The writer polls the hold (WatchHold) while it is set: from the hold's start to its drain line.
++std::atomic<bool> hold_watch{false};
++// Lines for the writer thread, in order; it also wakes the writer while the hold is watched.
++void Queue(std::vector<std::string>& lines) {
++  if (lines.empty() && !hold_watch.load()) return;
++  {
++    std::lock_guard<std::mutex> lock(QueueMutex());
++    for (auto& line : lines) Queued().push_back(std::move(line));
++  }
++  QueueWake().notify_one();
++}
++// What the writer has not written yet, written here (the exit's quiesce, before LoadExec).
++void FlushQueued() {
++  std::vector<std::string> taken;
++  {
++    std::lock_guard<std::mutex> lock(QueueMutex());
++    taken.swap(Queued());
++  }
++  Lines(taken);
 +}
 +using StatusCall = int (*)(void*);
 +std::atomic<StatusCall> status_call{nullptr};
@@ -686,10 +796,10 @@ index 1dba5a7..c89dc76 100644
 +      lines.push_back(rg::AwayLine(Since(now_ms), tracker.last(), !no_hold));
 +      break;
 +    case rg::Transition::kBackOnTop:
-+      lines.push_back(rg::BackOnTopLine(tracker.away_ms()));
++      lines.push_back(rg::BackOnTopLine(tracker.away_ms(), tracker.grace_after_rest()));
 +      break;
 +    case rg::Transition::kGraceOver:
-+      lines.push_back(rg::GraceOverLine(tracker.grace_ms(), Since(now_ms)));
++      lines.push_back(rg::GraceOverLine(tracker.grace_ms(), tracker.grace_settle_ms(), Since(now_ms)));
 +      break;
 +    case rg::Transition::kGraceCapped:
 +      lines.push_back(rg::GraceCappedLine(tracker.ui_moved_ticks(), tracker.gpu_moved_ticks(),
@@ -698,6 +808,8 @@ index 1dba5a7..c89dc76 100644
 +    default: break;
 +  }
 +  rg::quiet.store(tracker.Quiet());
++  rg::away.store(tracker.Away());
++  rg::breaks.store(tracker.breaks());
 +  rg::epoch.store(tracker.epoch());
 +  if (tracker.resumed()) rg::resumed.store(true);
 +  const bool exit_hold = rg::exit_hold.load();
@@ -710,13 +822,25 @@ index 1dba5a7..c89dc76 100644
 +    hold.since_ms = now_ms;
 +    hold.parks_at = rg::gpu_parks.load();
 +    hold.paints_at = rg::paints_skipped.load();
++    hold_watch.store(true);
 +  } else if (!held && hold.active) {
 +    hold.active = false;
 +    lines.push_back(rg::ReleasedLine(now_ms - hold.since_ms, rg::paints_skipped.load() - hold.paints_at));
 +  }
 +}
++// Under Mutex(): the tick (the monitor's, or a watchdog's Confirm at the wake before it). A stop
++// of 5 s or more since the last one is a rest mode. Only the status call and these decisions run
++// between two ticks: nothing on this path waits on the drive or the GPU.
++void TickLocked(uint64_t now_ms, std::vector<std::string>& lines) {
++  if (const uint64_t gap = tracker.Tick(now_ms)) {
++    lines.push_back(rg::ResumedLine(gap));
++    restarts_seen = xbox360ps5::frame_cost::gpu_counter_restarts.load();
++    Apply(now_ms, rg::Transition::kResumed, lines);
++  }
++  rg::last_tick_ms.store(now_ms, std::memory_order_relaxed);
++}
 +// Called before a watchdog acts (the hang watch's report, the frame watch's STALL capture): the
-+// status read now, away at once. True when the app is away or settling.
++// gap and the status read now, away at once. True when the app is away or settling.
 +bool Confirm() {
 +  if (!rg::Enabled()) return false;
 +  std::vector<std::string> lines;
@@ -724,13 +848,15 @@ index 1dba5a7..c89dc76 100644
 +  {
 +    std::lock_guard<std::mutex> lock(Mutex());
 +    const uint64_t now = NowMs();
++    TickLocked(now, lines);
 +    if (status_call.load()) Apply(now, tracker.Confirm(now, ReadStatus()), lines);
 +    quiet = tracker.Quiet();
 +  }
-+  Lines(lines);
++  Queue(lines);
 +  return quiet;
 +}
-+// What the Vulkan device is while the graphics system is up (main's scope).
++// What the Vulkan device is while the emulator's graphics system is up (main's emulator scope:
++// every LoadExec of a game, the return to the menu's too, comes before it ends).
 +struct Holding {
 +  explicit Holding(xe::ui::vulkan::VulkanDevice* d) {
 +    std::lock_guard<std::mutex> lock(DeviceMutex());
@@ -745,8 +871,8 @@ index 1dba5a7..c89dc76 100644
 +    for (int n = 0; n < 200 && idle_helpers.load() > 0; ++n) std::this_thread::sleep_for(std::chrono::milliseconds(10));
 +  }
 +};
-+// vkQueueWaitIdle on every queue, on a helper thread; this one waits budget_ms at most. The time
-+// it took, -1 when the helper still waits, -2 without a device.
++// The exit's quiesce only: vkQueueWaitIdle on every queue, on a helper thread; this one waits
++// budget_ms at most. The time it took, -1 when the helper still waits, -2 without a device.
 +int64_t QueuesIdle(uint64_t budget_ms) {
 +  std::lock_guard<std::mutex> lock(DeviceMutex());
 +  xe::ui::vulkan::VulkanDevice* const d = device.load();
@@ -768,22 +894,24 @@ index 1dba5a7..c89dc76 100644
 +    std::this_thread::sleep_for(std::chrono::milliseconds(5));
 +  return done->load(std::memory_order_acquire) ? int64_t(NowMs() - start) : -1;
 +}
-+// The hold's lines, after the tick's lock: the GPU thread parked (its drain, the queues idled),
-+// or not within 2 s (where it stands).
++// The writer's: the hold's lines, the GPU thread parked (its drain) or not within 2 s (where it
++// stands). While away the queues are not idled: the GPU thread's own drain covers its work.
 +void WatchHold(uint64_t now) {
-+  bool drain = false, stuck = false;
-+  uint64_t budget = 0;
++  bool drain = false, stuck = false, no_gpu = false;
 +  {
 +    std::lock_guard<std::mutex> lock(Mutex());
-+    if (!hold.active || hold.drain_said || rg::exit_hold.load()) return;
-+    const bool running = rg::gpu_worker_running.load();
-+    if (!running || (rg::gpu_parked.load(std::memory_order_acquire) && rg::gpu_parks.load() != hold.parks_at)) {
++    if (!hold.active || hold.drain_said || rg::exit_hold.load()) {
++      hold_watch.store(false);
++      return;
++    }
++    if (!rg::gpu_worker_running.load()) {
++      drain = no_gpu = hold.drain_said = true;
++    } else if (rg::gpu_parked.load(std::memory_order_acquire) && rg::gpu_parks.load() != hold.parks_at) {
 +      drain = hold.drain_said = true;
-+      const uint64_t used = now - hold.since_ms;
-+      budget = used < rg::kDrainMs ? std::max<uint64_t>(rg::kDrainMs - used, 200) : 200;
 +    } else if (now - hold.since_ms >= rg::kDrainMs && !hold.stuck_said) {
 +      stuck = hold.stuck_said = true;
 +    }
++    if (drain) hold_watch.store(false);
 +  }
 +  if (stuck) {
 +    const char* call = nullptr;
@@ -796,23 +924,23 @@ index 1dba5a7..c89dc76 100644
 +    Line(rg::NotStoppedLine(call, in_call));
 +  }
 +  if (!drain) return;
-+  const int64_t idle = QueuesIdle(budget);
-+  if (!rg::gpu_drained.load())
++  if (no_gpu) {
++    Line(rg::HeldNoGpuLine());
++  } else if (!rg::gpu_drained.load()) {
 +    Line(rg::NotDrainedLine(rg::gpu_drain_completed.load(), rg::gpu_drain_target.load()));
-+  Line(rg::DrainedLine(rg::gpu_drain_ms.load(), rg::gpu_drain_completed.load(), rg::gpu_drain_target.load(), idle));
-+  if (idle == -1) Line(rg::QueuesNotIdleLine());
++  } else {
++    Line(rg::DrainedLine(rg::gpu_drain_ms.load(), rg::gpu_drain_completed.load(), rg::gpu_drain_target.load()));
++  }
 +}
++// The tick: every 100 ms, decisions only (no drive, no GPU, no device lock).
 +void Monitor() {
 +  for (;;) {
 +    std::this_thread::sleep_for(std::chrono::milliseconds(rg::kTickMs));
-+    const uint64_t now = NowMs();
 +    std::vector<std::string> lines;
 +    {
 +      std::lock_guard<std::mutex> lock(Mutex());
-+      if (const uint64_t gap = tracker.Tick(now)) {
-+        lines.push_back(rg::ResumedLine(gap));
-+        restarts_seen = xbox360ps5::frame_cost::gpu_counter_restarts.load();
-+      }
++      const uint64_t now = NowMs();  // under the lock: Confirm ticks too
++      TickLocked(now, lines);
 +      rg::Reading reading;
 +      if (rg::FreshReading(now, &reading)) Apply(now, tracker.Read(now, reading), lines);
 +      else if (status_call.load()) Apply(now, tracker.Read(now, ReadStatus()), lines);
@@ -832,17 +960,41 @@ index 1dba5a7..c89dc76 100644
 +          lines.push_back(rg::CounterRestartLine(restarts));
 +        }
 +      }
++      // LoadExec returned 0 (the system ends the process itself) and the process still runs:
++      // the exit's hold goes, so it is not held for good.
++      const uint64_t exit_since = rg::exit_hold_ms.load();
++      if (rg::exit_hold.load() && rg::ExitHoldExpired(now, exit_since) && rg::ReleaseExitHold()) {
++        lines.push_back(rg::ExitStillRunningLine(now - exit_since));
++        Apply(now, rg::Transition::kNone, lines);
++      }
 +    }
-+    Lines(lines);
-+    WatchHold(NowMs());
++    Queue(lines);
++  }
++}
++// The writer: the monitor's and Confirm's lines (written and synced), and the hold's drain.
++void Writer() {
++  for (;;) {
++    std::vector<std::string> taken;
++    {
++      std::unique_lock<std::mutex> lock(QueueMutex());
++      if (hold_watch.load())
++        QueueWake().wait_for(lock, std::chrono::milliseconds(20), [] { return !Queued().empty(); });
++      else
++        QueueWake().wait(lock, [] { return !Queued().empty() || hold_watch.load(); });
++      taken.swap(Queued());
++    }
++    Lines(taken);
++    if (hold_watch.load()) WatchHold(NowMs());
 +  }
 +}
 +// LoadExec's hook (rest_guard::BeforeExit), on any thread: after a rest mode the GPU thread
 +// drains and parks and the window paints nothing, then the queues idle; 3 s at most in all. The
-+// hold stays: LoadExec ends the process (ReleaseExitHold when it is refused).
++// hold stays: LoadExec ends the process (released when it returns an error, or by the monitor
++// when the process still runs 15 s later).
 +void QuiesceBeforeExit(const char* why) {
 +  if (!rg::PlanExit(rg::Enabled(), rg::resumed.load(), 0, false, false).quiesce) return;
 +  const uint64_t start = NowMs();
++  rg::exit_hold_ms.store(start);
 +  rg::exit_hold.store(true);
 +  rg::hold_requested.store(true);
 +  const bool running = rg::gpu_worker_running.load();
@@ -855,14 +1007,15 @@ index 1dba5a7..c89dc76 100644
 +  const uint64_t left = stop_ms < rg::kExitQuiesceMs ? rg::kExitQuiesceMs - stop_ms : 0;
 +  const int64_t idle = left ? QueuesIdle(left) : -1;
 +  const bool drained = running ? rg::gpu_drained.load() : true;
++  FlushQueued();  // the writer's lines first, in order
 +  if (!stopped || idle == -1)
 +    Line(rg::ExitNotQuiescedLine(stopped, idle != -1));
 +  else
 +    Line(rg::ExitQuiescedLine(why, running ? stop_ms : 0, drained, rg::gpu_drain_completed.load(),
 +                              rg::gpu_drain_target.load(), idle, NowMs() - start));
 +}
-+// At the start, once the logs are set up: the switch, the hook, the monitor. The start line
-+// comes with the status call's lookup (SetStatusCall).
++// At the start, once the logs are set up: the switch, the hook, the writer and the monitor. The
++// start line comes with the status call's lookup (SetStatusCall).
 +void Start() {
 +  start_ms = NowMs();
 +  rg::Mode m = rg::kOn;
@@ -877,6 +1030,7 @@ index 1dba5a7..c89dc76 100644
 +    return;
 +  }
 +  rg::before_exit.store(&QuiesceBeforeExit, std::memory_order_release);
++  std::thread(Writer).detach();
 +  std::thread(Monitor).detach();
 +}
 +}  // namespace rest238
@@ -887,16 +1041,18 @@ index 1dba5a7..c89dc76 100644
    std::snprintf(text, sizeof(text), "PROCESS LoadExec(%s) from canary_game_main.cpp:%d", path ? path : "null", line);
 +  xbox360ps5::rest_guard::BeforeExit(text);  // fix 238: after a rest mode, the GPU quiesced first
    xbox360ps5::Stage(text);
-+  // Fix 238: LoadExec came back (refused): the exit's hold goes, so the process can still run.
-+  struct RefusedRelease {
-+    ~RefusedRelease() {
-+      if (xbox360ps5::rest_guard::ReleaseExitHold()) rest238::Line(xbox360ps5::rest_guard::ExitRefusedLine());
-+    }
-+  } refused_release;
-   return (sceSystemServiceLoadExec)(path, argv);
+-  return (sceSystemServiceLoadExec)(path, argv);
++  // Fix 238: only an error (refused) releases the exit's hold, so the process can still run; a 0
++  // may come back while the system ends the process ("exit"), and the GPU stays parked for that
++  // (the monitor lets go when the process still runs 15 s later).
++  const int result = [&] { return (sceSystemServiceLoadExec)(path, argv); }();
++  if (xbox360ps5::rest_guard::RefusedLoadExec(result) && xbox360ps5::rest_guard::ReleaseExitHold())
++    rest238::Line(xbox360ps5::rest_guard::ExitRefusedLine(result));
++  return result;
  }
  #define sceSystemServiceLoadExec(path, argv) LoadExecLogged(path, argv, __LINE__)
-@@ -2100,11 +2396,13 @@ class HangWatchThread {
+ // Candidate 11: the system's memory and the guest heaps' reserved bytes for the beat.
+@@ -2100,11 +2474,13 @@ class HangWatchThread {
        return true;
      }();
      (void)exit_handlers;
@@ -910,7 +1066,7 @@ index 1dba5a7..c89dc76 100644
      Emit(fmt::format("HANG watch stopped: the game loop ended after {:.1f} s (quit requested: {})",
                       double(xbox360ps5::hang_watch::NowMs() - started_ms_) / 1000.0,
                       quit_requested_ ? quit_requested_() : false));
-@@ -2143,6 +2441,9 @@ class HangWatchThread {
+@@ -2143,6 +2519,9 @@ class HangWatchThread {
      }
    }
    bool sync_file_found_ = false;
@@ -920,7 +1076,7 @@ index 1dba5a7..c89dc76 100644
    void Run() {
      namespace hw = xbox360ps5::hang_watch;
      namespace ct = xbox360ps5::cp_trace;
-@@ -2158,6 +2459,7 @@ class HangWatchThread {
+@@ -2158,6 +2537,7 @@ class HangWatchThread {
      uint64_t next_observe = start + 1000, next_beat = start + 250;
      ReadSyncSwitch(true);  // fix 153
      uint64_t next_switch = start + 2000, next_gauge = start + 10000;
@@ -928,17 +1084,17 @@ index 1dba5a7..c89dc76 100644
      while (!stop_.load()) {
        // A plain sleep: candidate 1 waited on a condition variable here. Every 50 ms
        // (candidate 8): Ninja Gaiden II's process ended about a second after its stop began.
-@@ -2194,17 +2496,50 @@ class HangWatchThread {
+@@ -2194,17 +2574,50 @@ class HangWatchThread {
        }
        if (now < next_observe) continue;
        next_observe = now + 50;
-+      // Fix 238 (xbox360ps5/rest_guard.hpp): while the app is away or settling after a rest mode
-+      // the watch says so once and reports nothing (an episode in progress ends); when the grace
-+      // ends it watches again from then. A report due is first checked against the status read
++      // Fix 238 (xbox360ps5/rest_guard.hpp): while the app is away or settling after a rest mode,
++      // or at the wake before the monitor's tick (QuietAt), the watch says so once and reports
++      // nothing (an episode in progress ends); when the grace ends it watches again from then. A report due is first checked against the status read
 +      // now (the rest's start: the acquire blocks within milliseconds). After a rest mode its
 +      // reports come without thread probes and shader dumps. Beats, the sync switch and the
 +      // gauge go on.
-+      if (xbox360ps5::rest_guard::quiet.load(std::memory_order_relaxed)) {
++      if (xbox360ps5::rest_guard::QuietAt(now)) {
 +        if (!rest_quiet_said_) {
 +          rest_quiet_said_ = true;
 +          Emit(xbox360ps5::rest_guard::HangQuietLine());
@@ -980,7 +1136,7 @@ index 1dba5a7..c89dc76 100644
      }
    }
    // The command processor's ring and WAIT_REG_MEM (fix 24's trace; its lock is only ever held briefly).
-@@ -2274,6 +2609,10 @@ class HangWatchThread {
+@@ -2274,6 +2687,10 @@ class HangWatchThread {
  // nothing is sized for the duration.
  constexpr int kMeasureSeconds = 10;
  void MeasurePerformance(xe::Emulator& emulator, float fps) {
@@ -991,7 +1147,7 @@ index 1dba5a7..c89dc76 100644
    struct Place { uint64_t key; uint32_t count; };
    struct Tally {
      xe::kernel::object_ref<xe::kernel::XThread> thread;
-@@ -2434,7 +2773,16 @@ class NativeWindow final : public xe::ui::Window {
+@@ -2434,7 +2851,16 @@ class NativeWindow final : public xe::ui::Window {
   public:
    explicit NativeWindow(NativeContext& context) : Window(context, XBOX360PS5_PRODUCT_NAME, 1920, 1080) {}
    ~NativeWindow() override { EnterDestructor(); }
@@ -1009,7 +1165,7 @@ index 1dba5a7..c89dc76 100644
    std::vector<uint8_t> TakeIcon() { return std::move(icon_); }
    void SubmitUiPad(const xbox360ps5::PadSample& pad) {
      const uint32_t current = pad.connected ? pad.buttons : 0;
-@@ -2507,6 +2855,7 @@ class NativePad {
+@@ -2507,6 +2933,7 @@ class NativePad {
        }
      }
      if (!focus_gate_.Disabled()) std::printf("FOCUS GATE (fix 190): on: the pad rests while the system's UI is on top\n");
@@ -1017,7 +1173,7 @@ index 1dba5a7..c89dc76 100644
    }
    ~NativePad() { for (auto handle : handles_) if (handle >= 0) scePadClose(handle); }
    xbox360ps5::PadSample Read(size_t slot = 0) {
-@@ -2613,6 +2962,7 @@ class NativePad {
+@@ -2613,6 +3040,7 @@ class NativePad {
      alignas(16) std::array<uint8_t, xbox360ps5::focus_gate::kStatusBufferSize> record{};
      const int result = status_call_(record.data());
      const auto status = xbox360ps5::focus_gate::Parse(result, record.data(), record.size());
@@ -1025,7 +1181,7 @@ index 1dba5a7..c89dc76 100644
      const auto change = focus_gate_.Update(status);
      if (focus_log_lines_ == 0 || (change != xbox360ps5::focus_gate::Change::kNone && focus_log_lines_ <= 64)) {
        std::printf("FOCUS GATE (fix 190): %s result=%08x record=%02x%02x%02x%02x %02x %02x %02x %02x %02x"
-@@ -3092,6 +3442,7 @@ int main(int argc, char** argv) {
+@@ -3092,6 +3520,7 @@ int main(int argc, char** argv) {
    // Fix 186g: the elevation probe moved UP to the single-threaded window (see above); it no longer
    // runs here (after InitializeLogging), where the async logger thread made the helper reject us.
    if (log_ready) XELOGW("Logs: {}", game_log->session.Path().string());
@@ -1033,35 +1189,49 @@ index 1dba5a7..c89dc76 100644
    // Fix 204b: the prune of old Game-*.log sessions (fix 204) no longer runs here, before the
    // window; it starts at "BOOT pad" below, on a thread of its own.
    if (imported.plan.decision != xbox360ps5::official_import::Decision::kAlreadyDone) {
-@@ -3486,6 +3837,9 @@ int main(int argc, char** argv) {
-       exit_cache->processor = static_cast<xe::gpu::vulkan::VulkanCommandProcessor*>(
-             emulator.graphics_system()->command_processor());
-       ExitCacheScope exit_cache_scope{exit_cache};
-+      // Fix 238: the device the rest guard idles while the app is away, until this scope ends.
-+      rest238::Holding rest_holding(started.renderer == int(xbox360ps5::Renderer::kVulkan) && exit_cache->processor
-+                                        ? exit_cache->processor->GetVulkanDevice() : nullptr);
-       BootTiming("immediate drawer");  // fix 93f
-       auto immediate = emulator.graphics_system()->provider()->CreateImmediateDrawer();
-       BootTiming("immediate drawer made");  // fix 93f
-@@ -4314,6 +4668,9 @@ int main(int argc, char** argv) {
+@@ -3399,6 +3828,14 @@ int main(int argc, char** argv) {
+         input = player_inputs[0]; return drivers;
+       });
+     XELOGI("ENGINE SETUP {:08X}", status);
++    // Fix 238: the Vulkan device the exit's quiesce idles after a rest mode, from here until the
++    // emulator goes: every LoadExec of this scope (the return to the menu's too) comes before.
++    rest238::Holding rest_holding(
++        !status && started.renderer == int(xbox360ps5::Renderer::kVulkan) && emulator.graphics_system() &&
++                emulator.graphics_system()->command_processor()
++            ? static_cast<xe::gpu::vulkan::VulkanCommandProcessor*>(emulator.graphics_system()->command_processor())
++                  ->GetVulkanDevice()
++            : nullptr);
+     Stage("BOOT emulator setup returned");
+     BootTiming("emulator setup returned");  // fix 93c
+     xbox360ps5::ReportPlatformMemory();
+@@ -4314,6 +4751,10 @@ int main(int argc, char** argv) {
          int steady_summaries = 0;
          bool steady_reported = false;
          auto sample_at = std::chrono::steady_clock::now();
-+        // Fix 238: the rest guard's epoch the sample last saw; the GPU readings start again after it.
-+        uint32_t rest_sample_epoch = xbox360ps5::rest_guard::epoch.load();
++        // Fix 238: the rest guard's breaks (away, return, resume) the sample last saw; the GPU
++        // readings start again after one.
++        uint32_t rest_sample_breaks = xbox360ps5::rest_guard::breaks.load();
 +        bool rest_gpu_rebase = false, rest_stall_said = false;
          uint64_t sampled_frames = emulator.graphics_system()->command_processor()->refreshed_output_count();
          uint64_t sampled_swaps = emulator.graphics_system()->command_processor()->swap_count();
          int samples = 0;
-@@ -4695,6 +5052,29 @@ int main(int argc, char** argv) {
+@@ -4695,6 +5136,38 @@ int main(int argc, char** argv) {
            xbox360ps5::hang_watch::ui_loop.Mark(xbox360ps5::hang_watch::kUiPaint);
            context.Tick(); window.Paint();
            xbox360ps5::hang_watch::ui_loop.Mark(xbox360ps5::hang_watch::kUiSample);
-+          // Fix 238: while the app is away or settling no second counts (a rest mode's "second"
-+          // lasted 4628 s): the counters, the frame watch and the summaries start again after it.
-+          if (std::chrono::steady_clock::now() - sample_at >= std::chrono::seconds(1) &&
-+              xbox360ps5::rest_guard::SkipSecond(xbox360ps5::rest_guard::quiet.load(), xbox360ps5::rest_guard::epoch.load(),
-+                                                 &rest_sample_epoch)) {
++          // Fix 238 (xbox360ps5/rest_guard.hpp SampleSecond): no second counts while the app is away,
++          // at the wake before the monitor's tick, or across an away, a return or a rest mode (its
++          // "second" lasted 4628 s): the counters, the frame watch and the summaries start again
++          // after it. In the grace the frame rate and the overlay count; the automatic scale gets
++          // no verdict and no STALL is captured (rest238::Confirm) until it ends.
++          auto rest_sample = xbox360ps5::rest_guard::SampleKind::kCount;
++          if (std::chrono::steady_clock::now() - sample_at >= std::chrono::seconds(1)) {
++            namespace rg = xbox360ps5::rest_guard;
++            rest_sample = rg::SampleSecond(rg::away.load(std::memory_order_relaxed), rg::quiet.load(std::memory_order_relaxed),
++                                           rg::Stopped(rg::SteadyMs()), rg::breaks.load(std::memory_order_relaxed),
++                                           &rest_sample_breaks);
++          }
++          if (rest_sample == xbox360ps5::rest_guard::SampleKind::kSkip) {
 +            auto* rest_processor = emulator.graphics_system()->command_processor();
 +            sample_at = std::chrono::steady_clock::now();
 +            sampled_frames = rest_processor->refreshed_output_count();
@@ -1073,20 +1243,25 @@ index 1dba5a7..c89dc76 100644
 +            if (xbox360ps5::rest_guard::quiet.load() && !rest_stall_said) {
 +              rest_stall_said = true;
 +              XELOGW("{}", xbox360ps5::rest_guard::StallQuietLine());
-+            } else if (!xbox360ps5::rest_guard::quiet.load()) {
-+              rest_stall_said = false;
 +            }
-+            // A measurement asked for meanwhile waits until the game is back.
-+            if (measure_at != std::chrono::steady_clock::time_point::max())
-+              measure_at = std::max(measure_at, sample_at + std::chrono::seconds(1));
++          } else if (rest_sample == xbox360ps5::rest_guard::SampleKind::kCount) {
++            rest_stall_said = false;
 +          }
++          // A measurement asked for meanwhile waits until the game is back and settled.
++          if (rest_sample != xbox360ps5::rest_guard::SampleKind::kCount &&
++              measure_at != std::chrono::steady_clock::time_point::max())
++            measure_at = std::max(measure_at, std::chrono::steady_clock::now() + std::chrono::seconds(1));
            // A measurement asked for in the guide starts once the game is back in play.
            if (std::chrono::steady_clock::now() >= measure_at) {
              measure_at = std::chrono::steady_clock::time_point::max();
-@@ -4727,6 +5107,13 @@ int main(int argc, char** argv) {
+@@ -4727,18 +5200,27 @@ int main(int argc, char** argv) {
                                              fc::totals.wait_ns[fc::kOther].load(std::memory_order_relaxed) +
                                              fc::totals.wait_ns[fc::kThrottle].load(std::memory_order_relaxed);
                const double second_ns = std::max(double(elapsed), 0.001) * 1e9;
+-              xbox360ps5::auto_scale::session().watch.Gpu(fc::timestamps.load() && gpu_samples_now != gpu_samples_seen,
+-                                                          double(gpu_busy_now - gpu_busy_seen) / second_ns,
+-                                                          double(gpu_wait_now - gpu_wait_seen) / second_ns,
+-                                                          double(gpu_sync_now - gpu_sync_seen) / second_ns);
 +              if (rest_gpu_rebase) {  // fix 238: from here after an away or a rest mode
 +                rest_gpu_rebase = false;
 +                gpu_busy_seen = gpu_busy_now;
@@ -1094,10 +1269,27 @@ index 1dba5a7..c89dc76 100644
 +                gpu_wait_seen = gpu_wait_now;
 +                gpu_sync_seen = gpu_sync_now;
 +              }
-               xbox360ps5::auto_scale::session().watch.Gpu(fc::timestamps.load() && gpu_samples_now != gpu_samples_seen,
-                                                           double(gpu_busy_now - gpu_busy_seen) / second_ns,
-                                                           double(gpu_wait_now - gpu_wait_seen) / second_ns,
-@@ -4748,6 +5135,11 @@ int main(int argc, char** argv) {
++              if (rest_sample == xbox360ps5::rest_guard::SampleKind::kCount)  // fix 238: no verdict in the grace
++                xbox360ps5::auto_scale::session().watch.Gpu(fc::timestamps.load() && gpu_samples_now != gpu_samples_seen,
++                                                            double(gpu_busy_now - gpu_busy_seen) / second_ns,
++                                                            double(gpu_wait_now - gpu_wait_seen) / second_ns,
++                                                            double(gpu_sync_now - gpu_sync_seen) / second_ns);
+               gpu_busy_seen = gpu_busy_now;
+               gpu_samples_seen = gpu_samples_now;
+               gpu_wait_seen = gpu_wait_now;
+               gpu_sync_seen = gpu_sync_now;
+             }
+-            // Fix 163: Automatic at 2x: the frame rate in play.
+-            NoteAutoScaleVerdict(xbox360ps5::auto_scale::session().watch.Second(
+-                std::chrono::duration<double>(at - watch_started).count(), swaps_this_second));
++            // Fix 163: Automatic at 2x: the frame rate in play (fix 238: not in the rest guard's grace).
++            if (rest_sample == xbox360ps5::rest_guard::SampleKind::kCount)
++              NoteAutoScaleVerdict(xbox360ps5::auto_scale::session().watch.Second(
++                  std::chrono::duration<double>(at - watch_started).count(), swaps_this_second));
+             // Fix 217: under 28 at 2x while the host GPU is not the limit: 2x stays; the log says why, once.
+             if (const std::string held = xbox360ps5::auto_scale::session().watch.TakeHeld(); !held.empty())
+               XELOGW("Resolution scale (fix 217): {} stays at 2x, no speed verdict: {}",
+@@ -4748,6 +5230,11 @@ int main(int argc, char** argv) {
              const double watch_seconds=std::chrono::duration<double>(at-watch_started).count();
              switch(frame_watch.Observe(frames,watch_seconds)) {
                case xbox360ps5::FrameWatch::capture:
@@ -1110,7 +1302,7 @@ index 1dba5a7..c89dc76 100644
                  // thread ... at PC ..."); otherwise it is the line it always was.
                  XELOGW("{}", xbox360ps5::guest_crash::StallHeadline(xbox360ps5::guest_crash::Global().Get(),
 diff --git a/src/title_switch.cpp b/src/title_switch.cpp
-index e7e1ae0..fa300dc 100644
+index e7e1ae0..82d47dc 100644
 --- a/src/title_switch.cpp
 +++ b/src/title_switch.cpp
 @@ -3,6 +3,7 @@
@@ -1121,19 +1313,21 @@ index e7e1ae0..fa300dc 100644
  #include "xenia/base/logging.h"
  #include "xenia/base/platform.h"
  #include <cstdio>
-@@ -49,7 +50,10 @@ bool RelaunchInto(const std::string& guest_path, const std::vector<uint8_t>& lau
+@@ -49,7 +50,12 @@ bool RelaunchInto(const std::string& guest_path, const std::vector<uint8_t>& lau
  #if XE_PLATFORM_PS5
    {
      // Called from a guest thread while others still log: the logger is left running.
 +    // Fix 238: after a rest mode the GPU is drained and the flips stopped first (bounded).
 +    xbox360ps5::rest_guard::BeforeExit("disc read failure: back to the launcher");
      const int refused = sceSystemServiceLoadExec("/app0/eboot.bin", nullptr);
-+    if (xbox360ps5::rest_guard::ReleaseExitHold()) XELOGW("{}", xbox360ps5::rest_guard::ExitRefusedLine());
++    // Fix 238: only an error releases the exit's hold (a 0: the system ends the process).
++    if (xbox360ps5::rest_guard::RefusedLoadExec(refused) && xbox360ps5::rest_guard::ReleaseExitHold())
++      XELOGW("{}", xbox360ps5::rest_guard::ExitRefusedLine(refused));
      XELOGE("Title switch: restart refused {:08X}", unsigned(refused));
    }
  #else
 diff --git a/.deps/xenia-canary/src/xenia/gpu/command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/command_processor.cc
-index b446b1a..ed8fb73 100644
+index b446b1a..221e4ff 100644
 --- a/.deps/xenia-canary/src/xenia/gpu/command_processor.cc
 +++ b/.deps/xenia-canary/src/xenia/gpu/command_processor.cc
 @@ -27,6 +27,7 @@
@@ -1184,17 +1378,19 @@ index b446b1a..ed8fb73 100644
          continue;
        }
      }
-@@ -475,6 +491,37 @@ void CommandProcessor::WorkerThreadMain() {
+@@ -475,6 +491,39 @@ void CommandProcessor::WorkerThreadMain() {
    ShutdownContext();
  }
  
 +#if XE_PLATFORM_PS5
 +// Xbox360PS5, fix 238 (xbox360ps5/rest_guard.hpp, issue #96): the console froze when the app was
 +// closed after a rest mode with GPU work in flight. While the app is away, and while an exit after
-+// a rest mode quiesces, this thread ends its open submission and waits (bounded, polling, never
-+// a submission of its own) for the GPU to finish, then parks: no new ring data, no new
-+// submissions. Calls queued for it still run (the shader cache's exit checkpoint), and its beat
-+// keeps moving (the hang watch and the rest guard's grace see a turning thread).
++// a rest mode quiesces, this thread ends its open submission (the game's own commands, as a
++// mid-frame wait ends it; fix 238 makes no submission of its own) and waits (bounded, polling)
++// for the GPU to finish, then parks: no new ring data, no new submissions. Calls queued for it
++// still run (the shader cache's exit checkpoint), and its beat keeps moving (the hang watch and
++// the rest guard's grace see a turning thread). Fix 157's readback service waits with the rest:
++// a guest reader times out and goes on with the data it has.
 +void CommandProcessor::HoldWhileAway() {
 +  namespace rg = xbox360ps5::rest_guard;
 +  const uint64_t start = xbox360ps5::hang_watch::NowMs();
