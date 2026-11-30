@@ -288,6 +288,8 @@ on:
       - 'tools/check-resolve-slots.cpp'
       - 'tools/check-memexport-cpu.cpp'
       - 'tools/check-memexport-batch.cpp'
+      - 'tools/check-memexport-probe.cpp'
+      - 'tools/check-memexport-probe-label.py'
       - 'assets/patches/**'
       - 'tools/check-nui-device-status.cpp'
       - 'tools/check-kernel-timer.cpp'

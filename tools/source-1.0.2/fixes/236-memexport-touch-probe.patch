@@ -1,0 +1,930 @@
+diff --git a/include/xbox360ps5/memexport_probe.hpp b/include/xbox360ps5/memexport_probe.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/memexport_probe.hpp
+@@ -0,0 +1,564 @@
++// TEST ONLY (fix 236): never part of a candidate or a release; lives only on a test branch.
++// SPDX-License-Identifier: MIT
++//
++// Fix 236 (tools/source-1.0.2/fixes/236-memexport-touch-probe.patch, needs fix 235): a counter
++// that tells whether batching learned memory exports (fix 235) is safe for a game. It runs fix
++// 235's own period bookkeeping in shadow, on the same sync-point hooks, under four definitions
++// of a sync period, and records every access to pending exported bytes before the period's
++// close: CPU writes (write faults), CPU reads (one-shot read watches, only with `reads on`),
++// uploads of pending units, resolves, CP reads and writes, and the CPU's index reads. Each touch
++// is classified by kind, place (header bytes of a shared unit, inside the exported bytes, after
++// them), thread and time gap. It also prints what the readbacks cost today and what they would
++// cost batched. It counts only: it never closes, waits or changes a decision (`reads on` arms
++// read watches, which adds faults; keep it off for timed A/B blocks).
++//
++// The build refuses to compile under a candidate or release label (static_assert below, in the
++// title's objects, which have XBOX360PS5_VERSION), tools/check-memexport-probe-label.py fails on
++// one, and at run time the probe stays off unless the title gave it a work label.
++// memexport-probe.txt in the title folder: `off`, `on` (default), `reads on|off`, `sample N`,
++// `selftest`. Header-only, no Xenia headers: tools/check-memexport-probe.cpp drives it.
++#pragma once
++#include <algorithm>
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <vector>
++
++#include "xbox360ps5/memexport_batch.hpp"
++
++#if defined(XBOX360PS5_VERSION)
++static_assert(!xbox360ps5::memexport_batch::ShippingLabel(XBOX360PS5_VERSION),
++              "fix 236 is a test-only probe: remove it from candidate and release builds");
++#endif
++
++namespace xbox360ps5 {
++namespace memexport_probe {
++
++namespace mb = memexport_batch;
++
++// The build label, from the title at start-up (src/launcher.cpp). Without one, or under a
++// candidate or release label, the probe stays off.
++inline std::atomic<const char*>& BuildLabel() {
++  static std::atomic<const char*> label{nullptr};
++  return label;
++}
++inline bool SetBuildLabel(const char* label) {
++  BuildLabel().store(label, std::memory_order_relaxed);
++  return true;
++}
++inline bool Allowed(const char* label) { return label && label[0] && !mb::ShippingLabel(label); }
++
++// ---------------------------------------------------------------------------------------------
++struct Settings {
++  bool on = true;          // counters (an absent file: on)
++  bool reads = false;      // one-shot read watches on pending ranges
++  uint32_t sample = 1;     // reserved (dword-level comparisons are not part of this build)
++  bool selftest = false;   // a host thread reads an armed range once
++  uint32_t not_understood = 0;
++  bool operator==(const Settings& o) const {
++    return on == o.on && reads == o.reads && sample == o.sample && selftest == o.selftest;
++  }
++  bool operator!=(const Settings& o) const { return !(*this == o); }
++};
++inline Settings Parse(const char* text, size_t size) {
++  Settings s;
++  const std::vector<std::string> words = mb::Words(text, size);
++  for (size_t i = 0; i < words.size(); ++i) {
++    const std::string& w = words[i];
++    const std::string next = i + 1 < words.size() ? words[i + 1] : std::string();
++    uint32_t n;
++    if (w == "on" || w == "1") {
++      s.on = true;
++    } else if (w == "off" || w == "0") {
++      s.on = false;
++    } else if (w == "reads" && (next == "on" || next == "off")) {
++      s.reads = next == "on";
++      ++i;
++    } else if (w == "sample" && mb::ParseNumber(next, n)) {
++      s.sample = std::clamp<uint32_t>(n, 1, 1000000);
++      ++i;
++    } else if (w == "selftest") {
++      s.selftest = true;
++    } else {
++      ++s.not_understood;
++    }
++  }
++  return s;
++}
++
++// ---------------------------------------------------------------------------------------------
++// The four definitions of a sync period.
++enum Def : uint32_t { k133 = 0, kDefault, kWithZpd, kFrames, kDefCount };
++inline const char* DefName(uint32_t d) {
++  static const char* const kNames[kDefCount] = {"133", "default", "+zpd", "frames"};
++  return d < kDefCount ? kNames[d] : "?";
++}
++// Whether a sync point closes a definition's period; `overlap`: its bytes meet pending ones.
++inline bool Closes(uint32_t def, uint32_t cause, bool overlap) {
++  if (cause == mb::kLifecycle) return true;
++  switch (def) {
++    case k133:  // fix 133's: CP memory writes, scratch, ring parts, swaps
++      return cause == mb::kCpWrite || cause == mb::kScratch || cause == mb::kRingPart ||
++             cause == mb::kSwap;
++    case kDefault:
++      return mb::AlwaysCloses(cause, mb::Settings()) || overlap;
++    case kWithZpd:
++      return mb::AlwaysCloses(cause, mb::Settings()) || cause == mb::kZpd || overlap;
++    case kFrames:
++      return cause == mb::kSwap || cause == mb::kIdle || cause == mb::kGuestWait;
++    default:
++      return false;
++  }
++}
++
++enum Kind : uint32_t { kCpuWrite = 0, kCpuRead, kUpload, kResolve, kCpRead, kCpWrite, kIndex, kKinds };
++inline const char* KindName(uint32_t k) {
++  static const char* const kNames[kKinds] = {"cpu-write", "cpu-read", "upload", "resolve",
++                                             "cp-read",   "cp-write", "index"};
++  return k < kKinds ? kNames[k] : "?";
++}
++enum Thread : uint32_t { kGuest = 0, kHost, kGpu, kThreads };
++constexpr uint32_t kPlaces = 3;  // mb::Place
++constexpr uint32_t kGaps = 6;
++inline const char* GapName(uint32_t g) {
++  static const char* const kNames[kGaps] = {"<0.25", "<1", "<4", "<16", "<33", ">=33"};
++  return g < kGaps ? kNames[g] : "?";
++}
++inline uint32_t GapBucket(uint64_t ns) {
++  if (ns < 250000) return 0;
++  if (ns < 1000000) return 1;
++  if (ns < 4000000) return 2;
++  if (ns < 16000000) return 3;
++  if (ns < 33000000) return 4;
++  return 5;
++}
++
++// Where `address` lies against the pending pieces: whether its unit holds pending bytes, and
++// its place (inside them, or before/after them in that unit).
++struct Hit {
++  bool unit_pending = false;
++  mb::Place place = mb::Place::kInside;
++};
++inline Hit Classify(const std::vector<mb::Piece>& pieces, uint32_t address, uint32_t length,
++                    uint32_t unit_log2) {
++  Hit hit;
++  const uint64_t end = uint64_t(address) + std::max<uint32_t>(length, 1);
++  const uint64_t unit_first = uint64_t(address >> unit_log2) << unit_log2;
++  const uint64_t unit_end = ((end - 1) >> unit_log2 << unit_log2) + (uint64_t(1) << unit_log2);
++  const mb::Piece* in_unit = nullptr;
++  for (const mb::Piece& p : pieces) {
++    const uint64_t ps = p.start, pe = uint64_t(p.start) + p.length;
++    if (ps < end && pe > address) {
++      hit.unit_pending = true;
++      hit.place = mb::Place::kInside;
++      return hit;
++    }
++    if (ps < unit_end && pe > unit_first && !in_unit) in_unit = &p;
++  }
++  if (in_unit) {
++    hit.unit_pending = true;
++    hit.place = address < in_unit->start ? mb::Place::kBefore : mb::Place::kAfter;
++  }
++  return hit;
++}
++
++// ---------------------------------------------------------------------------------------------
++struct Counters {
++  uint64_t exports = 0, bytes = 0;
++  uint64_t by_reason[4] = {};  // memexport_loss::Reason: none, option, small, learned
++  uint64_t periods[kDefCount] = {}, period_exports[kDefCount] = {}, union_bytes[kDefCount] = {};
++  uint64_t closes[kDefCount][mb::kCauseCount] = {};
++  uint64_t touches[kKinds] = {};
++  uint64_t places[kKinds][kPlaces] = {};
++  uint64_t threads[kKinds][kThreads] = {};
++  uint64_t gap_export[kKinds][kGaps] = {};   // from the period's latest export
++  uint64_t gap_close[kKinds][kGaps] = {};    // to the close
++  uint64_t after_close[kKinds] = {};         // on the bytes of the period just closed
++  uint64_t periods_untouched = 0;
++  uint64_t today_waits = 0, today_wait_ns = 0, today_merge_ns = 0, today_merge_bytes = 0;
++  uint64_t reads_armed = 0;
++};
++
++struct ShaderCount {
++  uint64_t shader = 0, exports = 0, bytes = 0;
++};
++
++class Probe {
++ public:
++  static constexpr uint32_t kUnitLog2 = 12;
++  static constexpr size_t kMaxTouchesKept = 256;
++  static constexpr size_t kMaxShaders = 64;
++
++  // GPU thread: an export (every one, learned or not). `fresh_default` gets the ranges that
++  // became pending in the default definition's period (for read watches).
++  void OnExport(const std::vector<mb::Range>& ranges, uint32_t reason, uint64_t shader,
++                uint64_t now, std::vector<mb::Range>* fresh_default) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    uint64_t total = 0;
++    for (const mb::Range& r : ranges) total += r.length;
++    ++c_.exports;
++    c_.bytes += total;
++    ++c_.by_reason[reason & 3];
++    NoteShader(shader, total);
++    for (const mb::Range& r : ranges) NoteRange(r);
++    if (hazard_) {
++      // 235's pre-flight: the next draw after a CPU write into a pending unit.
++      CloseLocked(kDefault, mb::kPreflightCpu, now);
++      CloseLocked(kWithZpd, mb::kPreflightCpu, now);
++      hazard_ = false;
++    }
++    for (uint32_t d = 0; d < kDefCount; ++d) {
++      if (batches_[d].WouldExceed(ranges.data(), ranges.size(), 8192 * 1024, 256))
++        CloseLocked(d, mb::kPreflightCap, now);
++      std::vector<mb::Piece> fresh;
++      batches_[d].Add(ranges.data(), ranges.size(), now, &fresh);
++      if (d == kDefault && fresh_default)
++        for (const mb::Piece& p : fresh) fresh_default->push_back({p.start, p.length});
++    }
++    latest_export_ns_ = now;
++    any_pending_.store(true, std::memory_order_relaxed);
++    default_pending_.store(true, std::memory_order_relaxed);
++  }
++
++  // GPU thread: a sync point (the 235 hooks), with its bytes for CP accesses.
++  void OnSync(uint32_t cause, uint32_t address, uint32_t length, uint64_t now) {
++    if (!any_pending_.load(std::memory_order_relaxed)) return;
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (length && (cause == mb::kCpRead || cause == mb::kCpWrite || cause == mb::kZpd ||
++                   cause == mb::kEventExt)) {
++      const Hit hit = Classify(batches_[kDefault].pieces(), address, length, kUnitLog2);
++      if (hit.unit_pending && hit.place == mb::Place::kInside)
++        TouchLocked(cause == mb::kCpRead ? kCpRead : kCpWrite, hit, kGpu, now);
++    }
++    for (uint32_t d = 0; d < kDefCount; ++d) {
++      const bool overlap = length && batches_[d].Overlaps(address, length);
++      if (Closes(d, cause, overlap)) CloseLocked(d, cause, now);
++    }
++  }
++
++  // GPU thread: 235's pre-flight point (the draw's indices; index_length 0: none).
++  void OnDraw(uint32_t index_base, uint32_t index_length, uint64_t now) {
++    if (!default_pending_.load(std::memory_order_relaxed)) return;
++    std::lock_guard<std::mutex> lock(mutex_);
++    bool index = false;
++    if (index_length) {
++      const Hit hit = Classify(batches_[kDefault].pieces(), index_base, index_length, kUnitLog2);
++      if (hit.unit_pending && hit.place == mb::Place::kInside) {
++        TouchLocked(kIndex, hit, kGpu, now);
++        index = true;
++      }
++    }
++    if (hazard_ || index) {
++      const uint32_t cause = index && !hazard_ ? mb::kPreflightIndex : mb::kPreflightCpu;
++      CloseLocked(kDefault, cause, now);
++      CloseLocked(kWithZpd, cause, now);
++      hazard_ = false;
++    }
++  }
++
++  // A resolve's destination (GPU thread).
++  void OnResolve(uint32_t address, uint32_t length, uint64_t now) {
++    if (!default_pending_.load(std::memory_order_relaxed)) return;
++    std::lock_guard<std::mutex> lock(mutex_);
++    const Hit hit = Classify(batches_[kDefault].pieces(), address, length, kUnitLog2);
++    if (hit.unit_pending && hit.place == mb::Place::kInside) {
++      TouchLocked(kResolve, hit, kGpu, now);
++      for (uint32_t d : {uint32_t(kDefault), uint32_t(kWithZpd)})
++        CloseLocked(d, mb::kResolve, now);
++    }
++  }
++
++  // An access by the CPU (write faults: under the global lock; read watches: in the fault).
++  // Upload: a request of the GPU thread uploading units (address/length of the units).
++  void OnAccess(uint32_t kind, uint32_t address, uint32_t length, uint32_t thread, uint64_t now) {
++    if (!default_pending_.load(std::memory_order_relaxed) &&
++        !recent_any_.load(std::memory_order_relaxed))
++      return;
++    std::lock_guard<std::mutex> lock(mutex_);
++    const Hit hit = Classify(batches_[kDefault].pieces(), address, length, kUnitLog2);
++    if (hit.unit_pending) {
++      TouchLocked(kind, hit, thread, now);
++      if (kind == kCpuWrite || kind == kUpload) hazard_ = true;
++      if (kind == kCpuRead && selftest_address_ != UINT32_MAX && thread == kHost &&
++          address >= selftest_address_ && address < selftest_address_ + 4)
++        selftest_seen_ = true;
++      return;
++    }
++    const Hit recent = Classify(recent_, address, length, kUnitLog2);
++    if (recent.unit_pending && recent.place == mb::Place::kInside) ++c_.after_close[kind < kKinds ? kind : 0];
++  }
++
++  // Today's synchronous readbacks (GPU thread).
++  void NoteToday(uint64_t wait_ns, uint64_t merge_ns, uint64_t bytes) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    ++c_.today_waits;
++    c_.today_wait_ns += wait_ns;
++    c_.today_merge_ns += merge_ns;
++    c_.today_merge_bytes += bytes;
++  }
++  void NoteArmed(uint32_t count) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    c_.reads_armed += count;
++  }
++  void ArmSelftest(uint32_t address) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    selftest_address_ = address;
++    selftest_run_ = true;
++  }
++  const char* SelftestState() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return !selftest_run_ ? "not run" : selftest_seen_ ? "seen" : "NOT seen";
++  }
++
++  // The 1 s line, then the counters of that second are added to the 30 s totals.
++  std::string SecondLine(double window_s, bool reads) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    const std::string line = Line("1 s", c_, window_s, reads, false);
++    Accumulate(total_, c_);
++    c_ = Counters();
++    return line;
++  }
++  std::string ThirtyLines(double window_s, bool reads) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    Accumulate(total_, c_);
++    c_ = Counters();
++    std::string out = Line("last 30 s", total_, window_s, reads, true);
++    out += "\n" + ShaderTable();
++    out += "\n" + Histograms(total_);
++    out += std::string("\nMemexport probe (fix 236, TEST ONLY): selftest ") +
++           (!selftest_run_ ? "not run" : selftest_seen_ ? "seen" : "NOT seen");
++    total_ = Counters();
++    shaders_.clear();
++    ranges_.clear();
++    return out;
++  }
++  bool AnyExports() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return c_.exports != 0;
++  }
++  // Pending (default definition) bytes, for the read watches' callback filter.
++  bool AnyPending() const { return default_pending_.load(std::memory_order_relaxed); }
++  Counters Snapshot() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    Counters c = total_;
++    Accumulate(c, c_);
++    return c;
++  }
++  void Reset() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    for (mb::Batch& b : batches_) b.Reset();
++    c_ = Counters();
++    total_ = Counters();
++    recent_.clear();
++    touch_times_.clear();
++    hazard_ = false;
++    any_pending_.store(false, std::memory_order_relaxed);
++    default_pending_.store(false, std::memory_order_relaxed);
++    recent_any_.store(false, std::memory_order_relaxed);
++  }
++
++ private:
++  struct TouchTime {
++    uint32_t kind;
++    uint64_t ns;
++  };
++
++  void TouchLocked(uint32_t kind, const Hit& hit, uint32_t thread, uint64_t now) {
++    if (kind >= kKinds) return;
++    ++c_.touches[kind];
++    ++c_.places[kind][uint32_t(hit.place)];
++    ++c_.threads[kind][thread < kThreads ? thread : kHost];
++    ++c_.gap_export[kind][GapBucket(now - std::min(now, latest_export_ns_))];
++    ++period_touches_;
++    if (touch_times_.size() < kMaxTouchesKept) touch_times_.push_back({kind, now});
++  }
++
++  void CloseLocked(uint32_t d, uint32_t cause, uint64_t now) {
++    mb::Batch& b = batches_[d];
++    if (b.empty()) return;
++    ++c_.periods[d];
++    c_.period_exports[d] += b.exports();
++    c_.union_bytes[d] += b.bytes();
++    ++c_.closes[d][cause < mb::kCauseCount ? cause : mb::kLifecycle];
++    if (d == kDefault) {
++      for (const TouchTime& t : touch_times_)
++        ++c_.gap_close[t.kind][GapBucket(now - std::min(now, t.ns))];
++      if (!period_touches_) ++c_.periods_untouched;
++      touch_times_.clear();
++      period_touches_ = 0;
++      recent_ = b.pieces();
++      recent_any_.store(!recent_.empty(), std::memory_order_relaxed);
++      default_pending_.store(false, std::memory_order_relaxed);
++    }
++    b.Reset();
++    bool any = false;
++    for (const mb::Batch& x : batches_) any = any || !x.empty();
++    any_pending_.store(any, std::memory_order_relaxed);
++  }
++
++  void NoteShader(uint64_t shader, uint64_t bytes) {
++    for (ShaderCount& s : shaders_)
++      if (s.shader == shader) {
++        ++s.exports;
++        s.bytes += bytes;
++        return;
++      }
++    if (shaders_.size() < kMaxShaders) {
++      shaders_.push_back({shader, 1, bytes});
++    } else {
++      ++other_exports_;
++    }
++  }
++  void NoteRange(const mb::Range& r) {
++    for (const mb::Range& x : ranges_)
++      if (x.start == r.start && x.length == r.length) return;
++    if (ranges_.size() < 64) ranges_.push_back(r);
++  }
++
++  static void Accumulate(Counters& to, const Counters& from) {
++    const uint64_t* f = reinterpret_cast<const uint64_t*>(&from);
++    uint64_t* t = reinterpret_cast<uint64_t*>(&to);
++    for (size_t i = 0; i < sizeof(Counters) / sizeof(uint64_t); ++i) t[i] += f[i];
++  }
++
++  std::string Line(const char* window, const Counters& c, double window_s, bool reads,
++                   bool long_form) const {
++    char text[2048];
++    char first_range[48] = "none";
++    if (!ranges_.empty())
++      std::snprintf(first_range, sizeof(first_range), "%08X/%u", ranges_[0].start,
++                    ranges_[0].length);
++    auto per = [&](uint32_t d) {
++      return c.periods[d] ? double(c.period_exports[d]) / double(c.periods[d]) : 0.0;
++    };
++    const Counters& k = c;
++    char reads_text[64];
++    if (reads)
++      std::snprintf(reads_text, sizeof(reads_text), "%llu", (unsigned long long)k.touches[kCpuRead]);
++    else
++      std::snprintf(reads_text, sizeof(reads_text), "- (reads off)");
++    // Batched cost (default definition): a wait per period, 2 x the union read back, the merge
++    // at today's measured ns per byte.
++    const double ns_per_byte =
++        c.today_merge_bytes ? double(c.today_merge_ns) / double(c.today_merge_bytes) : 0.0;
++    const double batched_merge_ms = double(c.union_bytes[kDefault]) * ns_per_byte / 1e6;
++    std::snprintf(
++        text, sizeof(text),
++        "Memexport probe (fix 236, TEST ONLY), %s: %llu exports (%llu learned, %llu small, %llu "
++        "option, %llu not read back), %.0f MiB, %zu ranges (first %s); periods "
++        "133/default/+zpd/frames %llu/%llu/%llu/%llu (%.1f/%.1f/%.1f/%.1f a period); before the "
++        "close (default): cpu-write %llu (header %llu, inside %llu, after %llu; guest %llu, host "
++        "%llu, gpu %llu), cpu-read %s, upload %llu, resolve %llu, cp-read %llu, cp-write %llu, "
++        "index %llu; batched (default): %llu waits (today %llu), %.0f MiB read back (today %.0f "
++        "MiB), merge ~%.1f ms (today %.1f ms; waits today %.1f ms)",
++        window, (unsigned long long)k.exports, (unsigned long long)k.by_reason[3],
++        (unsigned long long)k.by_reason[2], (unsigned long long)k.by_reason[1],
++        (unsigned long long)k.by_reason[0], double(k.bytes) / 1048576.0, ranges_.size(),
++        first_range, (unsigned long long)k.periods[k133], (unsigned long long)k.periods[kDefault],
++        (unsigned long long)k.periods[kWithZpd], (unsigned long long)k.periods[kFrames], per(k133),
++        per(kDefault), per(kWithZpd), per(kFrames), (unsigned long long)k.touches[kCpuWrite],
++        (unsigned long long)k.places[kCpuWrite][0], (unsigned long long)k.places[kCpuWrite][1],
++        (unsigned long long)k.places[kCpuWrite][2], (unsigned long long)k.threads[kCpuWrite][kGuest],
++        (unsigned long long)k.threads[kCpuWrite][kHost],
++        (unsigned long long)k.threads[kCpuWrite][kGpu], reads_text,
++        (unsigned long long)k.touches[kUpload], (unsigned long long)k.touches[kResolve],
++        (unsigned long long)k.touches[kCpRead], (unsigned long long)k.touches[kCpWrite],
++        (unsigned long long)k.touches[kIndex], (unsigned long long)k.periods[kDefault],
++        (unsigned long long)k.today_waits, 2.0 * double(k.union_bytes[kDefault]) / 1048576.0,
++        2.0 * double(k.today_merge_bytes) / 1048576.0, batched_merge_ms,
++        double(k.today_merge_ns) / 1e6, double(k.today_wait_ns) / 1e6);
++    std::string out = text;
++    if (long_form) {
++      char more[1024];
++      uint64_t touched_after = 0;
++      for (uint64_t v : k.after_close) touched_after += v;
++      std::snprintf(more, sizeof(more),
++                    "; periods untouched %llu of %llu; touches after the close (bytes of the "
++                    "period just closed) %llu; read watches armed %llu; %.0f s",
++                    (unsigned long long)k.periods_untouched,
++                    (unsigned long long)k.periods[kDefault], (unsigned long long)touched_after,
++                    (unsigned long long)k.reads_armed, window_s);
++      out += more;
++      for (uint32_t d = 0; d < kDefCount; ++d) {
++        out += std::string("\nMemexport probe (fix 236, TEST ONLY): closes (") + DefName(d) + "):";
++        bool any = false;
++        for (uint32_t cause = 0; cause < mb::kCauseCount; ++cause) {
++          if (!k.closes[d][cause]) continue;
++          char part[64];
++          std::snprintf(part, sizeof(part), " %s %llu", mb::CauseName(cause),
++                        (unsigned long long)k.closes[d][cause]);
++          out += part;
++          any = true;
++        }
++        if (!any) out += " none";
++      }
++    }
++    return out;
++  }
++
++  std::string ShaderTable() const {
++    std::vector<ShaderCount> sorted = shaders_;
++    std::sort(sorted.begin(), sorted.end(),
++              [](const ShaderCount& a, const ShaderCount& b) { return a.exports > b.exports; });
++    std::string out = "Memexport probe (fix 236, TEST ONLY): shaders:";
++    for (size_t i = 0; i < sorted.size() && i < 8; ++i) {
++      char part[96];
++      std::snprintf(part, sizeof(part), " %016llX x%llu (%.0f MiB)",
++                    (unsigned long long)sorted[i].shader, (unsigned long long)sorted[i].exports,
++                    double(sorted[i].bytes) / 1048576.0);
++      out += part;
++    }
++    uint64_t other = other_exports_;
++    for (size_t i = 8; i < sorted.size(); ++i) other += sorted[i].exports;
++    if (other) out += ", other x" + std::to_string(other);
++    if (sorted.empty()) out += " none";
++    return out;
++  }
++
++  static std::string Histograms(const Counters& c) {
++    std::string out = "Memexport probe (fix 236, TEST ONLY): gaps (ms) after the export / to the close:";
++    for (uint32_t k = 0; k < kKinds; ++k) {
++      if (!c.touches[k]) continue;
++      out += std::string(" ") + KindName(k) + " [";
++      for (uint32_t g = 0; g < kGaps; ++g)
++        out += std::string(g ? " " : "") + GapName(g) + ":" + std::to_string(c.gap_export[k][g]);
++      out += "] / [";
++      for (uint32_t g = 0; g < kGaps; ++g)
++        out += std::string(g ? " " : "") + GapName(g) + ":" + std::to_string(c.gap_close[k][g]);
++      out += "] header/inside/after " + std::to_string(c.places[k][0]) + "/" +
++             std::to_string(c.places[k][1]) + "/" + std::to_string(c.places[k][2]) + ";";
++    }
++    return out;
++  }
++
++  std::mutex mutex_;
++  mb::Batch batches_[kDefCount];
++  Counters c_, total_;
++  std::vector<mb::Piece> recent_;
++  std::vector<TouchTime> touch_times_;
++  std::vector<ShaderCount> shaders_;
++  std::vector<mb::Range> ranges_;
++  uint64_t other_exports_ = 0;
++  uint64_t latest_export_ns_ = 0;
++  uint64_t period_touches_ = 0;
++  bool hazard_ = false;
++  std::atomic<bool> any_pending_{false}, default_pending_{false}, recent_any_{false};
++  uint32_t selftest_address_ = UINT32_MAX;
++  bool selftest_run_ = false, selftest_seen_ = false;
++};
++
++// The probe and whether it counts (read on every hook; set by the GPU thread's refresh).
++inline Probe& Global() {
++  static Probe probe;
++  return probe;
++}
++inline std::atomic<bool>& Enabled() {
++  static std::atomic<bool> enabled{false};
++  return enabled;
++}
++
++}  // namespace memexport_probe
++}  // namespace xbox360ps5
+diff --git a/src/launcher.cpp b/src/launcher.cpp
+--- a/src/launcher.cpp
++++ b/src/launcher.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #include "xbox360ps5/i18n.hpp"
+ #include "xbox360ps5/build_version.hpp"
++#include "xbox360ps5/memexport_probe.hpp"  // fix 236 (TEST ONLY): its label guard
+ #include "xbox360ps5/app_identity.hpp"  // fix 46
+ #include "xbox360ps5/cover_geometry.hpp"
+ #include "xbox360ps5/launcher.hpp"
+@@ -54,6 +55,10 @@
+ #include <iterator>
+ #include <set>
+ #include <map>
++// Fix 236 (TEST ONLY): the probe in the core runs only under this work label.
++[[maybe_unused]] static const bool memexport_probe_label =
++    xbox360ps5::memexport_probe::SetBuildLabel(XBOX360PS5_VERSION);
++
+ namespace xbox360ps5 {
+ namespace {
+ // Fix 206 (issue #28): cached play-stats map loaded from <data>/play-stats.txt on Scan/OpenGameSheet.
+diff --git a/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc b/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc
+@@ -17,6 +17,8 @@
+ #include "xbox360ps5/frame_cost.hpp"  // fix 87: the parts of the ring
+ #include "xbox360ps5/memexport_loss.hpp"  // fix 48
+ #include "xbox360ps5/memexport_batch.hpp"  // fix 235
++#include "xbox360ps5/memexport_probe.hpp"  // fix 236 (TEST ONLY)
++#include "xenia/cpu/thread.h"  // fix 236: guest threads
+ #endif
+ 
+ #include <cstdlib>
+@@ -1369,6 +1371,17 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
+   }
+ #endif
+ #if XE_PLATFORM_PS5
++  // Fix 236 (TEST ONLY): uploads of units holding pending exports (the probe's periods).
++  if (current_upload_range && xbox360ps5::memexport_probe::Enabled().load(std::memory_order_relaxed) &&
++      xbox360ps5::memexport_probe::Global().AnyPending()) {
++    for (unsigned int i = 0; i < current_upload_range; ++i) {
++      xbox360ps5::memexport_probe::Global().OnAccess(xbox360ps5::memexport_probe::kUpload,
++                            uploads[i].first << page_size_log2_,
++                            uploads[i].second << page_size_log2_,
++                            xbox360ps5::memexport_probe::kGpu,
++                            xbox360ps5::frame_cost::NowNs());
++    }
++  }
+   // Fix 235: pending units are not uploaded (held back, see HoldBackPending).
+   const uint64_t held_back_before = batch_held_back_;
+   if (current_upload_range && batch_any_.load(std::memory_order_acquire)) {
+@@ -1548,6 +1561,18 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
+     }
+     NoteBatchCpuWrite(page_first, page_last, hit_address);
+   }
++  // Fix 236 (TEST ONLY): the probe counts CPU writes into pending exports.
++  if (xbox360ps5::memexport_probe::Enabled().load(std::memory_order_relaxed)) {
++    const bool fault = !exact_range && xbox360ps5::fault_write_exact != UINT32_MAX;
++    xbox360ps5::memexport_probe::Global().OnAccess(
++        xbox360ps5::memexport_probe::kCpuWrite,
++        fault ? xbox360ps5::fault_write_exact : physical_address_start,
++        fault ? 4 : length,
++        xbox360ps5::frame_cost::OnGpuThread() ? xbox360ps5::memexport_probe::kGpu
++        : xe::cpu::Thread::IsInThread()        ? xbox360ps5::memexport_probe::kGuest
++                                               : xbox360ps5::memexport_probe::kHost,
++        xbox360ps5::frame_cost::NowNs());
++  }
+   if (UnwatchedPagesEnabled()) {
+     if (exact_range) {
+       ForgetUnwatched(page_first, page_last);
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+@@ -60,6 +60,7 @@
+ #include "xenia/ui/vulkan/vulkan_util.h"
+ #if XE_PLATFORM_PS5
+ #include "xbox360ps5/frame_cost.hpp"  // fix 49
++#include "xbox360ps5/memexport_probe.hpp"  // fix 236 (TEST ONLY)
+ #endif
+ 
+ namespace xe {
+@@ -606,6 +607,12 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   void MemexportBatchLatch(const char* why, uint32_t address);
+   // The draw prologue: the pre-flight close (CPU writes, indices, caps) and the kick.
+   void MemexportBatchBeforeDraw(const IndexBufferInfo* index_buffer_info);
++  // Fix 236 (TEST ONLY, xbox360ps5/memexport_probe.hpp): the touch probe.
++  void ProbeRefresh();
++  void ProbeExport(uint32_t reason, uint64_t shader);
++  static void ProbeReadCallback(void* context, uint32_t physical_address,
++                                uint32_t length);
++  static uint32_t ProbeThreadKind();
+ #endif
+ 
+   void ClearTransientDescriptorPools();
+@@ -1293,6 +1300,11 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   std::vector<uint8_t> mb_verify_snapshot_;
+   std::chrono::steady_clock::time_point mb_checked_, mb_summary_, mb_start_;
+   bool mb_logged_ = false;
++  // Fix 236 (TEST ONLY).
++  xbox360ps5::memexport_probe::Settings probe_settings_;
++  std::chrono::steady_clock::time_point probe_checked_, probe_summary_;
++  bool probe_logged_ = false, probe_selftest_done_ = false;
++  void* probe_read_callback_ = nullptr;
+   uint64_t mb_held_back_seen_ = 0;
+   std::string mb_from_;
+ #endif
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -67,6 +67,7 @@
+ #include "xenia/gpu/xenos_zpd_report.h"
+ #include "xenia/kernel/kernel_state.h"
+ #include "xenia/kernel/user_module.h"
++#include "xenia/cpu/thread.h"  // fix 236 (TEST ONLY): guest threads
+ #include "xenia/ui/vulkan/vulkan_presenter.h"
+ #include "xenia/ui/vulkan/vulkan_util.h"
+ 
+@@ -574,6 +575,7 @@ namespace xe::gpu::vulkan {
+ class VulkanTextureCache;
+ }
+ namespace xbox360ps5 {
++extern uint32_t fault_read_exact;  // memory.cc, fix 236 (TEST ONLY)
+ extern std::atomic<int> texture_capture_phase;  // vulkan_texture_cache.cc
+ extern void (*texture_capture_run)(xe::gpu::vulkan::VulkanTextureCache& cache);
+ }  // namespace xbox360ps5
+@@ -2283,6 +2285,10 @@ void VulkanCommandProcessor::ShutdownContext() {
+   AwaitAllQueueOperationsCompletion();
+ #if XE_PLATFORM_PS5
+   MemexportBatchFreeBuffer();  // fix 235
++  if (probe_read_callback_) {  // fix 236 (TEST ONLY)
++    memory_->UnregisterPhysicalMemoryReadCallback(probe_read_callback_);
++    probe_read_callback_ = nullptr;
++  }
+ #endif
+   if (readback_read_callback_) {  // fix 91
+     memory_->UnregisterPhysicalMemoryReadCallback(readback_read_callback_);
+@@ -5471,6 +5477,12 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+   bool zpd_hybrid = false;
+ 
+ #if XE_PLATFORM_PS5
++  if (xbox360ps5::memexport_probe::Enabled().load(std::memory_order_relaxed)) {  // fix 236 (TEST ONLY)
++    xbox360ps5::memexport_probe::Global().OnDraw(
++        index_buffer_info ? index_buffer_info->guest_base & 0x1FFFFFFF : 0,
++        index_buffer_info ? uint32_t(index_buffer_info->length) : 0,
++        xbox360ps5::frame_cost::NowNs());
++  }
+   // Fix 235 (xbox360ps5/memexport_batch.hpp): the pre-flight close, before anything of this
+   // draw is recorded or its indices are read by the CPU (the loop below may end and await
+   // submissions here too): after a CPU write into a pending unit, when this draw's indices are
+@@ -6472,6 +6484,9 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+     }
+   }
+ #if XE_PLATFORM_PS5
++  if (memexport_total_bytes) {  // fix 236 (TEST ONLY)
++    ProbeExport(uint32_t(memexport_reason), vertex_shader->ucode_data_hash());
++  }
+   if (memexport_batched) {
+     // Fix 235: the period's exports (for touchy ranges and verify); verify copies each one's
+     // after into its buffer.
+@@ -6669,6 +6684,13 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+                 before_bytes += memexport_range.size_bytes;
+               }
+               fix234_window.merge_ns += mc::NowNs() - fix234_merge_start;
++#if XE_PLATFORM_PS5
++              if (xbox360ps5::memexport_probe::Enabled().load(std::memory_order_relaxed)) {  // fix 236
++                xbox360ps5::memexport_probe::Global().NoteToday(
++                    fix234_wait_end - fix234_wait_start, mc::NowNs() - fix234_merge_start,
++                    memexport_total_size);
++              }
++#endif
+               ++fix234_window.readbacks;
+               fix234_window.bytes_compared += uint64_t(memexport_total_size) * 2;
+               if (fix234_fast) {
+@@ -6953,6 +6975,10 @@ bool VulkanCommandProcessor::IssueCopy() {
+     return false;
+   }
+ #if XE_PLATFORM_PS5
++  if (xbox360ps5::memexport_probe::Enabled().load(std::memory_order_relaxed)) {  // fix 236 (TEST ONLY)
++    xbox360ps5::memexport_probe::Global().OnResolve(written_address, written_length,
++                           xbox360ps5::frame_cost::NowNs());
++  }
+   // Fix 235: a resolve into pending bytes: the period closes before its readback.
+   if (!mb_batch_.empty() && written_length &&
+       mb_batch_.Overlaps(written_address, written_length)) {
+@@ -8118,6 +8144,10 @@ void VulkanCommandProcessor::OnMemexportSyncPoint(uint32_t cause,
+                                                   uint32_t address,
+                                                   uint32_t length) {
+   namespace mb = xbox360ps5::memexport_batch;
++  if (XE_UNLIKELY(xbox360ps5::memexport_probe::Enabled().load(std::memory_order_relaxed))) {
++    xbox360ps5::memexport_probe::Global().OnSync(cause, address, length,
++                         xbox360ps5::frame_cost::NowNs());  // fix 236
++  }
+   if (XE_LIKELY(mb_batch_.empty()) || mb_closing_) {
+     return;
+   }
+@@ -8477,6 +8507,124 @@ void VulkanCommandProcessor::MemexportBatchBeforeDraw(
+ }
+ 
+ // The switch file, at most once a second (logged at each change), and the line every 30 s.
++// TEST ONLY (fix 236, xbox360ps5/memexport_probe.hpp): the memexport touch probe.
++uint32_t VulkanCommandProcessor::ProbeThreadKind() {
++  namespace mp = xbox360ps5::memexport_probe;
++  if (xbox360ps5::frame_cost::OnGpuThread()) return mp::kGpu;
++  return xe::cpu::Thread::IsInThread() ? mp::kGuest : mp::kHost;
++}
++
++// Read watches the probe armed (and fix 91's: filtered by the pending bytes), in the fault
++// handler under the global lock: only noted. A write into a read-watched page (fix 91i) comes
++// here too, without an exact read address: noted as a CPU write.
++void VulkanCommandProcessor::ProbeReadCallback(void* context, uint32_t physical_address,
++                                               uint32_t length) {
++  namespace mp = xbox360ps5::memexport_probe;
++  if (!mp::Enabled().load(std::memory_order_relaxed)) return;
++  const uint32_t exact = xbox360ps5::fault_read_exact;
++  if (exact != UINT32_MAX) {
++    mp::Global().OnAccess(mp::kCpuRead, exact, 1, ProbeThreadKind(),
++                          xbox360ps5::frame_cost::NowNs());
++  } else {
++    mp::Global().OnAccess(mp::kCpuWrite, physical_address, length, ProbeThreadKind(),
++                          xbox360ps5::frame_cost::NowNs());
++  }
++}
++
++// An export (GPU thread, after its draw is recorded): counted; with `reads on`, the ranges that
++// became pending get a one-shot read watch; `selftest` reads the first one from a host thread.
++void VulkanCommandProcessor::ProbeExport(uint32_t reason, uint64_t shader) {
++  namespace mp = xbox360ps5::memexport_probe;
++  if (!mp::Enabled().load(std::memory_order_relaxed) || memexport_ranges_.empty()) return;
++  std::vector<xbox360ps5::memexport_batch::Range> ranges;
++  for (const draw_util::MemExportRange& range : memexport_ranges_) {
++    ranges.push_back({range.base_address_dwords << 2, range.size_bytes});
++  }
++  std::vector<xbox360ps5::memexport_batch::Range> fresh;
++  mp::Global().OnExport(ranges, reason, shader, xbox360ps5::frame_cost::NowNs(),
++                        probe_settings_.reads ? &fresh : nullptr);
++  if (!probe_settings_.reads || fresh.empty()) return;
++  if (!probe_read_callback_) {
++    probe_read_callback_ =
++        memory_->RegisterPhysicalMemoryReadCallback(ProbeReadCallback, this);
++  }
++  for (const auto& range : fresh) {
++    memory_->EnablePhysicalMemoryAccessCallbacks(range.start, range.length, false, true);
++  }
++  mp::Global().NoteArmed(uint32_t(fresh.size()));
++  if (probe_settings_.selftest && !probe_selftest_done_) {
++    // A host thread reads one byte of the armed range through the A0000000 view: it must show
++    // up as a CPU read, host thread, inside, before the close.
++    probe_selftest_done_ = true;
++    const uint32_t address = fresh.front().start;
++    mp::Global().ArmSelftest(address);
++    volatile uint8_t* byte = memory_->TranslateVirtual<volatile uint8_t*>(0xA0000000u + address);
++    std::thread([byte] { (void)*byte; }).detach();
++    XELOGW("Memexport probe (fix 236, TEST ONLY): selftest reads {:08X} from a host thread",
++           address);
++  }
++}
++
++// The switch file at most once a second (logged at each change), the 1 s and 30 s lines.
++void VulkanCommandProcessor::ProbeRefresh() {
++  namespace mp = xbox360ps5::memexport_probe;
++  const auto now = std::chrono::steady_clock::now();
++  if (probe_logged_ && now - probe_checked_ < std::chrono::seconds(1)) return;
++  const double since_line =
++      probe_logged_ ? std::chrono::duration<double>(now - probe_checked_).count() : 1.0;
++  probe_checked_ = now;
++  if (!mp::Allowed(mp::BuildLabel().load(std::memory_order_relaxed))) {
++    if (!probe_logged_) {
++      XELOGW("Memexport probe (fix 236): not in this build");
++      probe_logged_ = true;
++    }
++    mp::Enabled().store(false, std::memory_order_relaxed);
++    return;
++  }
++  mp::Settings next;
++  std::string from = "the default (no file)";
++  const char* const path = XBOX360PS5_DATA_ROOT "/memexport-probe.txt";
++  if (FILE* file = std::fopen(path, "rb")) {
++    char text[512] = {};
++    const size_t got = std::fread(text, 1, sizeof(text) - 1, file);
++    std::fclose(file);
++    next = mp::Parse(text, got);
++    from = path;
++  }
++  if (!probe_logged_ || next != probe_settings_) {
++    if (!probe_logged_) {
++      probe_summary_ = now;
++    }
++    if (next.selftest && !probe_settings_.selftest) probe_selftest_done_ = false;
++    probe_settings_ = next;
++    XELOGW(
++        "Memexport probe (fix 236, TEST ONLY): {}; read watches {}; selftest {}; {} words not "
++        "understood; from {} (label {})",
++        probe_settings_.on ? "counting" : "off", probe_settings_.reads ? "on" : "off",
++        probe_settings_.selftest ? "on" : "off", probe_settings_.not_understood, from,
++        mp::BuildLabel().load(std::memory_order_relaxed));
++    if (!probe_settings_.on) mp::Global().Reset();
++    probe_logged_ = true;
++  }
++  mp::Enabled().store(probe_settings_.on, std::memory_order_relaxed);
++  if (!probe_settings_.on) return;
++  if (mp::Global().AnyExports()) {
++    XELOGW("{}", mp::Global().SecondLine(since_line, probe_settings_.reads));
++  }
++  const double window = std::chrono::duration<double>(now - probe_summary_).count();
++  if (window >= 30.0) {
++    const std::string lines = mp::Global().ThirtyLines(window, probe_settings_.reads);
++    size_t at = 0;
++    while (at < lines.size()) {
++      size_t end = lines.find('\n', at);
++      if (end == std::string::npos) end = lines.size();
++      XELOGW("{}", lines.substr(at, end - at));
++      at = end + 1;
++    }
++    probe_summary_ = now;
++  }
++}
++
+ void VulkanCommandProcessor::MemexportBatchRefresh() {
+   namespace mb = xbox360ps5::memexport_batch;
+   const auto now = std::chrono::steady_clock::now();
+@@ -9575,6 +9723,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+   fix142i::Refresh();  // fix 142i: the switch and the line
+   Fix142iDeliver();    // fix 142i: the copies the GPU has made since
+   MemexportBatchRefresh();  // fix 235: the switch and the line
++  ProbeRefresh();  // fix 236 (TEST ONLY): the probe's switch and lines
+   if (submission_open_) {
+     mb_exports_in_submission_ = 0;
+     mb_submission_end_ns_ = xbox360ps5::frame_cost::NowNs();
+diff --git a/.deps/xenia-canary/src/xenia/memory.cc b/.deps/xenia-canary/src/xenia/memory.cc
+--- a/.deps/xenia-canary/src/xenia/memory.cc
++++ b/.deps/xenia-canary/src/xenia/memory.cc
+@@ -72,6 +72,9 @@ uint32_t fault_write_last = 0;
+ // Fix 235: the exact physical address of that fault (UINT32_MAX outside one), so a write
+ // into a unit holding pending memory exports is told apart from one into its neighbours.
+ uint32_t fault_write_exact = UINT32_MAX;
++// Fix 236 (TEST ONLY): the exact physical address of a read-watch fault while the read
++// callbacks run, else UINT32_MAX.
++uint32_t fault_read_exact = UINT32_MAX;
+ // Fix 91i: read-watched pages whose first access was a write (reported to the read
+ // callbacks all the same), for the command processor's 30 s line.
+ std::atomic<uint32_t> read_watch_writes{0};
+@@ -2495,10 +2498,18 @@ bool PhysicalHeap::TriggerCallbacks(
+             host_address_offset()) +
+             physical_address_offset - physical_address_start,
+         heap_size_ - (physical_address_start - physical_address_offset));
++#if XE_PLATFORM_PS5
++    if (!unwatch_exact_range) {  // fix 236: a fault, not a forced trigger
++      xbox360ps5::fault_read_exact = heap_relative_address + physical_address_offset;
++    }
++#endif
+     for (auto read_callback : memory_->physical_memory_read_callbacks_) {
+       read_callback->first(read_callback->second, physical_address_start,
+                            physical_length);
+     }
++#if XE_PLATFORM_PS5
++    xbox360ps5::fault_read_exact = UINT32_MAX;
++#endif
+     // Downgrade each read-watched page so the access proceeds. Keep it
+     // read-only if it also has a write watch, otherwise restore the guest
+     // protection. Then clear the read watch.
