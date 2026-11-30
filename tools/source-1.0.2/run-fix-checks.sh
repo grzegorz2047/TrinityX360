@@ -283,6 +283,7 @@ checks=(
   check-cover-cache.cpp            # fixes 231, 231b
   check-resolve-slots.cpp          # fix 233
   check-memexport-cpu.cpp          # fix 234
+  check-god-multidisc.cpp          # fix 239
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -542,6 +543,7 @@ declare -A fix_of=(
   [check-cover-cache.cpp]="231 231b"
   [check-resolve-slots.cpp]=233
   [check-memexport-cpu.cpp]=234
+  [check-god-multidisc.cpp]=239
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
 # line in build/fix-checks/<check>.includes for compile-one.sh.
