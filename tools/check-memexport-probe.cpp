@@ -2,17 +2,19 @@
 // TEST ONLY (fix 236): the memexport touch probe (xbox360ps5/memexport_probe.hpp), which counts
 // accesses to pending memory exports before fix 235's period would close, without changing
 // anything.
-//  (a) memexport-probe.txt: absent = counting, read watches off; words; junk counted;
+//  (a) memexport-probe.txt: absent or empty = off (only the file switches it on, with `on` or
+//      any probe word; `off` wins); read watches off; words; junk counted;
 //  (b) the shadow periods are fix 235's: the same pieces and union bytes as its Batch;
 //  (c) the four sync definitions (133, default, +zpd, frames) close where they should;
 //  (d) the classifiers: place (header, inside, after), kind, thread, gap buckets (fake clock);
 //      a CPU write into a pending unit closes the default period at the next export or draw
 //      (235's pre-flight), touches after the close and untouched periods are counted;
-//  (e) the lines carry "TEST ONLY"; the selftest state;
+//  (e) the lines carry "TEST ONLY"; the selftest state: "running" until its host thread is
+//      done (never "NOT seen" before), "seen" also when the period closed before the read;
 //  (f) the label guard: no label or a candidate/release label keeps it off;
 //  (g) the assembled tree: the header's TEST ONLY line and static_assert, the title gives the
-//      label, every hook is behind Enabled(), and the probe's code never closes, waits or ends
-//      a submission.
+//      label, every hook is behind Enabled(), the probe's code never closes, waits or ends a
+//      submission, and the selftest thread arms its watch before each read and says when done.
 // Runs from the assembled 1.0.2 tree's root (run-fix-checks.sh).
 #undef NDEBUG
 #include <cstdint>
@@ -46,8 +48,13 @@ mp::Settings P(const char* text) { return mp::Parse(text, std::strlen(text)); }
 
 void CheckParse() {
   const mp::Settings d = P("");
-  Expect(d.on && !d.reads && d.sample == 1 && !d.selftest && d.not_understood == 0,
-         "(a) absent file: counting, read watches off");
+  Expect(!d.on && !d.reads && d.sample == 1 && !d.selftest && d.not_understood == 0,
+         "(a) absent or empty file: off, read watches off");
+  Expect(!mp::Settings().on, "(a) off by default");
+  Expect(P("on").on && P("1").on && !P("# on").on && !P("on off").on && P("off on").on,
+         "(a) on and off, the last one wins");
+  Expect(P("selftest").on && P("sample 3").on && !P("selftest off").on,
+         "(a) a probe word switches it on unless `off` is said");
   const mp::Settings s = P("reads on\r\nsample 5 # x\r\nselftest\r\nkick 3\r\n");
   Expect(s.on && s.reads && s.sample == 5 && s.selftest && s.not_understood == 2,
          "(a) words, CRLF, comments, 235's words not understood");
@@ -189,9 +196,36 @@ void CheckTouches() {
   mp::Probe self;
   self.OnExport(R(0x30000, 0x1000), 3, 7, 1, nullptr);
   self.ArmSelftest(0x30000);
-  Expect(std::string(self.SelftestState()) == "NOT seen", "(e) selftest armed, not seen yet");
+  Expect(std::string(self.SelftestState()) == "running", "(e) selftest armed: running, not NOT seen");
+  self.OnAccess(mp::kCpuRead, 0x30000, 1, mp::kGuest, 2);
+  Expect(!self.SelftestSeen(), "(e) a guest read is not the selftest's");
   self.OnAccess(mp::kCpuRead, 0x30000, 1, mp::kHost, 2);
-  Expect(std::string(self.SelftestState()) == "seen", "(e) selftest seen");
+  Expect(std::string(self.SelftestState()) == "seen" && self.SelftestSeen(), "(e) selftest seen");
+  self.FinishSelftest();
+  Expect(std::string(self.SelftestState()) == "seen", "(e) selftest seen, finished");
+  // The period closed before the host thread read: still seen (timing, not a broken probe).
+  {
+    mp::Probe late;
+    late.OnExport(R(0x40000, 0x1000), 3, 7, 1, nullptr);
+    late.ArmSelftest(0x40000);
+    late.OnSync(mb::kLifecycle, 0, 0, 2);
+    Expect(!late.AnyPending(), "(e) the period closed");
+    Expect(std::string(late.SelftestState()) == "running", "(e) running after the close");
+    late.OnAccess(mp::kCpuRead, 0x40000, 1, mp::kHost, 3);
+    late.FinishSelftest();
+    Expect(std::string(late.SelftestState()) == "seen", "(e) seen although the period closed");
+    const std::string thirty_late = late.ThirtyLines(30.0, true);
+    Expect(thirty_late.find("selftest seen") != std::string::npos, "(e) the 30 s line says seen");
+  }
+  // Finished without the read reaching the probe: NOT seen (the probe is broken).
+  {
+    mp::Probe broken;
+    broken.ArmSelftest(0x50000);
+    Expect(broken.ThirtyLines(30.0, true).find("selftest running") != std::string::npos,
+           "(e) the 30 s line before the thread is done says running");
+    broken.FinishSelftest();
+    Expect(std::string(broken.SelftestState()) == "NOT seen", "(e) NOT seen only when done");
+  }
   self.Reset();
   Expect(!self.AnyPending() && self.Snapshot().exports == 0, "(e) reset");
 }
@@ -267,6 +301,18 @@ void CheckTree() {
   Expect(Body(vk, "void VulkanCommandProcessor::ProbeRefresh()").find("not in this build") !=
              std::string::npos,
          "(g) the runtime guard");
+  {
+    // The selftest thread: arms the watch again before each read, at most three tries, and
+    // says when it is done (the state is "running" until then).
+    const std::string probe_export = Body(vk, "void VulkanCommandProcessor::ProbeExport(");
+    const size_t arm = probe_export.find("memory->EnablePhysicalMemoryAccessCallbacks(address, 1, false, true);");
+    const size_t read = probe_export.find("(void)*byte;");
+    const size_t done = probe_export.find("mp::Global().FinishSelftest();");
+    Expect(arm != std::string::npos && read != std::string::npos && done != std::string::npos &&
+               arm < read && read < done &&
+               probe_export.find("attempt < 3 && !mp::Global().SelftestSeen()") != std::string::npos,
+           "(g) the selftest thread arms before each read and finishes after");
+  }
 }
 #endif
 

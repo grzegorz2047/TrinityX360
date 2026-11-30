@@ -2,7 +2,7 @@ diff --git a/include/xbox360ps5/memexport_probe.hpp b/include/xbox360ps5/memexpo
 new file mode 100644
 --- /dev/null
 +++ b/include/xbox360ps5/memexport_probe.hpp
-@@ -0,0 +1,564 @@
+@@ -0,0 +1,596 @@
 +// TEST ONLY (fix 236): never part of a candidate or a release; lives only on a test branch.
 +// SPDX-License-Identifier: MIT
 +//
@@ -20,8 +20,10 @@ new file mode 100644
 +// The build refuses to compile under a candidate or release label (static_assert below, in the
 +// title's objects, which have XBOX360PS5_VERSION), tools/check-memexport-probe-label.py fails on
 +// one, and at run time the probe stays off unless the title gave it a work label.
-+// memexport-probe.txt in the title folder: `off`, `on` (default), `reads on|off`, `sample N`,
-+// `selftest`. Header-only, no Xenia headers: tools/check-memexport-probe.cpp drives it.
++// memexport-probe.txt in the title folder: `on`, `off`, `reads on|off`, `sample N`, `selftest`.
++// Off without the file (and with an empty one): only the file switches it on, with `on` or with
++// any of its other words (`off` wins over them). Header-only, no Xenia headers of its own (fix
++// 235's header brings fix 234's merge header): tools/check-memexport-probe.cpp drives it.
 +#pragma once
 +#include <algorithm>
 +#include <atomic>
@@ -58,7 +60,7 @@ new file mode 100644
 +
 +// ---------------------------------------------------------------------------------------------
 +struct Settings {
-+  bool on = true;          // counters (an absent file: on)
++  bool on = false;         // counters (off without the file)
 +  bool reads = false;      // one-shot read watches on pending ranges
 +  uint32_t sample = 1;     // reserved (dword-level comparisons are not part of this build)
 +  bool selftest = false;   // a host thread reads an armed range once
@@ -71,26 +73,32 @@ new file mode 100644
 +inline Settings Parse(const char* text, size_t size) {
 +  Settings s;
 +  const std::vector<std::string> words = mb::Words(text, size);
++  int said = -1;          // the last `on`/`off`, -1: none
++  bool any_word = false;  // a probe word that implies counting
 +  for (size_t i = 0; i < words.size(); ++i) {
 +    const std::string& w = words[i];
 +    const std::string next = i + 1 < words.size() ? words[i + 1] : std::string();
 +    uint32_t n;
 +    if (w == "on" || w == "1") {
-+      s.on = true;
++      said = 1;
 +    } else if (w == "off" || w == "0") {
-+      s.on = false;
++      said = 0;
 +    } else if (w == "reads" && (next == "on" || next == "off")) {
 +      s.reads = next == "on";
++      any_word = true;
 +      ++i;
 +    } else if (w == "sample" && mb::ParseNumber(next, n)) {
 +      s.sample = std::clamp<uint32_t>(n, 1, 1000000);
++      any_word = true;
 +      ++i;
 +    } else if (w == "selftest") {
 +      s.selftest = true;
++      any_word = true;
 +    } else {
 +      ++s.not_understood;
 +    }
 +  }
++  s.on = said >= 0 ? said == 1 : any_word;
 +  return s;
 +}
 +
@@ -280,16 +288,19 @@ new file mode 100644
 +  // Upload: a request of the GPU thread uploading units (address/length of the units).
 +  void OnAccess(uint32_t kind, uint32_t address, uint32_t length, uint32_t thread, uint64_t now) {
 +    if (!default_pending_.load(std::memory_order_relaxed) &&
-+        !recent_any_.load(std::memory_order_relaxed))
++        !recent_any_.load(std::memory_order_relaxed) &&
++        !selftest_armed_.load(std::memory_order_relaxed))
 +      return;
 +    std::lock_guard<std::mutex> lock(mutex_);
++    // The selftest's read is recognised by its address and thread alone: the period it was armed
++    // in may have closed before the host thread ran (that is timing, not a broken probe).
++    if (kind == kCpuRead && selftest_address_ != UINT32_MAX && thread == kHost &&
++        address >= selftest_address_ && address < selftest_address_ + 4)
++      selftest_seen_ = true;
 +    const Hit hit = Classify(batches_[kDefault].pieces(), address, length, kUnitLog2);
 +    if (hit.unit_pending) {
 +      TouchLocked(kind, hit, thread, now);
 +      if (kind == kCpuWrite || kind == kUpload) hazard_ = true;
-+      if (kind == kCpuRead && selftest_address_ != UINT32_MAX && thread == kHost &&
-+          address >= selftest_address_ && address < selftest_address_ + 4)
-+        selftest_seen_ = true;
 +      return;
 +    }
 +    const Hit recent = Classify(recent_, address, length, kUnitLog2);
@@ -308,14 +319,28 @@ new file mode 100644
 +    std::lock_guard<std::mutex> lock(mutex_);
 +    c_.reads_armed += count;
 +  }
++  // The selftest: armed before its host thread starts, finished when that thread has made its
++  // reads. Until then the state is "running", never "NOT seen".
 +  void ArmSelftest(uint32_t address) {
 +    std::lock_guard<std::mutex> lock(mutex_);
 +    selftest_address_ = address;
 +    selftest_run_ = true;
++    selftest_seen_ = false;
++    selftest_finished_ = false;
++    selftest_armed_.store(true, std::memory_order_relaxed);
++  }
++  bool SelftestSeen() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return selftest_seen_;
++  }
++  void FinishSelftest() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    selftest_finished_ = true;
++    selftest_armed_.store(false, std::memory_order_relaxed);
 +  }
 +  const char* SelftestState() {
 +    std::lock_guard<std::mutex> lock(mutex_);
-+    return !selftest_run_ ? "not run" : selftest_seen_ ? "seen" : "NOT seen";
++    return SelftestStateLocked();
 +  }
 +
 +  // The 1 s line, then the counters of that second are added to the 30 s totals.
@@ -334,7 +359,7 @@ new file mode 100644
 +    out += "\n" + ShaderTable();
 +    out += "\n" + Histograms(total_);
 +    out += std::string("\nMemexport probe (fix 236, TEST ONLY): selftest ") +
-+           (!selftest_run_ ? "not run" : selftest_seen_ ? "seen" : "NOT seen");
++           SelftestStateLocked();
 +    total_ = Counters();
 +    shaders_.clear();
 +    ranges_.clear();
@@ -366,6 +391,12 @@ new file mode 100644
 +  }
 +
 + private:
++  const char* SelftestStateLocked() const {
++    if (!selftest_run_) return "not run";
++    if (selftest_seen_) return "seen";
++    return selftest_finished_ ? "NOT seen" : "running";
++  }
++
 +  struct TouchTime {
 +    uint32_t kind;
 +    uint64_t ns;
@@ -552,7 +583,8 @@ new file mode 100644
 +  bool hazard_ = false;
 +  std::atomic<bool> any_pending_{false}, default_pending_{false}, recent_any_{false};
 +  uint32_t selftest_address_ = UINT32_MAX;
-+  bool selftest_run_ = false, selftest_seen_ = false;
++  bool selftest_run_ = false, selftest_seen_ = false, selftest_finished_ = false;
++  std::atomic<bool> selftest_armed_{false};
 +};
 +
 +// The probe and whether it counts (read on every hook; set by the GPU thread's refresh).
@@ -763,7 +795,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
    if (XE_LIKELY(mb_batch_.empty()) || mb_closing_) {
      return;
    }
-@@ -8534,6 +8564,124 @@ void VulkanCommandProcessor::MemexportBatchBeforeDraw(
+@@ -8534,6 +8564,138 @@ void VulkanCommandProcessor::MemexportBatchBeforeDraw(
  }
  
  // The switch file, at most once a second (logged at each change), and the line every 30 s.
@@ -818,8 +850,22 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
 +    probe_selftest_done_ = true;
 +    const uint32_t address = fresh.front().start;
 +    mp::Global().ArmSelftest(address);
-+    volatile uint8_t* byte = memory_->TranslateVirtual<volatile uint8_t*>(0xA0000000u + address);
-+    std::thread([byte] { (void)*byte; }).detach();
++    Memory* const memory = memory_;
++    std::thread([memory, address] {
++      namespace mp = xbox360ps5::memexport_probe;
++      volatile uint8_t* byte =
++          memory->TranslateVirtual<volatile uint8_t*>(0xA0000000u + address);
++      // The probe recognises this read by its address and thread, whether or not the period it
++      // was armed in is still open. Each try arms the one-shot read watch again right before
++      // the read (a guest read of the page may have used it up), at most three; the state is
++      // "running" until the tries are done, so a 30 s line written before this thread ran
++      // cannot say "NOT seen".
++      for (int attempt = 0; attempt < 3 && !mp::Global().SelftestSeen(); ++attempt) {
++        memory->EnablePhysicalMemoryAccessCallbacks(address, 1, false, true);
++        (void)*byte;
++      }
++      mp::Global().FinishSelftest();
++    }).detach();
 +    XELOGW("Memexport probe (fix 236, TEST ONLY): selftest reads {:08X} from a host thread",
 +           address);
 +  }
@@ -888,7 +934,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
  void VulkanCommandProcessor::MemexportBatchRefresh() {
    namespace mb = xbox360ps5::memexport_batch;
    const auto now = std::chrono::steady_clock::now();
-@@ -9632,6 +9780,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+@@ -9632,6 +9794,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
    fix142i::Refresh();  // fix 142i: the switch and the line
    Fix142iDeliver();    // fix 142i: the copies the GPU has made since
    MemexportBatchRefresh();  // fix 235: the switch and the line
