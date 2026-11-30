@@ -374,7 +374,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/memexport_cpu.h b/.deps/xenia-cana
 new file mode 100644
 --- /dev/null
 +++ b/.deps/xenia-canary/src/xenia/gpu/memexport_cpu.h
-@@ -0,0 +1,350 @@
+@@ -0,0 +1,376 @@
 +// Xbox360PS5, fix 234 (tools/source-1.0.2/fixes/234-memexport-cpu.patch): the CPU's part of a
 +// memory export readback made cheaper, with the same bytes reaching guest memory.
 +//
@@ -509,20 +509,57 @@ new file mode 100644
 +
 +// ApplyExports (memexport_merge.h) with the same result for any input: the same dwords stored
 +// with the same values in the same order, the same counts, the same changes recorded. Blocks
-+// whose 64 bytes are equal before and after hold no dword the shader wrote and are skipped.
++// whose 64 bytes are equal before and after hold no dword the shader wrote and are skipped. The
++// copies come from memory the GPU wrote (not in the CPU's caches), so both are prefetched
++// kPrefetch bytes ahead; counters stay in registers (a closure over the result made the dense
++// case slower than fix 30's loop).
++constexpr size_t kPrefetch = 2048;
 +inline mm::Merged ApplyExportsFast(uint8_t* guest, const uint8_t* before, const uint8_t* after,
 +                                   size_t size, std::vector<mm::Change>* changes = nullptr,
 +                                   size_t limit = 0, Work* work = nullptr) {
-+  mm::Merged merged;
-+  Work local;
-+  auto word = [&](size_t at) {
++  size_t written = 0, differed = 0;
++  uint64_t blocks = 0, skipped = 0, examined = 0;
++  size_t at = 0;
++  for (; at + kBlock <= size; at += kBlock) {
++    if (at + kPrefetch < size) {
++      __builtin_prefetch(before + at + kPrefetch);
++      __builtin_prefetch(after + at + kPrefetch);
++    }
++    ++blocks;
++    if (BlockEqual(before + at, after + at)) {
++      ++skipped;
++      continue;
++    }
++    examined += kBlock / 4;
++    for (size_t w = at; w < at + kBlock; w += 4) {
++      uint32_t was, now;
++      std::memcpy(&was, before + w, 4);
++      std::memcpy(&now, after + w, 4);
++      if (was == now) continue;
++      uint32_t guest_raw;
++      std::memcpy(&guest_raw, guest + w, 4);
++      differed += guest_raw != was;
++      if (changes && changes->size() < limit) {
++        mm::Change change;
++        change.offset = uint32_t(w);
++        change.before = mm::GuestWord(before + w);
++        change.after = mm::GuestWord(after + w);
++        change.guest = mm::GuestWord(guest + w);
++        changes->push_back(change);
++      }
++      StoreWordRelease(guest + w, now);
++      ++written;
++    }
++  }
++  for (; at + 4 <= size; at += 4) {
++    ++examined;
 +    uint32_t was, now;
 +    std::memcpy(&was, before + at, 4);
 +    std::memcpy(&now, after + at, 4);
-+    if (was == now) return;
++    if (was == now) continue;
 +    uint32_t guest_raw;
 +    std::memcpy(&guest_raw, guest + at, 4);
-+    if (guest_raw != was) ++merged.differed;
++    differed += guest_raw != was;
 +    if (changes && changes->size() < limit) {
 +      mm::Change change;
 +      change.offset = uint32_t(at);
@@ -532,36 +569,25 @@ new file mode 100644
 +      changes->push_back(change);
 +    }
 +    StoreWordRelease(guest + at, now);
-+    ++merged.written;
-+  };
-+  size_t at = 0;
-+  for (; at + kBlock <= size; at += kBlock) {
-+    ++local.blocks;
-+    if (BlockEqual(before + at, after + at)) {
-+      ++local.blocks_skipped;
-+      continue;
-+    }
-+    for (size_t w = at; w < at + kBlock; w += 4) word(w);
-+    local.dwords_examined += kBlock / 4;
-+  }
-+  for (; at + 4 <= size; at += 4) {
-+    word(at);
-+    ++local.dwords_examined;
++    ++written;
 +  }
 +  for (; at < size; ++at) {
 +    if (before[at] == after[at]) continue;
-+    if (guest[at] != before[at]) ++merged.differed;
++    if (guest[at] != before[at]) ++differed;
 +    guest[at] = after[at];
-+    ++merged.written;
++    ++written;
 +  }
 +  // The stores above are release stores; one full fence orders them before anything the GPU
 +  // thread loads afterwards, as the locked store of each dword did.
 +  std::atomic_thread_fence(std::memory_order_seq_cst);
 +  if (work) {
-+    work->blocks += local.blocks;
-+    work->blocks_skipped += local.blocks_skipped;
-+    work->dwords_examined += local.dwords_examined;
++    work->blocks += blocks;
++    work->blocks_skipped += skipped;
++    work->dwords_examined += examined;
 +  }
++  mm::Merged merged;
++  merged.written = written;
++  merged.differed = differed;
 +  return merged;
 +}
 +
