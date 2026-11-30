@@ -274,6 +274,7 @@ checks=(
   check-jit-upstream-small.cpp     # fix 223
   check-gpu-upstream-small.cpp     # fix 224
   check-memexport-batch.cpp        # fix 235
+  check-memexport-probe.cpp        # fix 236 (TEST ONLY)
   check-vulkan-tess-control-points.cpp # fix 224b
   check-kernel-upstream-small.cpp  # fix 225
   check-xam-net-upstream-small.cpp # fix 226
@@ -540,6 +541,7 @@ declare -A fix_of=(
   [check-xex-load-headers.cpp]="230"
   [check-cover-cache.cpp]=231
   [check-memexport-batch.cpp]=235
+  [check-memexport-probe.cpp]=236
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
 # line in build/fix-checks/<check>.includes for compile-one.sh.
@@ -732,6 +734,14 @@ if "$python" -I "$repo/tools/check-skin-icons.py"; then
   echo "pass check-skin-icons.py"
 else
   echo "FAIL check-skin-icons.py"
+  status=1
+fi
+# Fix 236 is TEST ONLY: with its patch in the stack, a candidate or release label fails.
+echo "=== check-memexport-probe-label.py"
+if "$python" -I "$repo/tools/check-memexport-probe-label.py" --tree "$tree"; then
+  echo "pass check-memexport-probe-label.py"
+else
+  echo "FAIL check-memexport-probe-label.py"
   status=1
 fi
 echo "=== check-bf3-preset.py"
