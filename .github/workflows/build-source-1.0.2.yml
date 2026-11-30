@@ -327,6 +327,18 @@ jobs:
           mkdir -p build/src102-out
           "$sdk/bin/prospero-clang" -O2 -Wall tools/source-1.0.2/kinect-fake-relay/kinect_fake_relay.c -o build/src102-out/kinect-fake-relay.elf
 
+      # Fix 237 (issue #7): optional TEST payload serving /dev/cd0..7 on 127.0.0.1:9302 (sent to
+      # elfldr on port 9021) when the title runs sandboxed and cannot open /dev/cd* directly.
+      # MIT source; GPL-3.0-or-later binary when linked with ps5-payload-sdk. Not part of the
+      # release package.
+      - name: Build the optional disc drive helper test payload
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          sdk=.deps/references/PS5_Vulkan/.deps/native/ps5-payload-sdk
+          mkdir -p build/src102-out
+          "$sdk/bin/prospero-clang" -O2 -Wall tools/source-1.0.2/disc-helper/disc_helper.c -o build/src102-out/disc-helper.elf
+
       # Fix 186 (issue #80): the optional, USER-loaded Lapy owned-root elevation helper, built from a
       # pinned upstream commit with the same SDK. LGPL-2.1-or-later (NOT MIT); a separate helper ELF,
       # not linked into eboot.bin and not auto-launched. Non-fatal in a test build: a failure (e.g. a
@@ -439,6 +451,7 @@ jobs:
             build/src102-out/eboot.elf
             build/src102-out/eboot-symbols.txt
             build/src102-out/kinect-fake-relay.elf
+            build/src102-out/disc-helper.elf
             build/src102-out/lapy.elf
             build/src102-out/helper/*
             build/src102-out/lang/*.txt
