@@ -15,16 +15,25 @@
 //      sets side by side; two discs of one game in ISO and GOD form in one folder;
 //  (c) library_groups.hpp's MergeCopies: the three GOD discs (one title ID, one size) stay three
 //      entries, with or without disc numbers; the same GOD disc on usb0 and ext1 is still one tile;
-//      disc 1 and disc 2 of one size on two drives are two; the earlier ISO cases still merge;
+//      disc 1 and disc 2 of one size on two drives are two; the earlier ISO cases still merge.
+//      Two deliberate changes for images: two files of one title ID and size in one folder are no
+//      copies (none of that key merges), and an image named with a disc number is no copy of one
+//      named without (a disc kept apart costs a tile; a disc taken for a copy was hidden);
 //  (d) CandidatesForDisc on a temporary <title ID>/00007000 folder (three discs with ".data"
 //      folders, another game's package, a title update of the same title, a single-disc file):
 //      from each disc the set is the three discs in disc order; without disc info in the headers,
 //      the packages of the title (SwapMultiDisc reads each one's default.xex); a missing disc is
 //      an error; ISO sets are unchanged;
-//  (e) the assembled tree: the launcher reads the disc from a package's header, gives GOD discs
+//  (e) MovedLinkTarget, where the swap points the game's links (GAME:, D:) once a GOD disc is
+//      mounted at a device of its own (Device/Content/N): from a GOD disc's device and from an
+//      image's (Device/Cdrom0), with paths under it, without case; a link on another device, or on
+//      one whose name only starts like the old one (Content/10 for Content/1), stays;
+//  (f) the assembled tree: the launcher reads the disc from a package's header, gives GOD discs
 //      to fix 89's grouping with the package probe and their disc number to MergeCopies; the swap
-//      moves the game's links to a package's own device and closes the packages it did not take,
-//      and still replaces an image's device in place.
+//      opens a package through the content manager (its device path known before its device is
+//      made), moves the game's links to the package's own device with MovedLinkTarget, closes the
+//      packages it did not take (also one whose device could not be made), and still replaces an
+//      image's device in place.
 // Built against the assembled 1.0.2 tree and run from its root (run-fix-checks.sh).
 #undef NDEBUG
 #include "../port/disc_catalog.cpp"
@@ -283,6 +292,36 @@ void CheckCopies() {
                                        C{"4D53085B", 100, "/mnt/ext1/a/x.iso", true}});
     Expect(into == std::vector<size_t>{0, 1, 2}, "two of one key in one folder: none merges");
   }
+  {
+    // Disc 1 and disc 2 images of one size (XGD2 images all have one size) on two drives, not in
+    // one set: two entries (before fix 239 disc 2 was hidden as a copy of disc 1).
+    const auto into = lg::MergeCopies({C{"4D530910", 7838695424ull, "/mnt/usb0/a/Forza 4 (Disc 1).iso", true, 1},
+                                       C{"4D530910", 7838695424ull, "/mnt/ext1/b/Forza 4 (Disc 2).iso", true, 2}});
+    Expect(into == std::vector<size_t>{0, 1}, "disc 1 and disc 2 images of one size on two drives: two entries");
+    // The deliberate cost: one image named once with a disc number and once without is two tiles.
+    const auto named = lg::MergeCopies({C{"4D530910", 7838695424ull, "/mnt/usb0/a/Forza 4.iso", true, 0},
+                                        C{"4D530910", 7838695424ull, "/mnt/ext1/b/Forza 4 (Disc 1).iso", true, 1}});
+    Expect(named == std::vector<size_t>{0, 1}, "an image named with and without a disc number: two tiles");
+  }
+}
+
+void CheckLinks() {
+  const auto moved = [](const std::string& target, const std::string& old_mount, const std::string& new_mount) {
+    const auto to = md::MovedLinkTarget(target, old_mount, new_mount);
+    return to ? *to : std::string("(stays)");
+  };
+  const std::string content1 = "\\Device\\Content\\1\\", content5 = "\\Device\\Content\\5\\", content10 = "\\Device\\Content\\10\\", cdrom0 = "\\Device\\Cdrom0";
+  Expect(moved(content1, content1, content5) == content5, "GAME: on GOD disc 1's device: to disc 2's");
+  Expect(moved("\\DEVICE\\content\\1\\", content1, content5) == content5, "device names without case");
+  Expect(moved(content1 + "media", content1, content5) == content5 + "media", "a path under the old device keeps its place");
+  Expect(moved(content10, content1, content5) == "(stays)", "Content/10 is not on Content/1");
+  Expect(moved(cdrom0, cdrom0, content5) == content5, "an image's Cdrom0 (discs.m3u, ISO to GOD): to the package's device");
+  Expect(moved(cdrom0 + "\\sub", cdrom0, content5) == content5 + "sub", "one separator between the device and the path");
+  Expect(moved(cdrom0 + "1", cdrom0, content5) == "(stays)", "Cdrom01 is not on Cdrom0");
+  Expect(moved("\\Device\\Harddisk0\\Partition1\\", content1, content5) == "(stays)", "a link on another device stays");
+  Expect(moved(content1, "", content5) == "(stays)" && moved(content1, content1, "") == "(stays)", "no device: nothing moves");
+  Expect(moved(cdrom0, cdrom0, "\\Device\\Content\\5") == "\\Device\\Content\\5", "a new device path without the trailing separator");
+  Expect(moved(cdrom0 + "\\sub", cdrom0, "\\Device\\Content\\5") == "\\Device\\Content\\5\\sub", "and a path under it");
 }
 
 std::vector<std::string> Names(const std::vector<fs::path>& paths) {
@@ -384,17 +423,29 @@ void CheckTree() {
   const std::string swap = Read("port/multi_disc.cpp");
   Expect(Has(swap, "#include \"xenia/kernel/xam/content_manager.h\""), "the swap closes packages through the content manager");
   Expect(Has(swap, "bool MovePackageLinks(") && Has(swap, "for(const char* name:{\"GAME:\",\"D:\"})") &&
-             Has(swap, "auto global=xe::global_critical_region::AcquireDirect();") && Has(swap, "fs->RegisterDevice(std::move(device));"),
-         "a package's device is registered and the game's links moved, under the global lock");
-  const size_t own = swap.find("if(accepted->mount_path()!=mount) {");
+             Has(swap, "auto global=xe::global_critical_region::AcquireDirect();") && Has(swap, "fs->RegisterDevice(std::move(device));") &&
+             Has(swap, "if(auto to=multidisc::MovedLinkTarget(target,old_mount,mount)) moved.push_back({name,*to});"),
+         "a package's device is registered and the game's links moved (MovedLinkTarget), under the global lock");
+  const size_t opened = swap.find("std::unique_ptr<xe::vfs::Device> OpenCandidate(");
+  const size_t is_package = swap.find("if(!ps5x360_disc::IsPackageFile(xe::path_to_utf8(path))) return state->emulator()->CreateVfsDevice(path,mount);", opened);
+  const size_t device_path = swap.find("package=std::string(opened->GetDevicePath());", is_package);
+  const size_t mounted = swap.find("return content->MountPackageUnregistered(mount,std::move(opened));", device_path);
+  Expect(opened != std::string::npos && is_package != std::string::npos && device_path != std::string::npos && mounted != std::string::npos,
+         "a package candidate is opened with its device path known before its device is made");
+  Expect(Has(swap, "auto device=OpenCandidate(state,path,mount,package);") &&
+             swap.find("auto device=state->emulator()->CreateVfsDevice(path,mount);") == std::string::npos,
+         "every candidate is opened through OpenCandidate");
+  const size_t own = swap.find("if(!accepted_package.empty()) {");
   const size_t moved = swap.find("if(!MovePackageLinks(fs,mount,accepted)) {", own);
   const size_t replaced = swap.find("} else if(!fs->ReplaceDeviceRetainingOld(std::move(accepted))) {", moved);
   const size_t after = swap.find("current->disc_number=uint8_t(requested);", replaced);
   Expect(own != std::string::npos && moved != std::string::npos && replaced != std::string::npos && after != std::string::npos,
          "a package moves the links, an image is replaced in place, then the disc number is set");
-  Expect(Has(swap, "state->content_manager()->CloseContentByDeviceName(path);") &&
-             Has(swap, "if(!device || !device->Initialize()) {CloseCandidate(state,device,mount);continue;}"),
-         "packages not taken are closed again");
+  Expect(Has(swap, "if(!package.empty()) state->content_manager()->CloseContentByDeviceName(package);") &&
+             Has(swap, "if(!device || !device->Initialize()) {CloseCandidate(state,device,package);continue;}") &&
+             Has(swap, "CloseCandidate(state,device,package);CloseCandidate(state,accepted,accepted_package);") &&
+             Has(swap, "accepted=std::move(device);accepted_package=package;"),
+         "packages not taken are closed again, also one whose device could not be made");
   const std::string catalog = Read("port/disc_catalog.cpp");
   Expect(Has(catalog, "ext==\".xex\"||ext==\".iso\"||ext==\".zar\"||IsPackageFile(p)"), "a package header is a mount input");
 }
@@ -408,6 +459,7 @@ int main() {
   CheckParse();
   CheckLibrary(root);
   CheckCopies();
+  CheckLinks();
   CheckCandidates(root);
   CheckTree();
   std::error_code ignored;

@@ -1,5 +1,5 @@
 diff --git a/port/disc_catalog.cpp b/port/disc_catalog.cpp
-index 9db82d5..65bc2ec 100644
+index 9db82d5..14ad13e 100644
 --- a/port/disc_catalog.cpp
 +++ b/port/disc_catalog.cpp
 @@ -50,7 +50,8 @@ std::string Canonical(const std::string&p,const std::vector<std::string>&roots){
@@ -99,11 +99,40 @@ index 9db82d5..65bc2ec 100644
      }else{
        for(const auto&e:Entries(family_dir,options.max_directory_entries)){
          auto path=PathText(e.path());auto hint=DiscHint(PathText(e.path().filename()));
+@@ -204,6 +267,20 @@ std::vector<std::filesystem::path> CandidatesForDisc(
+    catch(const std::exception&){error="Filesystem failure; structural disc candidates refused";}
+   return {};
+ }
++// Fix 239.
++std::optional<std::string> MovedLinkTarget(std::string_view target,std::string_view old_mount,std::string_view new_mount) {
++  const auto lower=[](char c){return c>='A'&&c<='Z'?char(c-'A'+'a'):c;};
++  const auto separator=[](char c){return c=='\\'||c=='/';};
++  if(old_mount.empty()||new_mount.empty()||target.size()<old_mount.size())return std::nullopt;
++  for(size_t i=0;i<old_mount.size();++i)if(lower(target[i])!=lower(old_mount[i]))return std::nullopt;
++  auto rest=target.substr(old_mount.size());
++  if(!separator(old_mount.back())&&!rest.empty()&&!separator(rest.front()))return std::nullopt;
++  std::string moved(new_mount);
++  if(!rest.empty()&&separator(rest.front())&&separator(moved.back()))rest.remove_prefix(1);
++  else if(!rest.empty()&&!separator(rest.front())&&!separator(moved.back()))moved.push_back('\\');
++  moved.append(rest);
++  return moved;
++}
+ // Fix 52.
+ unsigned DiscOfImage(const std::filesystem::path& image) {
+   using namespace ps5x360_disc;
 diff --git a/port/disc_catalog.hpp b/port/disc_catalog.hpp
-index 7d36dad..d51f47c 100644
+index 7d36dad..08f6d9e 100644
 --- a/port/disc_catalog.hpp
 +++ b/port/disc_catalog.hpp
-@@ -22,6 +22,13 @@ struct MetadataResult {
+@@ -6,6 +6,7 @@
+ #include <filesystem>
+ #include <optional>
+ #include <string>
++#include <string_view>  // fix 239
+ #include <vector>
+ 
+ namespace ps5x360_disc {
+@@ -22,6 +23,13 @@ struct MetadataResult {
  // Reads only the clear XEX2 optional-header area, never executes/decrypts an image.
  MetadataResult ParseXexExecutionInfo(const uint8_t* prefix, size_t bytes);
  MetadataResult ReadXexExecutionInfo(const std::string& default_xex);
@@ -117,7 +146,7 @@ index 7d36dad..d51f47c 100644
  // A mounted image adapter reads its default.xex header and calls the same parser.
  // It must not remount the ACTIVE guest device as a side effect of this callback.
  using Probe = std::function<MetadataResult(const std::string& mount_input)>;
-@@ -77,6 +84,9 @@ namespace xbox360ps5::multidisc {
+@@ -77,8 +85,18 @@ namespace xbox360ps5::multidisc {
  // Structural only: the runtime must read/validate each candidate's XEX before swapping.
  // At most 16 paths, normalized/canonical and associated with the exact launched medium.
  // Explicit discs.m3u takes precedence; malformed/ambiguous explicit sets fail closed.
@@ -126,8 +155,17 @@ index 7d36dad..d51f47c 100644
 +// have disc info, also its save game ID and disc count, in the order of their disc numbers.
  std::vector<std::filesystem::path> CandidatesForDisc(
      const std::filesystem::path& launched, uint32_t requested, std::string& error);
++// Fix 239: where a game link (GAME:, D:) points once the disc swap mounted a GOD disc at a device of
++// its own, `new_mount` (\Device\Content\N\): `target`'s place under `new_mount` when `target` is on
++// the old disc's device `old_mount` (device names without case; a path boundary after it, so
++// "\Device\Content\1\" is not "\Device\Content\10\" and "\Device\Cdrom0" not "\Device\Cdrom01"),
++// else none: that link is not the disc's and stays.
++std::optional<std::string> MovedLinkTarget(std::string_view target, std::string_view old_mount,
++                                           std::string_view new_mount);
  // Fix 52: the library's name of one disc of a set. The disc number a library entry's image (an
-@@ -91,6 +101,8 @@ std::string LibraryName(const std::string& name, unsigned disc);
+ // .iso, or the folder of an extracted disc) has in its name ("... (Disc 2).iso"), 0 for none;
+ // and the name with " (Disc N)" appended unless it already names that disc, so two discs of a
+@@ -91,6 +109,8 @@ std::string LibraryName(const std::string& name, unsigned disc);
  // ("" when none). The XEX execution info (title ID, disc number and count, save game ID) is read
  // through `probe` only for a disc whose name has a disc number or whose title ID another disc of
  // the same folder has: a single-disc game is never opened for this.
@@ -201,44 +239,43 @@ index b57ef74..314847b 100644
    return into;
  }
 diff --git a/port/multi_disc.cpp b/port/multi_disc.cpp
-index 26d8656..4076915 100644
+index 26d8656..3643852 100644
 --- a/port/multi_disc.cpp
 +++ b/port/multi_disc.cpp
-@@ -10,7 +10,11 @@
+@@ -10,7 +10,10 @@
  #include "xenia/kernel/xam/xam_module.h"  // fix 51: the restart mounts the disc in the drive
  #include "xenia/vfs/virtual_file_system.h"
  #include "xenia/vfs/file.h"
 +#include "xenia/kernel/xam/content_manager.h"  // fix 239: a GOD disc is a package
  #include <mutex>
-+#include <string_view>
 +#include <utility>
 +#include <vector>
  namespace xbox360ps5 {
  using xe::X_STATUS; using xe::X_RESULT;
  namespace {
-@@ -28,6 +32,46 @@ bool ReadDiscIdentity(xe::vfs::Device& device, multidisc::ExecutionInfo& info) {
+@@ -28,6 +31,46 @@ bool ReadDiscIdentity(xe::vfs::Device& device, multidisc::ExecutionInfo& info) {
    return file.value->ReadSync(std::span<uint8_t>(dest,count),size_t(offset),&got)==X_STATUS_SUCCESS && got==count;
   }, info);
  }
-+// Fix 239: a GOD disc (a package header file) mounts as a device of its own, \Device\Content\N\
-+// (the content manager names it and keeps the package, which the device reads its layout from),
-+// never at the mount path of the disc in the drive that ReplaceDeviceRetainingOld replaces. A
++// Fix 239: a GOD disc (a package header file) mounts as a device of its own, named
++// \Device\Content\N\ by the content manager, which keeps the package (the device reads its
++// layout from it), never at the mount path of the disc in the drive that ReplaceDeviceRetainingOld replaces. A
 +// package that is not taken is closed again; the one taken gets the game's links (GAME:, D:).
-+void CloseCandidate(xe::kernel::KernelState* state,std::unique_ptr<xe::vfs::Device>& device,const std::string& mount) {
-+ if(!device) return;
-+ const std::string path(device->mount_path());
-+ device.reset();
-+ if(path!=mount) state->content_manager()->CloseContentByDeviceName(path);
++// `package` is the package's device path, known before its device is made, so a package whose
++// device cannot be made (its ".data" folder missing) is closed too. Images and XEX discs: "".
++std::unique_ptr<xe::vfs::Device> OpenCandidate(xe::kernel::KernelState* state,const std::filesystem::path& path,const std::string& mount,std::string& package) {
++ package.clear();
++ if(!ps5x360_disc::IsPackageFile(xe::path_to_utf8(path))) return state->emulator()->CreateVfsDevice(path,mount);
++ auto* content=state->content_manager();
++ auto opened=content->OpenPackage(path);
++ if(!opened) return nullptr;
++ package=std::string(opened->GetDevicePath());
++ return content->MountPackageUnregistered(mount,std::move(opened));
 +}
-+bool StartsWithCase(std::string_view text,std::string_view prefix) {
-+ if(text.size()<prefix.size()) return false;
-+ for(size_t i=0;i<prefix.size();++i) {
-+  char a=text[i],b=prefix[i];
-+  if(a>='A'&&a<='Z') a=char(a-'A'+'a');
-+  if(b>='A'&&b<='Z') b=char(b-'A'+'a');
-+  if(a!=b) return false;
-+ }
-+ return true;
++void CloseCandidate(xe::kernel::KernelState* state,std::unique_ptr<xe::vfs::Device>& device,std::string& package) {
++ device.reset();  // before its package: the device reads the package's layout
++ if(!package.empty()) state->content_manager()->CloseContentByDeviceName(package);
++ package.clear();
 +}
 +// The links that point into the old disc's device are moved to the new one, under the global
 +// lock, so no guest thread resolves a path between the two; the old device stays registered and
@@ -249,8 +286,8 @@ index 26d8656..4076915 100644
 + std::vector<std::pair<std::string,std::string>> moved;
 + for(const char* name:{"GAME:","D:"}) {
 +  std::string target;
-+  if(!fs->FindSymbolicLink(name,target) || !StartsWithCase(target,old_mount)) continue;
-+  moved.push_back({name,mount+target.substr(old_mount.size())});
++  if(!fs->FindSymbolicLink(name,target)) continue;
++  if(auto to=multidisc::MovedLinkTarget(target,old_mount,mount)) moved.push_back({name,*to});
 + }
 + if(moved.empty()) return false;
 + fs->RegisterDevice(std::move(device));
@@ -263,37 +300,45 @@ index 26d8656..4076915 100644
  }
  void SetMultiDiscSource(const std::filesystem::path& path) {
   std::lock_guard lock(source_mutex); source=path;
-@@ -51,17 +95,33 @@ uint32_t SwapMultiDisc(xe::kernel::KernelState* state,uint32_t requested) {
+@@ -47,21 +90,39 @@ uint32_t SwapMultiDisc(xe::kernel::KernelState* state,uint32_t requested) {
+  if(!root) return X_ERROR_FILE_NOT_FOUND;
+  const std::string mount(root->device()->mount_path());
+  std::unique_ptr<xe::vfs::Device> accepted;
++ std::string accepted_package;  // fix 239: a GOD disc's device path (OpenCandidate)
+  std::filesystem::path accepted_path;
   multidisc::ExecutionInfo identity{};
   for(const auto& path:paths) {
-   auto device=state->emulator()->CreateVfsDevice(path,mount);
+-  auto device=state->emulator()->CreateVfsDevice(path,mount);
 -  if(!device || !device->Initialize()) continue;
-+  if(!device || !device->Initialize()) {CloseCandidate(state,device,mount);continue;}  // fix 239
++  std::string package;  // fix 239
++  auto device=OpenCandidate(state,path,mount,package);
++  if(!device || !device->Initialize()) {CloseCandidate(state,device,package);continue;}  // fix 239
    multidisc::ExecutionInfo found;
    if(!ReadDiscIdentity(*device,found) || found.title_id!=uint32_t(current->title_id) ||
 -     found.disc!=requested || found.count!=current->disc_count || found.savegame_id!=uint32_t(current->savegame_id)) continue;
 -  if(accepted) {XELOGE("Disc swap: ambiguous matching discs for title {:08X}, disc {}",uint32_t(current->title_id),requested);return X_ERROR_INVALID_PARAMETER;}
+-  accepted=std::move(device);accepted_path=path;identity=found;
 +     found.disc!=requested || found.count!=current->disc_count || found.savegame_id!=uint32_t(current->savegame_id)) {
-+   CloseCandidate(state,device,mount);  // fix 239
++   CloseCandidate(state,device,package);  // fix 239
 +   continue;
 +  }
 +  if(accepted) {
 +   XELOGE("Disc swap: ambiguous matching discs for title {:08X}, disc {}",uint32_t(current->title_id),requested);
-+   CloseCandidate(state,device,mount);CloseCandidate(state,accepted,mount);  // fix 239
++   CloseCandidate(state,device,package);CloseCandidate(state,accepted,accepted_package);  // fix 239
 +   return X_ERROR_INVALID_PARAMETER;
 +  }
-   accepted=std::move(device);accepted_path=path;identity=found;
++  accepted=std::move(device);accepted_package=package;accepted_path=path;identity=found;
   }
   if(!accepted) {XELOGE("Disc swap: no validated disc {} of {} for title {:08X}: {}",requested,current->disc_count,uint32_t(current->title_id),error);return X_ERROR_FILE_NOT_FOUND;}
   // All aliases keep pointing at the same mount. Replacement is atomic under
   // the VFS lock; outstanding old file handles retain their original device.
 - if(!fs->ReplaceDeviceRetainingOld(std::move(accepted))) {
-+ if(accepted->mount_path()!=mount) {
++ if(!accepted_package.empty()) {
 +  // Fix 239: a GOD disc; its device has a mount path of its own (see MovePackageLinks).
 +  const std::string package_mount(accepted->mount_path());
 +  if(!MovePackageLinks(fs,mount,accepted)) {
 +   XELOGE("Disc swap: no game link points into {}; original disc remains mounted",mount);
-+   CloseCandidate(state,accepted,mount);
++   CloseCandidate(state,accepted,accepted_package);
 +   return X_ERROR_INVALID_PARAMETER;
 +  }
 +  XELOGW("Disc swap: package disc mounted at {}, the game's links moved from {}",package_mount,mount);
