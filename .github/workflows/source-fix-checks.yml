@@ -286,6 +286,7 @@ on:
       - 'tools/check-xex-load-headers.cpp'
       - 'tools/check-cover-cache.cpp'
       - 'tools/check-resolve-slots.cpp'
+      - 'tools/check-memexport-cpu.cpp'
       - 'assets/patches/**'
       - 'tools/check-nui-device-status.cpp'
       - 'tools/check-kernel-timer.cpp'

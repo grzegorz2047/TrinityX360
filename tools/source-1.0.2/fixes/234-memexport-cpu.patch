@@ -1,0 +1,727 @@
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -462,6 +462,78 @@ void Refresh(uint64_t frame, uint64_t reserved) {
+   logged = true;
+ }
+ }  // namespace fix233
++// Xbox360PS5, fix 234 (xenia/gpu/memexport_cpu.h): the CPU's part of a memexport readback (map,
++// invalidate, compare and store, unmap) made cheaper with the same bytes reaching guest memory:
++// the readback buffer kept mapped, only the bytes read invalidated (none on coherent memory),
++// 64-byte blocks compared before dwords, plain atomic stores and one fence. memexport-cpu.txt in
++// the title folder ("new", the default, or "old": the code before fix 234) switches it while the
++// game runs: read again at most once a second at a readback, each change logged. Every 30 s (and
++// at a change) a line gives the CPU time by part and the wait for the GPU, per second and frame.
++namespace fix234 {
++namespace mc = xbox360ps5::memexport_cpu;
++mc::Switch mode;  // new until the file says otherwise
++bool logged = false;
++std::chrono::steady_clock::time_point checked{}, window_start{};
++uint64_t window_frame = 0;
++bool window_fast = true;  // the path the window's readbacks took
++mc::Window window;
++uint32_t buffers_logged = 0;
++// The switch, at most once a second; logged at the first readback and at each change.
++void Refresh(uint64_t frame) {
++  const auto now = std::chrono::steady_clock::now();
++  if (logged && now - checked < std::chrono::seconds(1)) return;
++  checked = now;
++  mc::Switch next;
++  const char* from = "the default";
++  int not_understood = 0;
++#if XE_PLATFORM_PS5
++  const char* const path = XBOX360PS5_DATA_ROOT "/memexport-cpu.txt";
++  if (FILE* file = std::fopen(path, "rb")) {
++    char text[512] = {};
++    const size_t got = std::fread(text, 1, sizeof(text) - 1, file);
++    std::fclose(file);
++    not_understood = mc::ParseSwitch(std::string_view(text, got), next);
++    from = path;
++  }
++#endif
++  if (logged && next == mode) return;
++  if (next.fast) {
++    XELOGW("Memexport readback CPU (fix 234): new, the readback buffer kept mapped, only the "
++           "bytes read invalidated (none on coherent memory), unchanged 64-byte blocks skipped, "
++           "one plain atomic store per dword the shader wrote and one fence; from {} ({} words "
++           "not understood) at frame {}",
++           from, not_understood, frame);
++  } else {
++    XELOGW("Memexport readback CPU (fix 234): old, as before fix 234: mapped, invalidated whole "
++           "and unmapped at every readback, compared dword by dword, a locked store per dword; "
++           "from {} ({} words not understood) at frame {}",
++           from, not_understood, frame);
++  }
++  mode = next;
++  logged = true;
++}
++// The window's line once 30 s are over, or at once when `flush` (the switch changed).
++void Report(bool flush, uint64_t frame, uint64_t buffer_bytes, uint32_t memory_type, bool cached,
++            bool coherent, bool mapped) {
++  const auto now = std::chrono::steady_clock::now();
++  if (window_start == std::chrono::steady_clock::time_point()) {
++    window_start = now;
++    window_frame = frame;
++    window_fast = mode.fast;
++    return;
++  }
++  const double seconds = std::chrono::duration<double>(now - window_start).count();
++  if (!flush && seconds < 30.0) return;
++  if (window.readbacks) {
++    XELOGW("{}", mc::WindowLine(window, seconds, frame - window_frame, window_fast, buffer_bytes,
++                                memory_type, cached, coherent, mapped));
++  }
++  window = mc::Window();
++  window_start = now;
++  window_frame = frame;
++  window_fast = mode.fast;
++}
++}  // namespace fix234
+ 
+ DEFINE_bool(vulkan_depth_bias_force_unorm, true,
+             "Apply the depth bias in constant units on float depth buffers "
+@@ -2276,6 +2348,7 @@ void VulkanCommandProcessor::ShutdownContext() {
+   readback_buffers_.clear();
+   readback_slot_reserved_ = 0;  // fix 233
+ 
++  ReleaseMemexportReadbackMapping();  // fix 234: not freed while mapped
+   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device,
+                                          memexport_readback_buffer_);
+   ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
+@@ -6285,16 +6358,42 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+         xbox360ps5::frame_cost::CauseScope frame_cost_cause(  // fix 49
+             xbox360ps5::frame_cost::kMemexport);
+ #endif
++        namespace mc = xbox360ps5::memexport_cpu;  // fix 234
++        const uint64_t fix234_wait_start = mc::NowNs();
+         readback_memexport_batches_.Note(ReadbackSyncPoint());  // fix 133
+         if (AwaitAllQueueOperationsCompletion()) {
+-          // Map staging buffer and copy to guest memory.
+-          void* mapped_data;
+-          if (MapReadbackMemory(memexport_readback_buffer_memory_,
+-                                memexport_readback_host_coherent_,
+-                                &mapped_data)) {
+-            if (mapped_data) {
+-              const uint8_t* readback_bytes =
+-                  static_cast<const uint8_t*>(mapped_data);
++          // Xbox360PS5, fix 234 (memexport_cpu.h): the switch, at most once a second; at a
++          // change the window so far is logged under the path it took.
++          const bool fix234_was_fast = fix234::mode.fast;
++          fix234::Refresh(frame_current_);
++          const bool fix234_fast = fix234::mode.fast;
++          const bool fix234_cached =
++              memexport_readback_memory_type_ < 32 &&
++              (vulkan_device->memory_types().host_cached &
++               (uint32_t(1) << memexport_readback_memory_type_)) != 0;
++          if (fix234_fast != fix234_was_fast) {
++            fix234::Report(true, frame_current_, memexport_readback_buffer_size_,
++                           memexport_readback_memory_type_, fix234_cached,
++                           memexport_readback_host_coherent_,
++                           memexport_readback_mapping_.mapped());
++          }
++          mc::Window& fix234_window = fix234::window;
++          fix234_window.wait_ns += mc::NowNs() - fix234_wait_start;
++          // Map staging buffer and copy to guest memory. Fix 234: kept mapped,
++          // only the bytes read here invalidated (the copies after and before
++          // the draw); the old path maps, invalidates all and unmaps each time.
++          MemexportReadbackApi fix234_api{&dfn, device,
++                                          memexport_readback_buffer_memory_};
++          const uint8_t* mapped_bytes = memexport_readback_mapping_.Begin(
++              fix234_api, fix234_fast, memexport_readback_host_coherent_,
++              uint64_t(memexport_before_offset) + memexport_total_size,
++              vulkan_device->properties().nonCoherentAtomSize,
++              memexport_readback_allocation_size_, fix234_window);
++          if (mapped_bytes) {
++            {
++              const uint64_t fix234_merge_start = mc::NowNs();
++              mc::Work fix234_work;
++              const uint8_t* readback_bytes = mapped_bytes;
+               // Xbox360PS5 (fix 30): only the dwords the shader wrote (the
+               // GPU's copy before the draw differs from after); the CPU owns
+               // the others (a job queue's slots, its links).
+@@ -6312,10 +6411,23 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+                     mm::DetailEnabled().load(std::memory_order_relaxed) &&
+                     mm::DetailLines().load(std::memory_order_relaxed) <
+                         mm::kChangeLinesTotal;
+-                const auto merged = mm::ApplyExports(
+-                    memory_->TranslatePhysical(range_start), before_bytes,
+-                    readback_bytes, memexport_range.size_bytes,
+-                    detail ? &changes : nullptr, mm::kChangesPerRange + 1);
++                // Fix 234: the same stores and counts, blocks first (new), or
++                // fix 30's dword-by-dword merge (old).
++                const auto merged =
++                    fix234_fast
++                        ? mc::ApplyExportsFast(
++                              memory_->TranslatePhysical(range_start),
++                              before_bytes, readback_bytes,
++                              memexport_range.size_bytes,
++                              detail ? &changes : nullptr,
++                              mm::kChangesPerRange + 1, &fix234_work)
++                        : mm::ApplyExports(
++                              memory_->TranslatePhysical(range_start),
++                              before_bytes, readback_bytes,
++                              memexport_range.size_bytes,
++                              detail ? &changes : nullptr,
++                              mm::kChangesPerRange + 1);
++                fix234_window.dwords_stored += merged.written;
+                 if (detail &&
+                     merged.written <= mm::kChangesPerRange) {
+                   for (const mm::Change& change : changes) {
+@@ -6348,17 +6460,40 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+                 readback_bytes += memexport_range.size_bytes;
+                 before_bytes += memexport_range.size_bytes;
+               }
+-            } else {
+-              XELOGE(
+-                  "VulkanCommandProcessor: Failed to map readback buffer "
+-                  "(mapped_data is null)");
++              fix234_window.merge_ns += mc::NowNs() - fix234_merge_start;
++              ++fix234_window.readbacks;
++              fix234_window.bytes_compared += uint64_t(memexport_total_size) * 2;
++              if (fix234_fast) {
++                fix234_window.blocks += fix234_work.blocks;
++                fix234_window.blocks_skipped += fix234_work.blocks_skipped;
++              }
++            }
++            if (memexport_readback_mapping_.UnmapsAfter(fix234_fast)) {
++              const uint64_t fix234_unmap_start = mc::NowNs();
++              dfn.vkUnmapMemory(device, memexport_readback_buffer_memory_);
++              fix234_window.unmap_ns += mc::NowNs() - fix234_unmap_start;
++              ++fix234_window.unmaps;
+             }
+-            dfn.vkUnmapMemory(device, memexport_readback_buffer_memory_);
+           } else {
+             XELOGE(
+                 "VulkanCommandProcessor: Failed to map readback buffer memory "
+                 "for memexport");
+           }
++          fix234::Report(false, frame_current_, memexport_readback_buffer_size_,
++                         memexport_readback_memory_type_, fix234_cached,
++                         memexport_readback_host_coherent_,
++                         memexport_readback_mapping_.mapped());
++          // Fix 234: once the switch changed, the buffer's memory follows the
++          // path's choice of type; replaced here, where the GPU uses nothing
++          // (all queue operations are complete), and allocated again by the
++          // next exporting draw's RequestReadbackBuffer.
++          if (memexport_readback_type_fast_ != fix234_fast &&
++              MemexportReadbackType(memexport_readback_type_bits_,
++                                    fix234_fast) !=
++                  memexport_readback_memory_type_) {
++            ReleaseMemexportReadbackBuffer();
++          }
++          memexport_readback_type_fast_ = fix234_fast;
+         } else {
+           XELOGE(
+               "VulkanCommandProcessor: Failed to complete queue operations for "
+@@ -7750,6 +7885,69 @@ bool VulkanCommandProcessor::MapReadbackMemory(VkDeviceMemory memory,
+   return true;
+ }
+ 
++// Xbox360PS5, fix 234 (xenia/gpu/memexport_cpu.h): the memexport readback
++// buffer's mapping calls, its memory type, and its release.
++bool VulkanCommandProcessor::MemexportReadbackApi::Map(void** data) const {
++  return dfn->vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, data) ==
++         VK_SUCCESS;
++}
++void VulkanCommandProcessor::MemexportReadbackApi::Unmap() const {
++  dfn->vkUnmapMemory(device, memory);
++}
++bool VulkanCommandProcessor::MemexportReadbackApi::Invalidate(
++    uint64_t size) const {
++  VkMappedMemoryRange range = {};
++  range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
++  range.memory = memory;
++  range.offset = 0;
++  range.size = size == xbox360ps5::memexport_cpu::kWhole ? VK_WHOLE_SIZE
++                                                          : VkDeviceSize(size);
++  if (dfn->vkInvalidateMappedMemoryRanges(device, 1, &range) != VK_SUCCESS) {
++    XELOGE("VulkanCommandProcessor: Failed to invalidate readback memory");
++    return false;
++  }
++  return true;
++}
++
++uint32_t VulkanCommandProcessor::MemexportReadbackType(uint32_t type_bits,
++                                                       bool fast) const {
++  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
++  const auto& types = vulkan_device->memory_types();
++  const uint32_t xenia_choice = ui::vulkan::util::ChooseMemoryType(
++      types, type_bits, ui::vulkan::util::MemoryPurpose::kReadback);
++  if (xenia_choice == UINT32_MAX) {
++    return UINT32_MAX;
++  }
++  return xbox360ps5::memexport_cpu::ReadbackMemoryType(
++      type_bits, types.host_visible, types.host_cached, types.host_coherent,
++      fast, xenia_choice);
++}
++
++void VulkanCommandProcessor::ReleaseMemexportReadbackMapping() {
++  if (!memexport_readback_mapping_.mapped()) {
++    return;
++  }
++  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
++  MemexportReadbackApi api{&vulkan_device->functions(), vulkan_device->device(),
++                           memexport_readback_buffer_memory_};
++  memexport_readback_mapping_.Release(api);
++}
++
++// Only where the GPU uses nothing (all queue operations complete).
++void VulkanCommandProcessor::ReleaseMemexportReadbackBuffer() {
++  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
++  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
++  const VkDevice device = vulkan_device->device();
++  ReleaseMemexportReadbackMapping();
++  ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device,
++                                         memexport_readback_buffer_);
++  ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
++                                         memexport_readback_buffer_memory_);
++  memexport_readback_buffer_size_ = 0;
++  memexport_readback_allocation_size_ = 0;
++  memexport_readback_memory_type_ = UINT32_MAX;
++}
++
+ VkBuffer VulkanCommandProcessor::RequestReadbackBuffer(uint32_t size) {
+   if (size == 0) {
+     return VK_NULL_HANDLE;
+@@ -7783,9 +7981,11 @@ VkBuffer VulkanCommandProcessor::RequestReadbackBuffer(uint32_t size) {
+     dfn.vkGetBufferMemoryRequirements(device, new_buffer, &memory_requirements);
+ 
+     // Readback prefers HOST_CACHED but does not require HOST_COHERENT.
+-    const uint32_t memory_type_index = ui::vulkan::util::ChooseMemoryType(
+-        vulkan_device->memory_types(), memory_requirements.memoryTypeBits,
+-        ui::vulkan::util::MemoryPurpose::kReadback);
++    // Xbox360PS5, fix 234: the new path takes a cached and coherent type when
++    // there is one (nothing to invalidate), the old one Xenia's choice.
++    const bool fix234_fast = fix234::mode.fast;
++    const uint32_t memory_type_index =
++        MemexportReadbackType(memory_requirements.memoryTypeBits, fix234_fast);
+     if (memory_type_index == UINT32_MAX) {
+       XELOGE(
+           "VulkanCommandProcessor: Failed to find suitable memory type for "
+@@ -7821,6 +8021,7 @@ VkBuffer VulkanCommandProcessor::RequestReadbackBuffer(uint32_t size) {
+ 
+     // Destroy old buffer if it exists.
+     if (memexport_readback_buffer_ != VK_NULL_HANDLE) {
++      ReleaseMemexportReadbackMapping();  // fix 234: not freed while mapped
+       dfn.vkDestroyBuffer(device, memexport_readback_buffer_, nullptr);
+       dfn.vkFreeMemory(device, memexport_readback_buffer_memory_, nullptr);
+     }
+@@ -7831,6 +8032,26 @@ VkBuffer VulkanCommandProcessor::RequestReadbackBuffer(uint32_t size) {
+     memexport_readback_host_coherent_ =
+         (vulkan_device->memory_types().host_coherent &
+          (uint32_t(1) << memory_type_index)) != 0;
++    // Fix 234: the allocation (its size bounds the invalidated range) and its
++    // memory type, logged for the first buffers.
++    memexport_readback_allocation_size_ = memory_requirements.size;
++    memexport_readback_memory_type_ = memory_type_index;
++    memexport_readback_type_bits_ = memory_requirements.memoryTypeBits;
++    memexport_readback_type_fast_ = fix234_fast;
++    if (fix234::buffers_logged < 8) {
++      ++fix234::buffers_logged;
++      const auto& types = vulkan_device->memory_types();
++      XELOGW("Memexport readback buffer (fix 234): {} KiB, memory type {} ({}cached, "
++             "{}coherent), the {} path's choice (Xenia's: type {}; possible types {:08X})",
++             memory_requirements.size >> 10, memory_type_index,
++             (types.host_cached >> memory_type_index) & 1 ? "" : "not ",
++             (types.host_coherent >> memory_type_index) & 1 ? "" : "not ",
++             xbox360ps5::memexport_cpu::ModeName(fix234_fast),
++             ui::vulkan::util::ChooseMemoryType(
++                 types, memory_requirements.memoryTypeBits,
++                 ui::vulkan::util::MemoryPurpose::kReadback),
++             memory_requirements.memoryTypeBits);
++    }
+   }
+ 
+   return memexport_readback_buffer_;
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+@@ -31,6 +31,7 @@
+ #include "xenia/gpu/vulkan/deferred_command_buffer.h"
+ #include "xenia/gpu/vulkan/readback_slots.h"
+ #include "xenia/gpu/vulkan/resolve_slot_count.h"  // fix 233
++#include "xenia/gpu/memexport_cpu.h"  // fix 234
+ #include "xenia/gpu/vulkan/async_submit.h"  // fix 134
+ #include "xenia/gpu/vulkan/readback_batching.h"  // fix 133
+ #include "xenia/gpu/vulkan/swap_effects.h"  // fix 141
+@@ -1224,6 +1225,25 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   VkDeviceMemory memexport_readback_buffer_memory_ = VK_NULL_HANDLE;
+   uint32_t memexport_readback_buffer_size_ = 0;
+   bool memexport_readback_host_coherent_ = false;
++  // Xbox360PS5, fix 234 (xenia/gpu/memexport_cpu.h): the buffer kept mapped between readbacks,
++  // its allocation's size, its memory type, the types its memory could have
++  // (memoryTypeBits) and the path (new or old) whose choice of type it is.
++  struct MemexportReadbackApi {
++    const ui::vulkan::VulkanDevice::Functions* dfn;
++    VkDevice device;
++    VkDeviceMemory memory;
++    bool Map(void** data) const;
++    void Unmap() const;
++    bool Invalidate(uint64_t size) const;
++  };
++  xbox360ps5::memexport_cpu::Mapping memexport_readback_mapping_;
++  VkDeviceSize memexport_readback_allocation_size_ = 0;
++  uint32_t memexport_readback_memory_type_ = UINT32_MAX;
++  uint32_t memexport_readback_type_bits_ = 0;
++  bool memexport_readback_type_fast_ = true;
++  uint32_t MemexportReadbackType(uint32_t type_bits, bool fast) const;
++  void ReleaseMemexportReadbackMapping();
++  void ReleaseMemexportReadbackBuffer();
+ 
+   // Resolve downscale compute pipeline for scaled resolution readback,
+   // reversing the scaled resolve buffer packing back to 1x on the GPU.
+diff --git a/.deps/xenia-canary/src/xenia/gpu/memexport_cpu.h b/.deps/xenia-canary/src/xenia/gpu/memexport_cpu.h
+new file mode 100644
+--- /dev/null
++++ b/.deps/xenia-canary/src/xenia/gpu/memexport_cpu.h
+@@ -0,0 +1,350 @@
++// Xbox360PS5, fix 234 (tools/source-1.0.2/fixes/234-memexport-cpu.patch): the CPU's part of a
++// memory export readback made cheaper, with the same bytes reaching guest memory.
++//
++// Halo: Reach reads back 95-150 exporting draws a frame in heavy gameplay (fix 48's learned
++// readback, about 534 KiB each, 2362 a second). Besides the wait for the GPU, each one cost the
++// GPU command thread 197-221 ms/s of CPU work, 12-14 ms of every 52-63 ms frame
++// (research/halo-perf): a vkMapMemory and vkUnmapMemory of the readback buffer, an invalidation of
++// all of it when its memory is not coherent, and fix 30's ApplyExports, a compare of the GPU's
++// copies from before and after the draw dword by dword (a branch per dword over 2 x 534 KiB) with
++// a locked store (xchg) for each dword the shader wrote.
++//
++// The new way ("new", the default):
++//  - the buffer is mapped once and stays mapped until it is replaced or the context goes;
++//  - only the bytes the readback reads are invalidated (both copies, rounded to the device's
++//    non-coherent atom), and nothing on coherent memory;
++//  - the buffer's memory is a cached and coherent type when the driver has one (so no
++//    invalidation at all), else Xenia's choice as before;
++//  - ApplyExportsFast compares 64-byte blocks first (eight 64-bit words, no branch per dword)
++//    and goes dword by dword only through blocks that differ, in the same order as ApplyExports;
++//    each dword the shader wrote is stored with one plain atomic 32-bit store (release; a single
++//    mov on x86, still one store a guest ldarx/stdcx. sees whole) and one sequentially consistent
++//    fence closes the merge, so nothing the GPU thread does after it is ordered before a store.
++// Every dword stored, its value and the counts are those of ApplyExports, for any input
++// (tools/check-memexport-cpu.cpp). "old" is the code before this fix, call for call.
++//
++// memexport-cpu.txt in the title folder switches it while a game runs ("new" or "old"), read again
++// at most once a second at a readback, each change logged. Every 30 s a line gives the readbacks,
++// the bytes compared, the blocks skipped, the dwords stored, and the CPU time by part (map,
++// invalidate, compare and store, unmap) and the wait for the GPU, per second and per frame.
++//
++// Header-only and free of Xenia and Vulkan headers, so the host check drives it.
++#ifndef XENIA_GPU_MEMEXPORT_CPU_H_
++#define XENIA_GPU_MEMEXPORT_CPU_H_
++
++#include <atomic>
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "xenia/gpu/memexport_merge.h"
++
++namespace xbox360ps5 {
++namespace memexport_cpu {
++
++namespace mm = memexport_merge;
++
++// The switch: the new CPU path (default) or the one before fix 234.
++struct Switch {
++  bool fast = true;
++  bool operator==(const Switch& other) const { return fast == other.fast; }
++  bool operator!=(const Switch& other) const { return !(*this == other); }
++};
++inline const char* ModeName(bool fast) { return fast ? "new" : "old"; }
++
++// memexport-cpu.txt: words separated by blanks, "#" to the end of its line a comment; "new" or
++// "old" (any case). The last word understood decides. Returns the words not understood; `out`
++// keeps its value when there is none.
++inline int ParseSwitch(std::string_view text, Switch& out) {
++  int not_understood = 0;
++  std::string word;
++  bool comment = false;
++  auto take = [&]() {
++    if (word.empty()) return;
++    std::string lower;
++    for (char c : word) lower += (c >= 'A' && c <= 'Z') ? char(c - 'A' + 'a') : c;
++    if (lower == "new") {
++      out.fast = true;
++    } else if (lower == "old") {
++      out.fast = false;
++    } else {
++      ++not_understood;
++    }
++    word.clear();
++  };
++  for (size_t i = 0; i <= text.size(); ++i) {
++    const char c = i < text.size() ? text[i] : '\n';
++    if (c == '\n') {
++      take();
++      comment = false;
++      continue;
++    }
++    if (comment) continue;
++    if (c == '#') {
++      take();
++      comment = true;
++    } else if (c == ' ' || c == '\t' || c == '\r' || c == ',' || c == ';') {
++      take();
++    } else {
++      word += c;
++    }
++  }
++  return not_understood;
++}
++
++constexpr size_t kBlock = 64;
++
++// Whether 64 bytes are equal: eight 64-bit words XORed and ORed, no branch inside.
++inline bool BlockEqual(const uint8_t* a, const uint8_t* b) {
++  uint64_t diff = 0;
++  for (size_t n = 0; n < kBlock; n += 8) {
++    uint64_t x, y;
++    std::memcpy(&x, a + n, 8);
++    std::memcpy(&y, b + n, 8);
++    diff |= x ^ y;
++  }
++  return diff == 0;
++}
++
++// One 32-bit store as the GPU's: atomic where aligned (a release store, a plain mov on x86), so
++// a guest ldarx/stdcx. on the same doubleword sees all of it or retries.
++inline void StoreWordRelease(uint8_t* guest, uint32_t value) {
++  if ((reinterpret_cast<uintptr_t>(guest) & 3) == 0) {
++#if defined(__GNUC__) || defined(__clang__)
++    __atomic_store_n(reinterpret_cast<uint32_t*>(guest), value, __ATOMIC_RELEASE);
++    return;
++#endif
++  }
++  std::memcpy(guest, &value, 4);
++}
++
++// What a merge looked at (for the log and the host check).
++struct Work {
++  uint64_t blocks = 0;          // whole 64-byte blocks
++  uint64_t blocks_skipped = 0;  // of those, equal before and after: no dword looked at
++  uint64_t dwords_examined = 0;  // dwords compared one by one (blocks that differ, the rest)
++};
++
++// ApplyExports (memexport_merge.h) with the same result for any input: the same dwords stored
++// with the same values in the same order, the same counts, the same changes recorded. Blocks
++// whose 64 bytes are equal before and after hold no dword the shader wrote and are skipped.
++inline mm::Merged ApplyExportsFast(uint8_t* guest, const uint8_t* before, const uint8_t* after,
++                                   size_t size, std::vector<mm::Change>* changes = nullptr,
++                                   size_t limit = 0, Work* work = nullptr) {
++  mm::Merged merged;
++  Work local;
++  auto word = [&](size_t at) {
++    uint32_t was, now;
++    std::memcpy(&was, before + at, 4);
++    std::memcpy(&now, after + at, 4);
++    if (was == now) return;
++    uint32_t guest_raw;
++    std::memcpy(&guest_raw, guest + at, 4);
++    if (guest_raw != was) ++merged.differed;
++    if (changes && changes->size() < limit) {
++      mm::Change change;
++      change.offset = uint32_t(at);
++      change.before = mm::GuestWord(before + at);
++      change.after = mm::GuestWord(after + at);
++      change.guest = mm::GuestWord(guest + at);
++      changes->push_back(change);
++    }
++    StoreWordRelease(guest + at, now);
++    ++merged.written;
++  };
++  size_t at = 0;
++  for (; at + kBlock <= size; at += kBlock) {
++    ++local.blocks;
++    if (BlockEqual(before + at, after + at)) {
++      ++local.blocks_skipped;
++      continue;
++    }
++    for (size_t w = at; w < at + kBlock; w += 4) word(w);
++    local.dwords_examined += kBlock / 4;
++  }
++  for (; at + 4 <= size; at += 4) {
++    word(at);
++    ++local.dwords_examined;
++  }
++  for (; at < size; ++at) {
++    if (before[at] == after[at]) continue;
++    if (guest[at] != before[at]) ++merged.differed;
++    guest[at] = after[at];
++    ++merged.written;
++  }
++  // The stores above are release stores; one full fence orders them before anything the GPU
++  // thread loads afterwards, as the locked store of each dword did.
++  std::atomic_thread_fence(std::memory_order_seq_cst);
++  if (work) {
++    work->blocks += local.blocks;
++    work->blocks_skipped += local.blocks_skipped;
++    work->dwords_examined += local.dwords_examined;
++  }
++  return merged;
++}
++
++// The size to invalidate from offset 0 so that the first `read_end` bytes are current, under
++// Vulkan's rules for a mapped range (a multiple of nonCoherentAtomSize, or the whole allocation):
++// kWhole when that reaches the end of the allocation.
++constexpr uint64_t kWhole = ~uint64_t(0);
++inline uint64_t InvalidateSize(uint64_t read_end, uint64_t atom, uint64_t allocation_size) {
++  if (atom == 0) atom = 1;
++  const uint64_t size = (read_end + atom - 1) / atom * atom;
++  if (size == 0 || size >= allocation_size) return kWhole;
++  return size;
++}
++
++// The readback buffer's memory type among `supported` (the buffer's memoryTypeBits): with the new
++// path a host-visible, cached and coherent type when there is one (no invalidation needed), else
++// `xenia_choice` (ChooseMemoryType's kReadback answer: the first cached type, else any visible).
++inline uint32_t ReadbackMemoryType(uint32_t supported, uint32_t visible, uint32_t cached,
++                                   uint32_t coherent, bool fast, uint32_t xenia_choice) {
++  if (fast) {
++    const uint32_t both = supported & visible & cached & coherent;
++    for (uint32_t index = 0; index < 32; ++index)
++      if (both & (uint32_t(1) << index)) return index;
++  }
++  return xenia_choice;
++}
++
++inline uint64_t NowNs() {
++  return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                      std::chrono::steady_clock::now().time_since_epoch())
++                      .count());
++}
++
++// The CPU time of the last 30 s by part, and what was done.
++struct Window {
++  uint64_t readbacks = 0, bytes_compared = 0, dwords_stored = 0;
++  uint64_t blocks = 0, blocks_skipped = 0;
++  uint64_t maps = 0, unmaps = 0, invalidations = 0, invalidated_bytes = 0;
++  uint64_t map_ns = 0, invalidate_ns = 0, merge_ns = 0, unmap_ns = 0, wait_ns = 0;
++};
++
++// The mapping of the readback buffer across readbacks. `Api` provides
++//   bool Map(void** data)                      vkMapMemory of the whole allocation
++//   void Unmap()                               vkUnmapMemory
++//   bool Invalidate(uint64_t size)             vkInvalidateMappedMemoryRanges from offset 0,
++//                                              kWhole for VK_WHOLE_SIZE
++// Old: map, invalidate all of it unless coherent, read, unmap, at every readback (as
++// MapReadbackMemory and the readback did). New: mapped once, kept; only the bytes read are
++// invalidated, nothing on coherent memory.
++class Mapping {
++ public:
++  // Returns the mapped bytes, or nullptr when mapping or invalidation failed (then nothing is
++  // left mapped by the old path; the new path keeps a good mapping for the next readback).
++  template <typename Api>
++  const uint8_t* Begin(Api& api, bool fast, bool coherent, uint64_t read_end, uint64_t atom,
++                       uint64_t allocation_size, Window& window) {
++    uint64_t start = NowNs();
++    if (!fast) {
++      if (persistent_) {  // the switch went from new to old
++        api.Unmap();
++        persistent_ = nullptr;
++        ++window.unmaps;
++      }
++      void* data = nullptr;
++      const bool mapped = api.Map(&data);
++      ++window.maps;
++      if (mapped && !data) {
++        api.Unmap();
++        ++window.unmaps;
++      }
++      uint64_t now = NowNs();
++      window.map_ns += now - start;
++      if (!mapped || !data) return nullptr;
++      if (!coherent) {
++        start = now;
++        const bool invalidated = api.Invalidate(kWhole);
++        ++window.invalidations;
++        window.invalidated_bytes += allocation_size;
++        now = NowNs();
++        window.invalidate_ns += now - start;
++        if (!invalidated) {
++          api.Unmap();
++          ++window.unmaps;
++          return nullptr;
++        }
++      }
++      return static_cast<const uint8_t*>(data);
++    }
++    if (!persistent_) {
++      void* data = nullptr;
++      const bool mapped = api.Map(&data);
++      ++window.maps;
++      if (mapped && !data) {
++        api.Unmap();
++        ++window.unmaps;
++      }
++      window.map_ns += NowNs() - start;
++      if (!mapped || !data) return nullptr;
++      persistent_ = static_cast<const uint8_t*>(data);
++    }
++    if (!coherent) {
++      start = NowNs();
++      const uint64_t size = InvalidateSize(read_end, atom, allocation_size);
++      const bool invalidated = api.Invalidate(size);
++      ++window.invalidations;
++      window.invalidated_bytes += size == kWhole ? allocation_size : size;
++      window.invalidate_ns += NowNs() - start;
++      if (!invalidated) return nullptr;
++    }
++    return persistent_;
++  }
++  // After the merge: the old path unmaps (the tree does it with its own vkUnmapMemory call and
++  // only times it here), the new one keeps the mapping.
++  bool UnmapsAfter(bool fast) const { return !fast; }
++  // Before the buffer's memory is freed or replaced: no mapping is left behind.
++  template <typename Api>
++  void Release(Api& api) {
++    if (persistent_) {
++      api.Unmap();
++      persistent_ = nullptr;
++    }
++  }
++  bool mapped() const { return persistent_ != nullptr; }
++
++ private:
++  const uint8_t* persistent_ = nullptr;
++};
++
++// The 30 s line (and the frames it covers).
++inline std::string WindowLine(const Window& w, double seconds, uint64_t frames, bool fast,
++                              uint64_t buffer_bytes, uint32_t memory_type, bool cached,
++                              bool coherent, bool mapped) {
++  if (seconds <= 0) seconds = 1;
++  const double fps = double(frames) / seconds;
++  const double per_frame = frames ? 1.0 / double(frames) : 0.0;
++  const double cpu_ns = double(w.map_ns + w.invalidate_ns + w.merge_ns + w.unmap_ns);
++  char text[1024];
++  std::snprintf(
++      text, sizeof(text),
++      "Memexport readback CPU, last %.0f s (fix 234, %s): %llu readbacks (%.1f/s, %.1f a frame at "
++      "%.1f frames/s), %.1f MiB compared, %.1f%% of the 64-byte blocks unchanged and skipped, "
++      "%llu dwords stored; CPU %.1f ms/s, %.2f ms a frame (map %.2f, invalidate %.2f, compare and "
++      "store %.2f, unmap %.2f ms a frame; %llu maps, %llu unmaps, %llu invalidations of %.1f MiB); "
++      "waiting for the GPU %.1f ms/s, %.2f ms a frame; buffer %llu KiB, memory type %u (%scached, "
++      "%scoherent), %s",
++      seconds, ModeName(fast), (unsigned long long)w.readbacks, double(w.readbacks) / seconds,
++      double(w.readbacks) * per_frame, fps, double(w.bytes_compared) / 1048576.0,
++      w.blocks ? 100.0 * double(w.blocks_skipped) / double(w.blocks) : 0.0,
++      (unsigned long long)w.dwords_stored, cpu_ns / 1e6 / seconds, cpu_ns / 1e6 * per_frame,
++      double(w.map_ns) / 1e6 * per_frame, double(w.invalidate_ns) / 1e6 * per_frame,
++      double(w.merge_ns) / 1e6 * per_frame, double(w.unmap_ns) / 1e6 * per_frame,
++      (unsigned long long)w.maps, (unsigned long long)w.unmaps,
++      (unsigned long long)w.invalidations, double(w.invalidated_bytes) / 1048576.0,
++      double(w.wait_ns) / 1e6 / seconds, double(w.wait_ns) / 1e6 * per_frame,
++      (unsigned long long)(buffer_bytes >> 10), memory_type, cached ? "" : "not ",
++      coherent ? "" : "not ", mapped ? "kept mapped" : "mapped at each readback");
++  return text;
++}
++
++}  // namespace memexport_cpu
++}  // namespace xbox360ps5
++
++#endif  // XENIA_GPU_MEMEXPORT_CPU_H_
