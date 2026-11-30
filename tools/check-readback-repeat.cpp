@@ -249,13 +249,17 @@ int main() {
   if (cp.empty() || h.empty()) {
     std::printf("no assembled tree here; the command processor not checked\n");
   } else {
-    CHECK(h.find("uint32_t passes[readback_slots::kCount] = {};") != std::string::npos);
-    CHECK(h.find("uint64_t frames[readback_slots::kCount] = {};") != std::string::npos);
+    // kCount slots, or fix 233's kMaxCount with the key's slots in use (resolve_slot_count.h).
+    const bool fix233 = h.find("uint32_t passes[readback_slots::kMaxCount] = {};") != std::string::npos;
+    const std::string count = fix233 ? "rb.slots_in_use," : "readback_slots::kCount,";
+    CHECK(fix233 || h.find("uint32_t passes[readback_slots::kCount] = {};") != std::string::npos);
+    CHECK(h.find(fix233 ? "uint64_t frames[readback_slots::kMaxCount] = {};"
+                        : "uint64_t frames[readback_slots::kCount] = {};") != std::string::npos);
     // The pass counted per frame before the slot is chosen.
     const size_t counted = cp.find("const uint32_t pass = ++rb.pass;");
     const size_t write = cp.find("uint32_t write_index = readback_slots::ChooseWrite(\n"
-                                 "        rb.submissions, rb.valid_sizes, rb.passes, readback_slots::kCount,");
-    const size_t read = cp.find("rb.passes, rb.frames,\n                                         readback_slots::kCount,");
+                                 "        rb.submissions, rb.valid_sizes, rb.passes, " + count);
+    const size_t read = cp.find("rb.passes, rb.frames,\n                                         " + count);
     CHECK(cp.find("if (rb.pass_frame != frame_current_) {") < counted);
     CHECK(counted != std::string::npos && counted < write && write != std::string::npos && write < read &&
           read != std::string::npos);
