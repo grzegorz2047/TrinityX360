@@ -285,6 +285,7 @@ on:
       - 'tools/check-display-request.cpp'
       - 'tools/check-xex-load-headers.cpp'
       - 'tools/check-cover-cache.cpp'
+      - 'tools/check-rest-guard.cpp'
       - 'assets/patches/**'
       - 'tools/check-nui-device-status.cpp'
       - 'tools/check-kernel-timer.cpp'
