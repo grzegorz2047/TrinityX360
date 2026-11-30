@@ -16,7 +16,14 @@
 //      out, also after the slots above the ones in use were emptied;
 //  (e) resolve-slots.txt's words; the miss reason;
 //  (f) the assembled command processor: slot arrays of kMaxCount, the choices over the slots in
-//      use, the switch file, the grant and give-back, the log lines.
+//      use, the switch file, the grant and give-back, the log lines;
+//  (g) review of fix 233: the GPU running late (its copies made 0, 1 or 2 frames after the
+//      resolve's frame, a wait draining it): a key over four slots whose earlier copy is not made
+//      yet takes its own copy, as with four slots, so the guest gets every resolve's data as
+//      before (without that rule a 4-pass key with 5 slots got none of it 1-2 frames behind), and
+//      waits less; keys of up to three passes deliver exactly as with four slots;
+//  (h) a key whose previous frame had 8 or more passes is not raised (8 slots could not help:
+//      The Sims 3's 11-pass keys), and the bytes granted are given back exactly.
 // Runs from the assembled 1.0.2 tree's root (run-fix-checks.sh). A tree without fix 233
 // (assemble.py --skip-fix 233) is skipped, unless its SOURCES.json lists fix 233.
 #undef NDEBUG
@@ -66,9 +73,10 @@ struct Key {
   uint32_t passes[rs::kMaxCount] = {};
   uint64_t frames[rs::kMaxCount] = {};
   uint64_t pass_frame = 0;
-  uint32_t pass = 0, most_passes = 1;
+  uint32_t pass = 0, most_passes = 1, last_passes = 0;
   uint32_t limit = rs::kCount, in_use = rs::kCount;
   uint64_t slot_bytes = kLength;
+  uint64_t slot_reserved = 0;  // the bytes granted to it (IssueCopy: rb.slot_reserved)
   bool refused = false;
   uint64_t last_frame_of_pass[16] = {};  // the harness's own record: the newest copy per pass
 };
@@ -86,6 +94,7 @@ void Resolve(Key& k, uint64_t frame, uint64_t& submission, const rs::SlotSwitch*
              uint64_t& reserved, uint64_t budget, bool counted, Stats& st) {
   if (k.pass_frame != frame) {
     k.pass_frame = frame;
+    k.last_passes = k.pass;
     k.pass = 0;
   }
   const uint32_t pass = ++k.pass;
@@ -94,8 +103,10 @@ void Resolve(Key& k, uint64_t frame, uint64_t& submission, const rs::SlotSwitch*
   if (sw) {
     if (pass == 1) {
       bool refused = false;
+      const uint64_t before = reserved;
       const uint32_t in_use = rs::SlotsForFrame(*sw, k.most_passes, k.slot_bytes, reserved,
-                                                budget, k.limit, refused);
+                                                budget, k.limit, refused, k.last_passes, k.in_use);
+      k.slot_reserved += reserved - before;
       if (refused) k.refused = true;
       if (rs::Lowered(k.in_use, in_use)) {  // lowered: every slot emptied (rs::Empty)
         rs::Empty(k.valid, k.passes, k.frames);
@@ -147,8 +158,13 @@ Stats Run(uint32_t keys, uint32_t passes, const rs::SlotSwitch* sw, uint64_t fra
   for (uint64_t f = 1; f <= frames; ++f)
     for (uint32_t p = 1; p <= passes; ++p)
       for (auto& key : k) Resolve(key, f, submission, sw, reserved, budget, f > warm, st);
-  for (auto& key : k) st.refused += key.refused;
+  uint64_t granted = 0;
+  for (auto& key : k) {
+    st.refused += key.refused;
+    granted += key.slot_reserved;
+  }
   Expect(reserved <= budget, "the extra buffers stay in the budget");
+  Expect(granted == reserved, "the keys' granted bytes add up to what is reserved");
   if (reserved_out) *reserved_out = reserved;
   return st;
 }
@@ -185,7 +201,11 @@ void CheckSimulation() {
              "auto: no miss from the third frame on with " + std::to_string(p) + " passes");
       Expect(now.max_in_use == std::max<uint32_t>(4, p + 1), "auto: passes + 1 slots, at least 4");
     } else {
-      Expect(now.max_in_use == rs::kMaxCount, "auto: at most kMaxCount slots");
+      // (h) 8 or more passes: 8 slots could not stop the misses, so the key is not raised.
+      Expect(now.max_in_use == rs::kCount && now.misses == now.resolves,
+             "auto: a key of " + std::to_string(p) + " passes keeps four slots");
+      Expect(now.writes == old.writes && now.reads == old.reads,
+             "auto: and makes fix 35/91's choices");
     }
     // A key of up to three passes: exactly the old choices.
     if (p <= 3)
@@ -266,6 +286,166 @@ void CheckBudget() {
   Expect(rs::Reserved(5, 100) == 100 && rs::Reserved(4, 100) == 0 && rs::Reserved(8, 3) == 12,
          "the bytes given back with a key");
   Expect(rs::InUse(8, 5) == 5 && rs::InUse(5, 8) == 5 && rs::InUse(2, 4) == 4, "slots in use");
+  // (h) The Sims 3: two 1 MiB keys of 11 passes and its 7-pass 04532000 (960 KiB): the 11-pass
+  // keys are not raised (before this rule they took 8 MiB with no gain), the 7-pass one is.
+  {
+    Key k11a, k11b, k7;
+    k11a.slot_bytes = k11b.slot_bytes = 1 << 20;
+    k7.slot_bytes = 983040;
+    uint64_t submission = 0, reserved = 0;
+    Stats s11, s7;
+    for (uint64_t f = 1; f <= 40; ++f) {
+      for (uint32_t p = 1; p <= 11; ++p) {
+        Resolve(k11a, f, submission, &automatic, reserved, rs::kExtraBudget, f > 2, s11);
+        Resolve(k11b, f, submission, &automatic, reserved, rs::kExtraBudget, f > 2, s11);
+        if (p <= 7) Resolve(k7, f, submission, &automatic, reserved, rs::kExtraBudget, f > 2, s7);
+      }
+    }
+    Expect(k11a.in_use == rs::kCount && k11b.in_use == rs::kCount && k11a.slot_reserved == 0,
+           "11-pass keys keep four slots and reserve nothing");
+    Expect(k7.in_use == 8 && reserved == 4 * 983040 && k7.slot_reserved == reserved,
+           "the 7-pass key gets 8 slots, the only bytes reserved");
+    Expect(s7.misses == 0 && s11.misses == s11.resolves, "the 7-pass key hits; 11 passes miss as before");
+    std::printf("The Sims 3's keys: 11 passes keep 4 slots (%u of %u miss as before), 7 passes 8 "
+                "slots (%u misses); %llu KiB reserved\n",
+                s11.misses, s11.resolves, s7.misses, (unsigned long long)(reserved >> 10));
+    Expect(rs::Wanted(automatic, 20, 11, 4) == 4 && rs::Wanted(automatic, 9, 9, 6) == 6 &&
+               rs::Wanted(automatic, 9, 5, 6) == 8,
+           "Wanted: a previous frame of 8 or more passes keeps the slots in use");
+  }
+  // (N1 of the review) The bytes given back are those granted, also when the key's length (its
+  // slot size) changed after the raise.
+  {
+    Key k;
+    k.slot_bytes = 1000;
+    uint64_t submission = 0, reserved = 0;
+    Stats st;
+    for (uint64_t f = 1; f <= 3; ++f)
+      for (uint32_t p = 1; p <= 4; ++p)
+        Resolve(k, f, submission, &automatic, reserved, rs::kExtraBudget, false, st);
+    k.slot_bytes = 5000;  // the scaled path's tile-rounded length, say
+    for (uint64_t f = 4; f <= 6; ++f)
+      for (uint32_t p = 1; p <= 4; ++p)
+        Resolve(k, f, submission, &automatic, reserved, rs::kExtraBudget, false, st);
+    Expect(reserved == 1000 && k.slot_reserved == 1000,
+           "a key's share is what was granted, not its current slot size");
+    reserved -= std::min(reserved, k.slot_reserved);  // eviction, as in BeginSubmission
+    Expect(reserved == 0, "eviction gives back exactly what was granted");
+  }
+}
+
+// (g) The GPU running late. A resolve's own copy (none earlier, or LateTakesOwnCopy) is waited for
+// (AwaitAllQueueOperationsCompletion: everything made, the guest gets exact data); an earlier copy
+// already made goes to guest memory at once; one not made yet is left out (fix 59; fix 142i's
+// queued copy would be dropped as superseded when the next pass overwrites its slot, which with
+// passes + 1 slots happens before it is made). The GPU makes a frame's copies `lag` frames after
+// it (0: by the next frame's start).
+struct LagStats {
+  uint32_t resolves = 0, delivered = 0, waits = 0, late_left = 0, late_own = 0;
+};
+LagStats RunLag(uint32_t passes, const rs::SlotSwitch* sw, uint32_t lag, bool rule,
+                uint64_t frames = 120, uint64_t warm = 3) {
+  Key k;
+  uint64_t submission = 0, reserved = 0, completed = 0;
+  std::vector<uint64_t> frame_end(frames + 1, 0);
+  LagStats st;
+  for (uint64_t f = 1; f <= frames; ++f) {
+    if (f > 1 + lag) completed = std::max(completed, frame_end[f - 1 - lag]);
+    for (uint32_t p = 1; p <= passes; ++p) {
+      if (k.pass_frame != f) {
+        k.pass_frame = f;
+        k.last_passes = k.pass;
+        k.pass = 0;
+      }
+      const uint32_t pass = ++k.pass;
+      if (pass > k.most_passes) k.most_passes = pass;
+      uint32_t count = rs::kCount;
+      if (sw) {
+        if (pass == 1) {
+          bool refused = false;
+          const uint32_t in_use = rs::SlotsForFrame(*sw, k.most_passes, k.slot_bytes, reserved,
+                                                    rs::kExtraBudget, k.limit, refused,
+                                                    k.last_passes, k.in_use);
+          if (rs::Lowered(k.in_use, in_use)) rs::Empty(k.valid, k.passes, k.frames);
+          k.in_use = in_use;
+        }
+        count = k.in_use;
+      }
+      const uint32_t w = rs::ChooseWrite(k.submissions, k.valid, k.passes, count, kLength);
+      const int r = rs::ChooseRead(k.submissions, k.valid, k.passes, k.frames, count, int(w),
+                                   kLength, pass, f, completed, false);
+      bool own = r < 0;
+      bool late_own = false;
+      if (!own && rule && rs::LateTakesOwnCopy(k.most_passes, count) &&
+          k.submissions[r] > completed) {
+        own = late_own = true;
+      }
+      const bool counted = f > warm;
+      k.submissions[w] = ++submission;
+      k.valid[w] = kLength;
+      k.passes[w] = pass;
+      k.frames[w] = f;
+      if (counted) ++st.resolves;
+      if (own) {
+        completed = submission;  // the wait drains the queue
+        if (counted) {
+          ++st.waits;
+          ++st.delivered;
+          st.late_own += late_own;
+        }
+      } else if (k.submissions[r] <= completed) {
+        if (counted) ++st.delivered;
+      } else if (counted) {
+        ++st.late_left;
+      }
+    }
+    frame_end[f] = submission;
+  }
+  return st;
+}
+
+void CheckLate() {
+  const rs::SlotSwitch automatic;
+  rs::SlotSwitch four;
+  four.automatic = false;
+  four.fixed = 4;
+  std::printf("GPU late: passes, frames behind: 4 slots delivered/waits | auto without the late "
+              "rule delivered | auto delivered/waits\n");
+  for (uint32_t p = 1; p <= 8; ++p) {
+    for (uint32_t lag = 0; lag <= 2; ++lag) {
+      const LagStats old = RunLag(p, nullptr, lag, true);
+      const LagStats fixed4 = RunLag(p, &four, lag, true);
+      const LagStats bare = RunLag(p, &automatic, lag, false);
+      const LagStats now = RunLag(p, &automatic, lag, true);
+      std::printf("  %u, %u: %4u/%4u of %4u | %4u | %4u/%4u (%u late, own copy)\n", p, lag,
+                  old.delivered, old.waits, old.resolves, bare.delivered, now.delivered, now.waits,
+                  now.late_own);
+      const std::string what =
+          " (" + std::to_string(p) + " passes, " + std::to_string(lag) + " frames behind)";
+      Expect(fixed4.delivered == old.delivered && fixed4.waits == old.waits &&
+                 fixed4.late_own == 0,
+             "\"4\" is fix 35/91's behaviour with the GPU late too" + what);
+      if (p <= 3 || p >= 8) {
+        // Not raised: exactly as before, the late rule never applies.
+        Expect(now.delivered == old.delivered && now.waits == old.waits && now.late_own == 0,
+               "keys fix 233 does not raise deliver as before" + what);
+      } else {
+        // Raised: never less data than before (four slots: every resolve its own copy), never
+        // more waits; with the GPU in time no wait at all.
+        Expect(old.delivered == old.resolves && old.waits == old.resolves,
+               "four slots: every resolve of 4-7 passes waits for its own copy" + what);
+        Expect(now.delivered == now.resolves && now.late_left == 0,
+               "auto: every resolve's data reaches the guest" + what);
+        Expect(now.waits <= old.waits, "auto: never more waits than before" + what);
+        if (lag == 0) Expect(now.waits == 0, "auto, GPU in time: no wait" + what);
+        if (lag >= 1) {
+          Expect(now.waits <= now.resolves / p, "auto, GPU late: one wait a frame at most" + what);
+          Expect(bare.delivered < bare.resolves / 2,
+                 "without the late rule most copies would never reach the guest" + what);
+        }
+      }
+    }
+  }
 }
 
 void CheckLiveSwitch() {
@@ -367,63 +547,94 @@ void CheckTree() {
          "the switch file resolve-slots.txt in the title folder");
   Expect(cp.find("rs::ParseSlotSwitch(std::string_view(text, got), next);") != std::string::npos,
          "its parser");
-  // IssueCopy: the pass, then at its first resolve of a frame the key's slots (refresh, grant,
-  // reserved, empty when lowered), then ChooseWrite and ChooseRead over the slots in use.
-  const size_t pass = cp.find("const uint32_t pass = ++rb.pass;");
+  // IssueCopy: the switch read before the pass (at most once a second, the window closed at a
+  // change), the pass (and its previous frame's passes), then at its first resolve of a frame the
+  // key's slots (grant, the bytes granted, empty when lowered), then ChooseWrite and ChooseRead
+  // over the slots in use.
+  const size_t refresh = cp.find("fix233::Refresh(frame_current_, readback_slot_reserved_);");
+  const size_t closes = cp.find("if (seconds >= 30.0 || fix233::switched) {", refresh);
+  const size_t last = cp.find("rb.last_passes = rb.pass;", refresh);
+  const size_t pass = cp.find("const uint32_t pass = ++rb.pass;", refresh);
   const size_t first = cp.find("if (pass == 1) {", pass);
-  const size_t refresh = cp.find("fix233::Refresh(frame_current_, readback_slot_reserved_);", pass);
   const size_t sized = cp.find("readback_slots::SlotsForFrame(", pass);
-  const size_t reserved = cp.find("rb.slot_reserved = readback_slots::Reserved(rb.slot_limit, slot_bytes);", pass);
+  const size_t reserved = cp.find("rb.slot_reserved += readback_slot_reserved_ - reserved_before;", pass);
   const size_t empty = cp.find("readback_slots::Empty(rb.valid_sizes, rb.passes, rb.frames);", pass);
   const size_t in_use = cp.find("rb.slots_in_use = in_use;", pass);
   const size_t write = cp.find("readback_slots::ChooseWrite(\n        rb.submissions, rb.valid_sizes, "
                                "rb.passes, rb.slots_in_use,", pass);
   const size_t read = cp.find("rb.passes, rb.frames,\n                                         "
                               "rb.slots_in_use,", pass);
-  const size_t order[] = {pass, first, refresh, sized, reserved, empty, in_use, write, read};
+  const size_t order[] = {refresh, closes, last, pass, first, sized, reserved, empty, in_use, write, read};
   bool ordered = true;
   for (size_t i = 0; i < sizeof(order) / sizeof(order[0]); ++i) {
     if (order[i] == std::string::npos || (i && order[i] < order[i - 1])) ordered = false;
   }
   Expect(ordered,
-         "IssueCopy: the pass, the key's slots at its first resolve of a frame (refresh, "
-         "SlotsForFrame, Reserved, Empty when lowered), then ChooseWrite and ChooseRead over "
-         "rb.slots_in_use");
+         "IssueCopy: the switch and the window, the pass (and the previous frame's), the key's "
+         "slots at its first resolve of a frame (SlotsForFrame, the bytes granted, Empty when "
+         "lowered), then ChooseWrite and ChooseRead over rb.slots_in_use");
+  Expect(cp.find("rb.slot_reserved = readback_slots::Reserved(") == std::string::npos,
+         "the key's share is the bytes granted, not recomputed from its current size");
   if (sized != std::string::npos) {
-    const std::string call = cp.substr(sized, 200);
+    const std::string call = cp.substr(sized, 260);
     Expect(call.find("fix233::slots, rb.most_passes, slot_bytes, readback_slot_reserved_,") !=
                    std::string::npos &&
-               call.find("readback_slots::kExtraBudget, rb.slot_limit, refused);") != std::string::npos,
-           "SlotsForFrame gets the switch, the key's most passes, its buffer size and the budget");
+               call.find("readback_slots::kExtraBudget, rb.slot_limit, refused, rb.last_passes,") !=
+                   std::string::npos &&
+               call.find("rb.slots_in_use);") != std::string::npos,
+           "SlotsForFrame gets the switch, the key's most and last passes, its buffer size, the "
+           "budget and its slots in use");
   }
   if (empty != std::string::npos) {
     const std::string before = cp.substr(empty - 240, 240);
     Expect(before.find("if (readback_slots::Lowered(rb.slots_in_use, in_use)) {") != std::string::npos,
            "the slots are emptied only when lowered");
   }
-  // The miss reason after fix 91k/133's own copy, and the wait timed by reason.
+  // After fix 91k/133's own copy: the late rule (a raised key whose earlier copy is not made yet
+  // takes its own copy), then the reason, the fallback wait timed and counted by reason.
   const size_t own = cp.find("readback_own_batches_.Note(ReadbackSyncPoint());  // fix 133");
+  const size_t late_rule = cp.find("readback_slots::LateTakesOwnCopy(rb.most_passes, rb.slots_in_use)");
   const size_t reason = cp.find("fix233::Reason fix233_reason = fix233::kNone;");
   const size_t classify = cp.find("readback_slots::MissReason(rb.most_passes, rb.slots_in_use)");
   const size_t timed = cp.find("const bool fix233_awaited = AwaitAllQueueOperationsCompletion();");
-  const size_t counted = cp.find("++fix233::waits[fix233_reason - 1];");
-  Expect(own != std::string::npos && reason != std::string::npos && own < reason &&
+  const size_t counted = cp.find("++fix233::waits[fix233_reason];");
+  Expect(own != std::string::npos && late_rule != std::string::npos && own < late_rule &&
+             reason != std::string::npos && late_rule < reason &&
              classify != std::string::npos && reason < classify && timed != std::string::npos &&
              classify < timed && counted != std::string::npos && timed < counted,
-         "IssueCopy: the reason after the own copy, the fallback wait timed and counted by reason");
-  Expect(cp.find("if (fix233_reason != fix233::kNone) ++fix233::queued;  // fix 233") !=
+         "IssueCopy: the late rule after the own copy, the reason, the fallback wait timed and "
+         "counted by reason");
+  if (late_rule != std::string::npos) {
+    const std::string rule = cp.substr(late_rule - 200, 600);
+    Expect(rule.find("!auto_readback && !read_cache_miss &&") != std::string::npos &&
+               rule.find("rb.submissions[read_index] > GetCompletedSubmission() &&") != std::string::npos &&
+               rule.find("rb.submissions[read_index] > completion_timeline_.UpdateAndGetCompletedSubmission()") !=
+                   std::string::npos &&
+               rule.find("read_cache_miss = true;") != std::string::npos,
+           "the late rule: fast mode, an earlier copy not made yet (checked fresh): own copy");
+  }
+  Expect(cp.find("if (fix233_reason > fix233::kHit) ++fix233::queued;  // fix 233") !=
              std::string::npos,
-         "fix 142i's queued copies are counted");
+         "fix 142i's queued own copies are counted");
+  const size_t late_count = cp.find("if (fix233_reason == fix233::kHit) ++fix233::late;");
+  Expect(late_count != std::string::npos && late_count > timed &&
+             cp.find("NoteLateReadback", late_count) != std::string::npos &&
+             cp.find("NoteLateReadback", late_count) - late_count < 200,
+         "fix 59's late copies of hits are counted");
   Expect(cp.find("Resolve readback slots (fix 233): auto, a key gets one slot more") !=
                  std::string::npos &&
-             cp.find("Resolve readback slots (fix 233): {} for every key") != std::string::npos,
-         "the switch is logged when it changes");
-  Expect(cp.find("Resolve readback slots, last 30 s (fix 233, {}): {} fast resolves") !=
+             cp.find("Resolve readback slots (fix 233): {} for every key") != std::string::npos &&
+             cp.find("if (logged) switched = true;") != std::string::npos,
+         "the switch is logged when it changes, and closes the window");
+  Expect(cp.find("Resolve readback slots, last {:.0f} s (fix 233, {}{}): {} fast resolves") !=
                  std::string::npos &&
-             cp.find("ms a frame at {:.1f} ") != std::string::npos &&
-             cp.find("Resolve readback slots, last 30 s (fix 233): {} keys over {} slots") !=
+             cp.find("frame at {:.1f} frames/s") != std::string::npos &&
+             cp.find("{} of them not made yet") != std::string::npos &&
+             cp.find("took their own copy ") != std::string::npos &&
+             cp.find("Resolve readback slots, last {:.0f} s (fix 233): {} keys over {} slots") !=
                  std::string::npos,
-         "the 30 s lines (waits per second and ms per frame; keys over 4 slots, the budget)");
+         "the 30 s lines (waits per second and ms per frame, late copies; keys over 4 slots, "
+         "the budget)");
 }
 
 }  // namespace
@@ -433,6 +644,7 @@ int main() {
   CheckSimulation();
   CheckBudget();
   CheckLiveSwitch();
+  CheckLate();
   CheckParser();
   CheckTree();
 #else

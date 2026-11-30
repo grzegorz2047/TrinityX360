@@ -1,7 +1,7 @@
 diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
 --- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
 +++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
-@@ -462,6 +462,78 @@ void Refresh(uint64_t frame, uint64_t reserved) {
+@@ -470,6 +470,78 @@ void Refresh(uint64_t frame, uint64_t reserved) {
    logged = true;
  }
  }  // namespace fix233
@@ -80,7 +80,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
  
  DEFINE_bool(vulkan_depth_bias_force_unorm, true,
              "Apply the depth bias in constant units on float depth buffers "
-@@ -2276,6 +2348,7 @@ void VulkanCommandProcessor::ShutdownContext() {
+@@ -2284,6 +2356,7 @@ void VulkanCommandProcessor::ShutdownContext() {
    readback_buffers_.clear();
    readback_slot_reserved_ = 0;  // fix 233
  
@@ -88,7 +88,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
    ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device,
                                           memexport_readback_buffer_);
    ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
-@@ -6285,16 +6358,42 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+@@ -6293,16 +6366,43 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
          xbox360ps5::frame_cost::CauseScope frame_cost_cause(  // fix 49
              xbox360ps5::frame_cost::kMemexport);
  #endif
@@ -104,6 +104,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
 -            if (mapped_data) {
 -              const uint8_t* readback_bytes =
 -                  static_cast<const uint8_t*>(mapped_data);
++          const uint64_t fix234_wait_end = mc::NowNs();  // before the switch file is read
 +          // Xbox360PS5, fix 234 (memexport_cpu.h): the switch, at most once a second; at a
 +          // change the window so far is logged under the path it took.
 +          const bool fix234_was_fast = fix234::mode.fast;
@@ -120,7 +121,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
 +                           memexport_readback_mapping_.mapped());
 +          }
 +          mc::Window& fix234_window = fix234::window;
-+          fix234_window.wait_ns += mc::NowNs() - fix234_wait_start;
++          fix234_window.wait_ns += fix234_wait_end - fix234_wait_start;
 +          // Map staging buffer and copy to guest memory. Fix 234: kept mapped,
 +          // only the bytes read here invalidated (the copies after and before
 +          // the draw); the old path maps, invalidates all and unmaps each time.
@@ -139,7 +140,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
                // Xbox360PS5 (fix 30): only the dwords the shader wrote (the
                // GPU's copy before the draw differs from after); the CPU owns
                // the others (a job queue's slots, its links).
-@@ -6312,10 +6411,23 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+@@ -6320,10 +6420,23 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
                      mm::DetailEnabled().load(std::memory_order_relaxed) &&
                      mm::DetailLines().load(std::memory_order_relaxed) <
                          mm::kChangeLinesTotal;
@@ -167,7 +168,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
                  if (detail &&
                      merged.written <= mm::kChangesPerRange) {
                    for (const mm::Change& change : changes) {
-@@ -6348,17 +6460,40 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+@@ -6356,17 +6469,40 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
                  readback_bytes += memexport_range.size_bytes;
                  before_bytes += memexport_range.size_bytes;
                }
@@ -213,7 +214,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
          } else {
            XELOGE(
                "VulkanCommandProcessor: Failed to complete queue operations for "
-@@ -7750,6 +7885,69 @@ bool VulkanCommandProcessor::MapReadbackMemory(VkDeviceMemory memory,
+@@ -7794,6 +7930,72 @@ bool VulkanCommandProcessor::MapReadbackMemory(VkDeviceMemory memory,
    return true;
  }
  
@@ -225,6 +226,9 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
 +}
 +void VulkanCommandProcessor::MemexportReadbackApi::Unmap() const {
 +  dfn->vkUnmapMemory(device, memory);
++}
++uint64_t VulkanCommandProcessor::MemexportReadbackApi::Id() const {
++  return uint64_t(uintptr_t(memory));
 +}
 +bool VulkanCommandProcessor::MemexportReadbackApi::Invalidate(
 +    uint64_t size) const {
@@ -283,7 +287,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
  VkBuffer VulkanCommandProcessor::RequestReadbackBuffer(uint32_t size) {
    if (size == 0) {
      return VK_NULL_HANDLE;
-@@ -7783,9 +7981,11 @@ VkBuffer VulkanCommandProcessor::RequestReadbackBuffer(uint32_t size) {
+@@ -7827,9 +8029,14 @@ VkBuffer VulkanCommandProcessor::RequestReadbackBuffer(uint32_t size) {
      dfn.vkGetBufferMemoryRequirements(device, new_buffer, &memory_requirements);
  
      // Readback prefers HOST_CACHED but does not require HOST_COHERENT.
@@ -292,13 +296,16 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
 -        ui::vulkan::util::MemoryPurpose::kReadback);
 +    // Xbox360PS5, fix 234: the new path takes a cached and coherent type when
 +    // there is one (nothing to invalidate), the old one Xenia's choice.
++    if (!fix234::logged) {
++      fix234::Refresh(frame_current_);  // the file's path before the first buffer
++    }
 +    const bool fix234_fast = fix234::mode.fast;
 +    const uint32_t memory_type_index =
 +        MemexportReadbackType(memory_requirements.memoryTypeBits, fix234_fast);
      if (memory_type_index == UINT32_MAX) {
        XELOGE(
            "VulkanCommandProcessor: Failed to find suitable memory type for "
-@@ -7821,6 +8021,7 @@ VkBuffer VulkanCommandProcessor::RequestReadbackBuffer(uint32_t size) {
+@@ -7865,6 +8072,7 @@ VkBuffer VulkanCommandProcessor::RequestReadbackBuffer(uint32_t size) {
  
      // Destroy old buffer if it exists.
      if (memexport_readback_buffer_ != VK_NULL_HANDLE) {
@@ -306,7 +313,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
        dfn.vkDestroyBuffer(device, memexport_readback_buffer_, nullptr);
        dfn.vkFreeMemory(device, memexport_readback_buffer_memory_, nullptr);
      }
-@@ -7831,6 +8032,26 @@ VkBuffer VulkanCommandProcessor::RequestReadbackBuffer(uint32_t size) {
+@@ -7875,6 +8083,26 @@ VkBuffer VulkanCommandProcessor::RequestReadbackBuffer(uint32_t size) {
      memexport_readback_host_coherent_ =
          (vulkan_device->memory_types().host_coherent &
           (uint32_t(1) << memory_type_index)) != 0;
@@ -344,7 +351,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h 
  #include "xenia/gpu/vulkan/async_submit.h"  // fix 134
  #include "xenia/gpu/vulkan/readback_batching.h"  // fix 133
  #include "xenia/gpu/vulkan/swap_effects.h"  // fix 141
-@@ -1224,6 +1225,25 @@ class VulkanCommandProcessor final : public CommandProcessor {
+@@ -1225,6 +1226,26 @@ class VulkanCommandProcessor final : public CommandProcessor {
    VkDeviceMemory memexport_readback_buffer_memory_ = VK_NULL_HANDLE;
    uint32_t memexport_readback_buffer_size_ = 0;
    bool memexport_readback_host_coherent_ = false;
@@ -358,6 +365,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h 
 +    bool Map(void** data) const;
 +    void Unmap() const;
 +    bool Invalidate(uint64_t size) const;
++    uint64_t Id() const;  // the memory, so a mapping of other memory is never used
 +  };
 +  xbox360ps5::memexport_cpu::Mapping memexport_readback_mapping_;
 +  VkDeviceSize memexport_readback_allocation_size_ = 0;
@@ -374,7 +382,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/memexport_cpu.h b/.deps/xenia-cana
 new file mode 100644
 --- /dev/null
 +++ b/.deps/xenia-canary/src/xenia/gpu/memexport_cpu.h
-@@ -0,0 +1,376 @@
+@@ -0,0 +1,387 @@
 +// Xbox360PS5, fix 234 (tools/source-1.0.2/fixes/234-memexport-cpu.patch): the CPU's part of a
 +// memory export readback made cheaper, with the same bytes reaching guest memory.
 +//
@@ -645,6 +653,12 @@ new file mode 100644
 +  const uint8_t* Begin(Api& api, bool fast, bool coherent, uint64_t read_end, uint64_t atom,
 +                       uint64_t allocation_size, Window& window) {
 +    uint64_t start = NowNs();
++    if (persistent_ && api.Id() != memory_) {
++      // Mapped memory freed without Release (vkFreeMemory unmaps it): the pointer is stale, so
++      // it is dropped and the current memory mapped. Every free in the tree releases first.
++      persistent_ = nullptr;
++      ++stale_;
++    }
 +    if (!fast) {
 +      if (persistent_) {  // the switch went from new to old
 +        api.Unmap();
@@ -687,6 +701,7 @@ new file mode 100644
 +      window.map_ns += NowNs() - start;
 +      if (!mapped || !data) return nullptr;
 +      persistent_ = static_cast<const uint8_t*>(data);
++      memory_ = api.Id();
 +    }
 +    if (!coherent) {
 +      start = NowNs();
@@ -706,14 +721,18 @@ new file mode 100644
 +  template <typename Api>
 +  void Release(Api& api) {
 +    if (persistent_) {
-+      api.Unmap();
++      if (api.Id() == memory_) api.Unmap();  // other memory: this mapping went with its memory
 +      persistent_ = nullptr;
 +    }
 +  }
 +  bool mapped() const { return persistent_ != nullptr; }
++  // Mappings found stale (their memory freed without Release): 0 unless a free path forgets it.
++  uint64_t stale() const { return stale_; }
 +
 + private:
 +  const uint8_t* persistent_ = nullptr;
++  uint64_t memory_ = 0;  // Api::Id() of the memory persistent_ points into
++  uint64_t stale_ = 0;
 +};
 +
 +// The 30 s line (and the frames it covers).

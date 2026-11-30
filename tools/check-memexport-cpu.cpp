@@ -265,6 +265,7 @@ struct FakeApi {
     std::memcpy(memory->host.data(), memory->device.data(), bytes);
     return true;
   }
+  uint64_t Id() const { return uint64_t(uintptr_t(memory)); }
 };
 
 // One readback as the tree does it: Begin, the merge of each range, the old path's unmap.
@@ -419,6 +420,34 @@ void CheckLiveSwitch() {
          "live switch: one map per new stretch, one per old readback (" +
              std::to_string(tested.maps) + " vs " + std::to_string(maps_expected) + ")");
   Expect(!tested.mapped, "live switch: the old path ends unmapped");
+}
+
+// Review N5: memory freed without Release (a future free path that forgets it): Begin never uses
+// the stale pointer, maps the current memory, and Release never unmaps other memory.
+void CheckStaleMapping() {
+  constexpr size_t kAllocation = 1 << 16;
+  FakeMemory first(kAllocation), second(kAllocation);
+  for (auto& v : first.device) v = 0x11;
+  for (auto& v : second.device) v = 0x22;
+  mc::Mapping mapping;
+  mc::Window window;
+  std::vector<uint8_t> guest(1024, 0);
+  Expect(Readback(mapping, first, true, guest.data(), {1024}, 1024, window) && mapping.mapped(),
+         "stale: the first memory mapped");
+  // "freed": the tree's vkFreeMemory unmaps it; here it simply stays as it is.
+  FakeApi api{&second};
+  const uint8_t* bytes = mapping.Begin(api, true, second.coherent, 2048, second.atom,
+                                       second.device.size(), window);
+  Expect(bytes == second.view() && second.maps == 1 && mapping.stale() == 1,
+         "stale: the current memory mapped, the stale pointer dropped and counted");
+  Expect(bytes && bytes[0] == 0x22, "stale: the current memory's bytes read");
+  FakeApi first_api{&first};
+  mapping.Release(first_api);
+  Expect(second.mapped && first.unmaps == 0 && !mapping.mapped(),
+         "stale: Release with other memory unmaps nothing of it");
+  second.mapped = false;
+  Expect(first.misuse == 0 && second.misuse == 0, "stale: nothing misused");
+  std::puts("stale mapping: never used, the current memory mapped instead");
 }
 
 void CheckFailures() {
@@ -578,14 +607,24 @@ void CheckTree() {
          "the device's atom size");
   Expect(Find(cp, "MapReadbackMemory(memexport_readback_buffer_memory_") == std::string::npos,
          "no map per readback outside the old path");
-  Expect(Find(cp, "fix234_window.wait_ns += mc::NowNs() - fix234_wait_start;", block) < begin,
-         "the wait timed");
+  const size_t wait_end = Find(cp, "const uint64_t fix234_wait_end = mc::NowNs();", block);
+  Expect(await < wait_end && wait_end < refresh &&
+             Find(cp, "fix234_window.wait_ns += fix234_wait_end - fix234_wait_start;", block) < begin,
+         "the wait timed, ending before the switch file is read");
+  Expect(cp.find("uint64_t VulkanCommandProcessor::MemexportReadbackApi::Id() const {") !=
+                 std::string::npos &&
+             h.find("uint64_t Id() const;") != std::string::npos,
+         "the mapping knows which memory it mapped");
   // The buffer: the type by path, the mapping released before its memory goes.
   const size_t request = cp.find("VkBuffer VulkanCommandProcessor::RequestReadbackBuffer(uint32_t size) {");
   Expect(request != std::string::npos &&
              Find(cp, "MemexportReadbackType(memory_requirements.memoryTypeBits, fix234_fast)",
                   request) != std::string::npos,
          "the memory type by path");
+  Expect(Find(cp, "if (!fix234::logged) {\n      fix234::Refresh(frame_current_);", request) <
+             Find(cp, "MemexportReadbackType(memory_requirements.memoryTypeBits, fix234_fast)",
+                  request),
+         "the file read before the first buffer's type is chosen");
   const size_t grow_release = Find(cp, "ReleaseMemexportReadbackMapping();  // fix 234: not freed while mapped", request);
   const size_t grow_free = Find(cp, "dfn.vkFreeMemory(device, memexport_readback_buffer_memory_, nullptr);", request);
   Expect(grow_release < grow_free && grow_free != std::string::npos,
@@ -633,6 +672,7 @@ int main() {
   CheckMappingRun(false);
   CheckMappingRun(true);
   CheckLiveSwitch();
+  CheckStaleMapping();
   CheckFailures();
   CheckInvalidateSize();
   CheckMemoryType();
