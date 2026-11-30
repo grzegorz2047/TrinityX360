@@ -4,19 +4,24 @@
 //  (a) the switch file's words: absent or empty = off, CRLF, comments, junk counted, clamps;
 //  (b) the period's pieces: only bytes not pending yet get a "before" copy, disjoint, sorted,
 //      aligned offsets; overlap tests; caps;
-//  (c) MergeExports is today's memexport_merge::ApplyExports bit for bit; CPU-wins only in
-//      dirty units (MergePiece);
+//  (c) MergeExports is today's memexport_merge::ApplyExports bit for bit (through fix 234's
+//      ApplyExportsFast); CPU-wins only in dirty units (MergePiece), byte by byte against the
+//      unit's snapshot (a CPU byte store into a dword the GPU changed keeps the GPU's other
+//      bytes); the CPU's bytes inside exported bytes are found per dirty unit (touchy ranges);
 //  (d) the equivalence replay: today's per-export merges against the batched model (hazard
 //      closes at the next draw, hold-back of pending units, dirty units invalidated after the
-//      close) on random memory, exports and CPU writes, guest memory and the GPU copy compared
-//      after the next upload; the ABA residual (a CPU write of exactly the period's "before"
-//      value) and a write between the pre-flight and the upload are counted apart;
+//      close) on random memory, exports and CPU writes of 1, 2 and 4 bytes, guest memory and the
+//      GPU copy compared after the next upload; the ABA residual (a CPU store of exactly a byte's
+//      snapshot value) is counted apart, and byte stores into dwords the GPU changed must occur;
 //  (e) the touchy rule (inside the exported bytes, not a header sharing the unit);
 //  (f) ShippingLabel; the kick and the age cap; the latch trips once;
 //  (g) verify's replay equals sequential ApplyExports;
-//  (h) the assembled tree: every hook before its access, the pre-flight before the submission
-//      loop, the kick guard, the hold-back before fix 48's NoteUpload, the invalidation
-//      callback's dirty bits, the switch file, today's synchronous path kept.
+//  (h) the assembled tree: every hook before its access (scratch registers before the register
+//      file holds the value), the resolve's close before Resolve() records it and a submission
+//      begun after any later close, the pre-flight before the submission loop, the kick guard,
+//      the hold-back before fix 48's NoteUpload, the invalidation callback's dirty bits, the
+//      snapshot room reserved before units become pending, fix 234's merge and stores, the
+//      switch file, today's synchronous path kept.
 // Runs from the assembled 1.0.2 tree's root (run-fix-checks.sh).
 #undef NDEBUG
 #include <cstdint>
@@ -159,38 +164,77 @@ void CheckMerge() {
       Expect(false, "(c) MergeExports == ApplyExports");
       break;
     }
-    // Keep-CPU: a dword the GPU changed is stored unless the CPU changed it since the snapshot.
+    // Keep-CPU, byte by byte: in a dword the GPU changed, a byte the CPU changed since the
+    // snapshot stays, every other byte takes the GPU's value; other dwords stay as they are.
     std::vector<uint8_t> snapshot(size);
     for (size_t i = 0; i < size; ++i) snapshot[i] = rng() % 3 ? guest[i] : uint8_t(rng() % 4);
     std::vector<uint8_t> g3 = guest;
     mb::MergeCounts kc;
-    mb::MergeKeepCpu(g3.data(), snapshot.data(), before.data(), after.data(), size, kc);
+    mb::MergeKeepCpu(g3.data(), snapshot.data(), before.data(), after.data(), size, 0x5000, kc);
     bool ok = true;
     size_t at = 0;
+    uint64_t cpu_bytes = 0;
+    uint32_t first_cpu = UINT32_MAX;
+    for (size_t i = 0; i < size; ++i) {
+      if (guest[i] != snapshot[i]) {
+        ++cpu_bytes;
+        if (first_cpu == UINT32_MAX) first_cpu = 0x5000 + uint32_t(i);
+      }
+    }
     for (; at + 4 <= size; at += 4) {
       const bool changed = std::memcmp(&before[at], &after[at], 4) != 0;
-      const bool cpu = std::memcmp(&guest[at], &snapshot[at], 4) != 0;
-      const uint8_t* want = changed && !cpu ? &after[at] : &guest[at];
-      ok = ok && std::memcmp(&g3[at], want, 4) == 0;
+      for (size_t b = at; b < at + 4; ++b) {
+        const bool cpu = guest[b] != snapshot[b];
+        ok = ok && g3[b] == (changed && !cpu ? after[b] : guest[b]);
+      }
     }
     for (; at < size; ++at) {
       const bool changed = before[at] != after[at];
       const bool cpu = guest[at] != snapshot[at];
       ok = ok && g3[at] == (changed && !cpu ? after[at] : guest[at]);
     }
+    ok = ok && kc.cpu_bytes == cpu_bytes &&
+         (cpu_bytes ? kc.cpu_at_count == 1 && kc.cpu_at[0] == first_cpu : kc.cpu_at_count == 0);
     if (!ok) {
-      Expect(false, "(c) MergeKeepCpu");
+      Expect(false, "(c) MergeKeepCpu, byte by byte");
       break;
     }
-    // Without a snapshot, "before" stands in for it.
+    // Without a snapshot, "before" stands in for it (and it is counted).
     std::vector<uint8_t> g4 = guest, g5 = guest;
     mb::MergeCounts c4, c5;
-    mb::MergeKeepCpu(g4.data(), nullptr, before.data(), after.data(), size, c4);
-    mb::MergeKeepCpu(g5.data(), before.data(), before.data(), after.data(), size, c5);
-    if (g4 != g5) {
+    mb::MergeKeepCpu(g4.data(), nullptr, before.data(), after.data(), size, 0, c4);
+    mb::MergeKeepCpu(g5.data(), before.data(), before.data(), after.data(), size, 0, c5);
+    if (g4 != g5 || c4.no_snapshot != 1 || c5.no_snapshot != 0) {
       Expect(false, "(c) MergeKeepCpu without a snapshot");
       break;
     }
+  }
+  {
+    // Today: the export's merge stores the whole dword 11223344 -> AABBCCDD, then the CPU stores
+    // one byte (EE at +1). Batched: the CPU's byte store came first; the close must leave
+    // AA EE CC DD, not the CPU's whole old dword (the dword-wide rule kept 11 EE 33 44).
+    const uint8_t before[4] = {0x11, 0x22, 0x33, 0x44}, after[4] = {0xAA, 0xBB, 0xCC, 0xDD};
+    const uint8_t snapshot[4] = {0x11, 0x22, 0x33, 0x44};
+    uint8_t guest[4] = {0x11, 0xEE, 0x33, 0x44};
+    mb::MergeCounts c;
+    mb::MergeKeepCpu(guest, snapshot, before, after, 4, 0x100, c);
+    Expect(guest[0] == 0xAA && guest[1] == 0xEE && guest[2] == 0xCC && guest[3] == 0xDD &&
+               c.kept_cpu == 1 && c.written == 1 && c.cpu_bytes == 1 && c.cpu_at_count == 1 &&
+               c.cpu_at[0] == 0x101,
+           "(c) a CPU byte store keeps the GPU's other bytes of the dword");
+  }
+  {
+    // Long buffers: whole equal 64-byte blocks are skipped, the result is unchanged.
+    std::vector<uint8_t> before(4096, 7), after(4096, 7), guest(4096, 7), snapshot(4096, 7);
+    after[100] = 1;
+    after[4000] = 2;
+    guest[101] = 9;   // CPU byte next to the GPU's change
+    guest[2048] = 5;  // CPU byte in an unchanged block
+    mb::MergeCounts c;
+    mb::MergeKeepCpu(guest.data(), snapshot.data(), before.data(), after.data(), 4096, 0, c);
+    Expect(guest[100] == 1 && guest[101] == 9 && guest[2048] == 5 && guest[4000] == 2 &&
+               c.cpu_bytes == 2 && c.cpu_at_count == 1 && c.cpu_at[0] == 101,
+           "(c) MergeKeepCpu over skipped blocks");
   }
   // MergePiece: dirty units keep the CPU's writes, clean ones are today's.
   std::vector<uint8_t> before(256, 0), after(256, 0), guest(256, 0), snap(64, 0);
@@ -206,8 +250,25 @@ void CheckMerge() {
                    return u;
                  },
                  counts);
-  Expect(guest[0] == 9 && guest[4] == 1 && guest[128] == 1 && counts.kept_cpu == 1,
+  Expect(guest[0] == 9 && guest[4] == 1 && guest[128] == 1 && counts.kept_cpu == 1 &&
+             counts.cpu_at_count == 1 && counts.cpu_at[0] == 0x1000,
          "(c) CPU wins only in the dirty unit");
+  // A clean run spanning several units is one merge with today's result.
+  {
+    std::vector<uint8_t> b2(512), a2(512), g2(512), g3;
+    std::mt19937 r2(7);
+    for (size_t i = 0; i < 512; ++i) {
+      b2[i] = uint8_t(r2() % 3);
+      a2[i] = r2() % 2 ? b2[i] : uint8_t(r2() % 3);
+      g2[i] = uint8_t(r2() % 3);
+    }
+    g3 = g2;
+    xbox360ps5::memexport_merge::ApplyExports(g3.data(), b2.data(), a2.data(), 512);
+    mb::MergeCounts c;
+    mb::MergePiece(g2.data(), b2.data(), a2.data(), 0x2004, 512, 6,
+                   [](uint32_t) { return mb::UnitState(); }, c);
+    Expect(g2 == g3, "(c) clean units merge as today");
+  }
 }
 
 // (d) The equivalence replay. Memory of kUnits units of kUnitBytes, protected in pages of
@@ -237,7 +298,9 @@ struct World {
       for (uint32_t u = page; u < page + kPageUnits; ++u) valid[u] = false;
     return watched ? int(page) : -1;
   }
-  void Store(uint32_t address, uint32_t value) { std::memcpy(&guest[address], &value, 4); }
+  void Store(uint32_t address, uint32_t value, uint32_t size) {
+    std::memcpy(&guest[address], &value, size);  // 1, 2 or 4 bytes (little end of value)
+  }
 };
 
 struct Export {
@@ -247,7 +310,7 @@ struct Export {
 struct Event {
   enum Kind { kExport, kCpuWrite, kSync } kind;
   Export e;
-  uint32_t address = 0, value = 0;
+  uint32_t address = 0, value = 0, size = 4;
 };
 
 // Today: each export uploads its invalid units, the shader writes, the merge stores its changes.
@@ -256,7 +319,7 @@ World Today(const World& start, const std::vector<Event>& events) {
   for (const Event& ev : events) {
     if (ev.kind == Event::kCpuWrite) {
       w.Fault(ev.address);
-      w.Store(ev.address, ev.value);
+      w.Store(ev.address, ev.value, ev.size);
     } else if (ev.kind == Event::kExport) {
       const uint32_t first = ev.e.start >> kUnitLog2,
                      last = (ev.e.start + ev.e.length - 1) >> kUnitLog2;
@@ -274,12 +337,13 @@ World Today(const World& start, const std::vector<Event>& events) {
 
 // Batched: the shared memory's pending/dirty/hazard with snapshots, the hold-back, the close's
 // merge and invalidation; a hazard closes at the next export's pre-flight; a sync event closes.
-World Batched(const World& start, const std::vector<Event>& events, bool* aba) {
+World Batched(const World& start, const std::vector<Event>& events, bool* aba,
+              uint64_t* partial) {
   World w = start;
   mb::Batch batch;
   std::vector<uint8_t> before_half(kBytes * 2), pending(kUnits), dirty(kUnits);
   std::vector<std::vector<uint8_t>> snapshot(kUnits);
-  std::vector<uint8_t> cpu_wrote(kBytes / 4);
+  std::vector<uint8_t> cpu_wrote(kBytes);  // bytes
   bool hazard = false;
   auto mark = [&](uint32_t u) {
     if (dirty[u]) return;
@@ -288,12 +352,29 @@ World Batched(const World& start, const std::vector<Event>& events, bool* aba) {
   };
   auto close = [&]() {
     if (batch.empty()) return;
-    // ABA: a dword the CPU wrote during the period that holds its snapshot value again.
-    for (uint32_t d = 0; d < kBytes / 4; ++d) {
-      const uint32_t u = (d * 4) >> kUnitLog2;
-      if (cpu_wrote[d] && dirty[u] &&
-          std::memcmp(&w.guest[d * 4], &snapshot[u][(d * 4) % kUnitBytes], 4) == 0)
-        *aba = true;
+    // ABA: a byte the CPU wrote during the period that holds its snapshot value again, in a
+    // dword the GPU changed, where the GPU's byte differs (the only case it changes the result).
+    for (const mb::Piece& p : batch.pieces()) {
+      for (uint32_t i = p.start; i < p.start + p.length; ++i) {
+        const uint32_t u = i >> kUnitLog2;
+        const uint32_t d = (i - p.start) & ~3u;
+        if (cpu_wrote[i] && dirty[u] && w.guest[i] == snapshot[u][i % kUnitBytes] &&
+            w.copy[i] != w.guest[i] &&
+            std::memcmp(&before_half[p.offset + d], &w.copy[p.start + d], 4) != 0)
+          *aba = true;
+      }
+    }
+    // Byte stores into dwords the GPU changed (the case a dword-wide rule gets wrong).
+    for (const mb::Piece& p : batch.pieces()) {
+      for (uint32_t d = p.start & ~3u; d + 4 <= p.start + p.length; d += 4) {
+        if (d < p.start || !dirty[d >> kUnitLog2]) continue;
+        const uint8_t* snap = &snapshot[d >> kUnitLog2][d % kUnitBytes];
+        int cpu = 0;
+        for (uint32_t b = 0; b < 4; ++b) cpu += w.guest[d + b] != snap[b];
+        if (cpu > 0 && cpu < 4 &&
+            std::memcmp(&before_half[p.offset + (d - p.start)], &w.copy[d], 4) != 0)
+          ++*partial;
+      }
     }
     mb::MergeCounts counts;
     for (const mb::Piece& p : batch.pieces()) {
@@ -326,8 +407,9 @@ World Batched(const World& start, const std::vector<Event>& events, bool* aba) {
             hazard = true;
           }
       }
-      if (pending[ev.address >> kUnitLog2]) cpu_wrote[ev.address / 4] = 1;
-      w.Store(ev.address, ev.value);
+      if (pending[ev.address >> kUnitLog2])
+        for (uint32_t b = 0; b < ev.size; ++b) cpu_wrote[ev.address + b] = 1;
+      w.Store(ev.address, ev.value, ev.size);
     } else if (ev.kind == Event::kSync) {
       close();
     } else {
@@ -358,7 +440,7 @@ World Batched(const World& start, const std::vector<Event>& events, bool* aba) {
 }
 
 void CheckEquivalence() {
-  uint64_t runs = 0, compared = 0, residual = 0;
+  uint64_t runs = 0, compared = 0, residual = 0, partial = 0;
   bool all_equal = true;
   for (uint32_t seed = 0; seed < 100000; ++seed) {
     std::mt19937 rng(seed);
@@ -384,8 +466,14 @@ void CheckEquivalence() {
           ev.e.writes.push_back({uint32_t(rng() % (ev.e.length / 4)), uint32_t(rng() % 3)});
       } else if (kind < 9) {
         ev.kind = Event::kCpuWrite;
-        ev.address = 4 * (rng() % (kBytes / 4));
-        ev.value = uint32_t(rng() % 3);
+        // A byte, a halfword or a word store, aligned (the guest's stb/sth/stw).
+        ev.size = 1u << (rng() % 3);
+        ev.address = ev.size * (rng() % (kBytes / ev.size));
+        // Bytes like the memory's (0-2: stores of a value the bytes may already hold) or new
+        // ones (3-202), so both the CPU-equals-before cases and plain stores are covered.
+        ev.value = 0;
+        for (uint32_t b = 0; b < 4; ++b)
+          ev.value |= (rng() % 2 ? uint32_t(rng() % 3) : 3 + uint32_t(rng() % 200)) << (8 * b);
       } else {
         ev.kind = Event::kSync;
       }
@@ -394,7 +482,7 @@ void CheckEquivalence() {
     ++runs;
     bool aba = false;
     World a = Today(start, events);
-    World b = Batched(start, events, &aba);
+    World b = Batched(start, events, &aba, &partial);
     // The next upload of everything.
     a.Upload(0, kUnits - 1);
     b.Upload(0, kUnits - 1);
@@ -429,11 +517,13 @@ void CheckEquivalence() {
       all_equal = false;
     }
   }
-  std::printf("  equivalence: %llu runs, %llu compared, %llu with the ABA residual\n",
+  std::printf("  equivalence: %llu runs, %llu compared, %llu with the ABA residual, %llu byte "
+              "stores into dwords the GPU changed\n",
               (unsigned long long)runs, (unsigned long long)compared,
-              (unsigned long long)residual);
+              (unsigned long long)residual, (unsigned long long)partial);
   Expect(all_equal, "(d) batched == today's per-export merges (guest memory and the GPU copy)");
   Expect(residual < runs / 20, "(d) the ABA residual stays rare");
+  Expect(partial > 100, "(d) the replay covers byte stores into dwords the GPU changed");
 }
 
 void CheckTouchyAndLabels() {
@@ -616,9 +706,16 @@ void CheckTree() {
     Before(worker, "kIdle);", "PrepareForWait();", "the idle close before the wait");
     Before(worker, "ExecutePrimaryBuffer(read_ptr_index_", "kRingPart);", "the ring part after the part");
     Before(worker, "kRingPart);", "if (read_ptr_writeback_ptr_)", "the ring part before the read pointer write-back");
+    // Scratch registers: the guest reads them from the register file (MMIO), so the close comes
+    // before WriteRegister stores the value, and so before the write-back as well.
+    const std::string write_register = Body(cpc, "void CommandProcessor::WriteRegister(");
+    Before(write_register, "kScratch);", "register_file_->values[index] = value;",
+           "scratch registers close before the register file holds the value");
+    Expect(write_register.find("index - XE_GPU_REG_SCRATCH_REG0 < 8)) {") != std::string::npos,
+           "(h) the scratch close only for SCRATCH_REG0-7");
     const std::string special = Body(cpc, "void CommandProcessor::HandleSpecialRegisterWrite(");
-    Before(special, "kScratch);", "xe::store_and_swap<uint32_t>(memory_->TranslatePhysical(mem_addr)",
-           "scratch registers before the write-back");
+    Expect(special.find("OnMemexportSyncPoint(") == std::string::npos,
+           "(h) no second scratch close after the value is visible");
     const std::string coher = Body(cpc, "void CommandProcessor::MakeCoherent()");
     Before(coher, "kCoher);", "regs_volatile[XE_GPU_REG_COHER_STATUS_HOST] = 0;", "the COHER handshake");
     const std::string wait = Body(cpc, "void CommandProcessor::PrepareForWait()");
@@ -651,6 +748,19 @@ void CheckTree() {
            "(h) dirty pending units invalidated exactly after the close");
     Expect(mem.find("xbox360ps5::fault_write_exact = written;") != std::string::npos,
            "(h) the exact faulting address");
+    // The snapshot room: reserved per pending unit, grown under the global lock, used by the
+    // faults up to its capacity (no fixed 128-unit pool).
+    const std::string reserve = Body(smc, "bool SharedMemory::ReserveBatchSnapshots(");
+    Before(reserve, "needed > kBatchSnapMaxUnits", "global_critical_region_.Acquire();",
+           "the room is bounded");
+    Before(reserve, "global_critical_region_.Acquire();", "batch_snap_pool_.resize(",
+           "the room grows under the global lock");
+    Expect(mark.find("count < batch_snap_capacity_") != std::string::npos &&
+               smc.find("kBatchSnapUnits") == std::string::npos,
+           "(h) the faults fill the reserved room");
+    const std::string set_pending = Body(smc, "void SharedMemory::SetBatchPending(");
+    Expect(set_pending.find("batch_pending_units_ +=") != std::string::npos,
+           "(h) pending units counted for the room");
   }
   {
     const std::string draw = Body(vk, "bool VulkanCommandProcessor::IssueDraw(");
@@ -678,14 +788,53 @@ void CheckTree() {
                std::string::npos,
            "(h) batched exports are not marked GPU-only");
     Before(inner, "mb_batch_.Add(", "shared_memory_->SetBatchPending(", "pending units at the export");
+    Before(inner, "shared_memory_->ReserveBatchSnapshots(", "memexport_batched = true;",
+           "snapshot room reserved before an export is batched");
+    Before(inner, "shared_memory_->BatchSnapshotsFit(", "preflight = mb::kPreflightCap;",
+           "the pre-flight starts a new period when the room is short");
+    // The close's merge is fix 234's: block skips, release stores, one fence.
+    const std::string header = Read("include/xbox360ps5/memexport_batch.hpp");
+    Expect(header.find("#include \"xenia/gpu/memexport_cpu.h\"") != std::string::npos &&
+               header.find("memexport_cpu::ApplyExportsFast(") != std::string::npos &&
+               header.find("memexport_cpu::StoreWordRelease(") != std::string::npos &&
+               header.find("__ATOMIC_SEQ_CST") == std::string::npos,
+           "(h) the batched merge uses fix 234's merge loop and stores");
+
     const std::string flush = Body(vk, "void VulkanCommandProcessor::FlushMemexportBatch(");
     Before(flush, "AwaitAllQueueOperationsCompletion()", "mb::MergePiece(", "merge after the wait");
     Before(flush, "mb::MergePiece(", "EndBatchPeriod(&cpu_writes)", "dirty units invalidated after the merge");
+    // Touchy ranges also from the merge's own finding (a fault names only the first write).
+    Before(flush, "EndBatchPeriod(&cpu_writes)", "cpu_writes.push_back(counts.cpu_at[i]);",
+           "the merge's CPU bytes feed the touchy ranges");
     Expect(flush.find("readback_memexport_batches_.Note(ReadbackSyncPoint());") != std::string::npos,
            "(h) fix 133's accounting at the close");
+    // A resolve over pending bytes closes before Resolve() records it (the close ends the
+    // submission and its after copy must not hold the resolve's bytes), and every close after
+    // Resolve() begins the submission again before anything else is recorded (fix 235's B1:
+    // the readback copy and the downscale went into a submission that was never submitted).
     const std::string copy = Body(vk, "bool VulkanCommandProcessor::IssueCopy()");
-    Expect(copy.find("FlushMemexportBatch(xbox360ps5::memexport_batch::kResolve)") != std::string::npos,
-           "(h) a resolve over pending bytes closes");
+    Before(copy, "draw_util::GetResolveInfo(", "FlushMemexportBatch(xbox360ps5::memexport_batch::kResolve)",
+           "the resolve's destination foreseen");
+    Before(copy, "FlushMemexportBatch(xbox360ps5::memexport_batch::kResolve)",
+           "render_target_cache_->Resolve(", "a resolve over pending bytes closes before Resolve()");
+    {
+      const size_t resolve_at = copy.find("render_target_cache_->Resolve(");
+      size_t at = resolve_at;
+      int after_resolve = 0;
+      bool all_begun = resolve_at != std::string::npos;
+      while (at != std::string::npos &&
+             (at = copy.find("FlushMemexportBatch(", at + 1)) != std::string::npos) {
+        ++after_resolve;
+        const size_t begin = copy.find("BeginSubmission(true)", at);
+        const size_t record = copy.find("deferred_command_buffer_", at);
+        const size_t readback = copy.find("RequestReadbackBuffer(", at);
+        all_begun = all_begun && begin != std::string::npos &&
+                    (record == std::string::npos || begin < record) &&
+                    (readback == std::string::npos || begin < readback);
+      }
+      Expect(all_begun, "(h) every close after Resolve() begins the submission again (" +
+                            std::to_string(after_resolve) + " closes)");
+    }
     const std::string poll = Body(vk, "void VulkanCommandProcessor::GuestWaitPoll()");
     Expect(poll.find("kGuestWait") != std::string::npos, "(h) idle rounds close");
     const std::string end = Body(vk, "bool VulkanCommandProcessor::EndSubmission(");

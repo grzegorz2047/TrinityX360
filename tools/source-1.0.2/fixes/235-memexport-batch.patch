@@ -2,7 +2,7 @@ diff --git a/include/xbox360ps5/memexport_batch.hpp b/include/xbox360ps5/memexpo
 new file mode 100644
 --- /dev/null
 +++ b/include/xbox360ps5/memexport_batch.hpp
-@@ -0,0 +1,657 @@
+@@ -0,0 +1,718 @@
 +// SPDX-License-Identifier: MIT
 +// Fix 235 of the source rebuild (tools/source-1.0.2/fixes/235-memexport-batch.patch): one
 +// readback of learned memory exports per sync period instead of one per exporting draw.
@@ -20,8 +20,26 @@ new file mode 100644
 +// GPU-thread access to the pending bytes, and at the next draw once the CPU wrote into a pending
 +// unit (the write's unit then merges "CPU wins" and is invalidated after the merge).
 +//
++// CPU wins byte by byte: a unit the CPU wrote in the period keeps a snapshot of its guest bytes
++// from before that write (the write fault runs before the store), and at the close every byte
++// that differs from its snapshot is the CPU's and stays; the other bytes of a dword the GPU
++// changed get the GPU's value, as today's merge followed by the CPU's later store would leave
++// them. The one case this cannot tell apart: a CPU store of exactly the byte's snapshot value
++// (ABA); `verify N` counts it on the console. The snapshot room grows with the period's pending
++// units (bounded); an export that does not fit is read back at once instead.
++//
++// What is seen of CPU writes (limit): a write fault is taken only by the first write into a host
++// page after it was protected, so `fault_write_exact` names that write only. The close therefore
++// also compares each dirty unit's exported bytes with its snapshot: any byte the CPU changed
++// inside exported bytes since the fault makes the range touchy, whichever write it was. A later
++// write that leaves a byte at its snapshot value is not seen by either.
++//
++// The merges are fix 234's (xenia/gpu/memexport_cpu.h): 64-byte blocks compared first, release
++// stores, one fence at the end, the same bytes as ApplyExports.
++//
 +// Off by default: `memexport-batch.txt` in the title folder switches it while the game runs.
-+// Header-only and free of Xenia headers: tools/check-memexport-batch.cpp drives it.
++// Header-only; besides fix 30's and fix 234's merge headers it uses no Xenia header:
++// tools/check-memexport-batch.cpp drives it.
 +#pragma once
 +#include <algorithm>
 +#include <atomic>
@@ -31,6 +49,8 @@ new file mode 100644
 +#include <cstring>
 +#include <string>
 +#include <vector>
++
++#include "xenia/gpu/memexport_cpu.h"  // fix 234: ApplyExportsFast, its stores
 +
 +namespace xbox360ps5 {
 +namespace memexport_batch {
@@ -326,67 +346,92 @@ new file mode 100644
 +// Merges. `guest` is guest memory, `before` the GPU's copy when the bytes became pending,
 +// `after` the GPU's copy at the close.
 +struct MergeCounts {
-+  uint64_t written = 0;   // dwords (tail bytes) stored into guest memory
-+  uint64_t kept_cpu = 0;  // dwords the GPU changed but the CPU's write was kept (dirty units)
-+  uint64_t differed = 0;  // stored over a value other than "before"
++  uint64_t written = 0;    // dwords (tail bytes) stored into guest memory, whole or in part
++  uint64_t kept_cpu = 0;   // bytes of dwords the GPU changed that kept the CPU's value (dirty units)
++  uint64_t differed = 0;   // stored over a value other than "before"
++  uint64_t cpu_bytes = 0;  // bytes of dirty units' exported bytes the CPU changed since the snapshot
++  uint64_t no_snapshot = 0;  // dirty units without a snapshot ("before" stood in; never expected)
++  // The first such byte of each dirty unit's part (physical address), for touchy ranges.
++  static constexpr uint32_t kCpuAtKept = 16;
++  uint32_t cpu_at[kCpuAtKept] = {};
++  uint32_t cpu_at_count = 0;
 +};
 +
-+inline void StoreWord(uint8_t* guest, uint32_t value) {
-+  if ((reinterpret_cast<uintptr_t>(guest) & 3) == 0) {
-+#if defined(__GNUC__) || defined(__clang__)
-+    __atomic_store_n(reinterpret_cast<uint32_t*>(guest), value, __ATOMIC_SEQ_CST);
-+    return;
-+#endif
-+  }
-+  std::memcpy(guest, &value, 4);
-+}
-+
-+// Today's merge (memexport_merge::ApplyExports without its log): every dword the GPU changed is
-+// stored. The host check proves it bit-identical.
++// Today's merge (memexport_merge::ApplyExports) as fix 234 made it cheaper: every dword the GPU
++// changed is stored, the same bytes and counts (tools/check-memexport-cpu.cpp and this fix's
++// check prove both), with release stores and one fence.
 +inline void MergeExports(uint8_t* guest, const uint8_t* before, const uint8_t* after, size_t size,
 +                         MergeCounts& counts) {
-+  size_t at = 0;
-+  for (; at + 4 <= size; at += 4) {
-+    uint32_t was, now, g;
-+    std::memcpy(&was, before + at, 4);
-+    std::memcpy(&now, after + at, 4);
-+    if (was == now) continue;
-+    std::memcpy(&g, guest + at, 4);
-+    if (g != was) ++counts.differed;
-+    StoreWord(guest + at, now);
-+    ++counts.written;
-+  }
-+  for (; at < size; ++at) {
-+    if (before[at] == after[at]) continue;
-+    if (guest[at] != before[at]) ++counts.differed;
-+    guest[at] = after[at];
-+    ++counts.written;
-+  }
++  const memexport_merge::Merged merged =
++      memexport_cpu::ApplyExportsFast(guest, before, after, size);
++  counts.written += merged.written;
++  counts.differed += merged.differed;
 +}
 +
-+// In a unit the CPU wrote during the period ("dirty"): the GPU's change is stored only where the
-+// CPU did not change the dword since the unit's snapshot (the guest's bytes when the CPU's first
-+// write of the period faulted, taken before that write). A CPU write since then wins, as it
-+// landed after today's per-export merge (the period closes before the next export once the CPU
-+// wrote). Without a snapshot (the pool was full), "before" stands in for it.
++// In a unit the CPU wrote during the period ("dirty"), byte by byte: a byte that differs from the
++// unit's snapshot (the guest's bytes when the CPU's first write of the period faulted, taken
++// before that write) is the CPU's and stays; every other byte of a dword the GPU changed gets the
++// GPU's value. That is today's result: today's per-export merge stored the whole dword before
++// the CPU's store landed (the period closes before the next export once the CPU wrote), and the
++// CPU's store then replaced exactly its bytes. A dword with no CPU byte is one release store
++// (fix 234's); one with some is stored byte by byte around them. `start` is the physical address
++// of `guest[0]`, for the CPU's first byte in it. Without a snapshot (never expected: the room is
++// reserved per pending unit), "before" stands in for it and it is counted.
 +inline void MergeKeepCpu(uint8_t* guest, const uint8_t* snapshot, const uint8_t* before,
-+                         const uint8_t* after, size_t size, MergeCounts& counts) {
-+  if (!snapshot) snapshot = before;
++                         const uint8_t* after, size_t size, uint32_t start, MergeCounts& counts) {
++  if (!snapshot) {
++    snapshot = before;
++    ++counts.no_snapshot;
++  }
++  // The CPU's bytes in the exported bytes (touchy ranges), whether or not the GPU changed them.
++  bool noted = false;
++  for (size_t at = 0; at < size;) {
++    if (at + memexport_cpu::kBlock <= size &&
++        memexport_cpu::BlockEqual(guest + at, snapshot + at)) {
++      at += memexport_cpu::kBlock;
++      continue;
++    }
++    const size_t end = std::min(size, at + memexport_cpu::kBlock);
++    for (; at < end; ++at) {
++      if (guest[at] != snapshot[at]) {
++        ++counts.cpu_bytes;
++        if (!noted && counts.cpu_at_count < MergeCounts::kCpuAtKept)
++          counts.cpu_at[counts.cpu_at_count++] = start + uint32_t(at);
++        noted = true;
++      }
++    }
++  }
 +  size_t at = 0;
 +  for (; at + 4 <= size; at += 4) {
++    if (at % memexport_cpu::kBlock == 0 && at + memexport_cpu::kBlock <= size &&
++        memexport_cpu::BlockEqual(before + at, after + at)) {
++      at += memexport_cpu::kBlock - 4;
++      continue;
++    }
 +    uint32_t was, now, g, snap;
 +    std::memcpy(&was, before + at, 4);
 +    std::memcpy(&now, after + at, 4);
 +    if (was == now) continue;
 +    std::memcpy(&g, guest + at, 4);
 +    std::memcpy(&snap, snapshot + at, 4);
-+    if (g != snap) {
-+      ++counts.kept_cpu;
++    if (g == snap) {
++      if (g != was) ++counts.differed;
++      memexport_cpu::StoreWordRelease(guest + at, now);
++      ++counts.written;
 +      continue;
 +    }
-+    if (g != was) ++counts.differed;
-+    StoreWord(guest + at, now);
-+    ++counts.written;
++    bool stored = false;
++    for (size_t b = at; b < at + 4; ++b) {
++      if (guest[b] != snapshot[b]) {
++        ++counts.kept_cpu;
++        continue;
++      }
++      if (guest[b] != after[b]) {
++        __atomic_store_n(guest + b, after[b], __ATOMIC_RELAXED);
++      }
++      stored = true;
++    }
++    if (stored) ++counts.written;
 +  }
 +  for (; at < size; ++at) {
 +    if (before[at] == after[at]) continue;
@@ -398,6 +443,7 @@ new file mode 100644
 +    guest[at] = after[at];
 +    ++counts.written;
 +  }
++  std::atomic_thread_fence(std::memory_order_seq_cst);
 +}
 +
 +// What a unit is at the close: clean (today's merge), or dirty with or without a snapshot.
@@ -406,12 +452,20 @@ new file mode 100644
 +  const uint8_t* snapshot = nullptr;  // the whole unit's guest bytes, unit-aligned
 +};
 +
-+// A piece at physical `start`: CPU-wins in dirty units, today's merge elsewhere.
-+// `state(unit)` returns its UnitState.
++// A piece at physical `start`: CPU-wins in dirty units, today's merge elsewhere. Clean units in a
++// row are one ApplyExportsFast call. `state(unit)` returns its UnitState.
 +template <typename StateFn>
 +inline void MergePiece(uint8_t* guest, const uint8_t* before, const uint8_t* after, uint32_t start,
 +                       uint32_t size, uint32_t unit_log2, StateFn state, MergeCounts& counts) {
 +  uint32_t at = 0;
++  uint32_t clean_from = 0;
++  bool clean_open = false;
++  auto flush_clean = [&](uint32_t to) {
++    if (clean_open && to > clean_from)
++      MergeExports(guest + clean_from, before + clean_from, after + clean_from,
++                   to - clean_from, counts);
++    clean_open = false;
++  };
 +  while (at < size) {
 +    const uint32_t address = start + at;
 +    const uint32_t unit = address >> unit_log2;
@@ -419,13 +473,17 @@ new file mode 100644
 +    // Keep dword phase: split only at unit boundaries (4 KiB, dword aligned).
 +    const uint32_t n = std::min<uint32_t>(size - at, unit_end - address);
 +    const UnitState u = state(unit);
-+    if (u.dirty)
++    if (u.dirty) {
++      flush_clean(at);
 +      MergeKeepCpu(guest + at, u.snapshot ? u.snapshot + (address - (unit << unit_log2)) : nullptr,
-+                   before + at, after + at, n, counts);
-+    else
-+      MergeExports(guest + at, before + at, after + at, n, counts);
++                   before + at, after + at, n, address, counts);
++    } else if (!clean_open) {
++      clean_open = true;
++      clean_from = at;
++    }
 +    at += n;
 +  }
++  flush_clean(size);
 +}
 +
 +// ---------------------------------------------------------------------------------------------
@@ -528,21 +586,22 @@ new file mode 100644
 +  }
 +}
 +
-+// What today's per-export merges would have left in guest memory, dword by dword (a tail byte
-+// by byte): a dword the exports changed (in `replayed`, against `snapshot`, the guest's bytes
-+// when they became pending) takes their value, unless its unit is dirty and the CPU changed it
-+// since (`now`: the CPU's write landed after today's merge would have); any other dword is the
-+// guest's now.
++// What today's per-export merges would have left in guest memory: a dword the exports changed
++// (in `replayed`, against `snapshot`, the guest's bytes when they became pending) takes their
++// value; in a dirty unit a byte the CPU changed since (`now` against `snapshot`: the CPU's store
++// landed after today's merge would have) keeps the CPU's value, byte by byte, like the merge;
++// any other byte is the guest's now.
 +inline void VerifyExpected(const uint8_t* snapshot, const uint8_t* now, const uint8_t* replayed,
 +                           size_t size, bool dirty, uint8_t* expected) {
 +  size_t at = 0;
 +  for (; at <= size; at += 4) {
 +    const size_t n = std::min<size_t>(4, size - at);
 +    if (!n) break;
-+    const bool cpu_changed = std::memcmp(now + at, snapshot + at, n) != 0;
 +    const bool gpu_changed = std::memcmp(replayed + at, snapshot + at, n) != 0;
-+    const uint8_t* from = (dirty && cpu_changed) ? now + at : gpu_changed ? replayed + at : now + at;
-+    std::memcpy(expected + at, from, n);
++    for (size_t b = at; b < at + n; ++b) {
++      const bool cpu_changed = now[b] != snapshot[b];
++      expected[b] = (dirty && cpu_changed) ? now[b] : gpu_changed ? replayed[b] : now[b];
++    }
 +  }
 +}
 +
@@ -551,16 +610,16 @@ new file mode 100644
 +struct Stats {
 +  uint64_t batched = 0, batched_bytes = 0, periods = 0;
 +  uint64_t sync_small = 0, sync_option = 0, sync_touchy = 0, sync_just_learned = 0,
-+           sync_overlap = 0, sync_big = 0;
++           sync_overlap = 0, sync_big = 0, sync_no_room = 0;
 +  uint64_t closes[kCauseCount] = {};
 +  uint64_t held_back = 0, dirty_invalidated = 0, kicks = 0, waits = 0, wait_ns = 0;
-+  uint64_t merged_bytes = 0, stored = 0, kept_cpu = 0;
++  uint64_t merged_bytes = 0, stored = 0, kept_cpu = 0, cpu_bytes = 0, no_snapshot = 0;
 +  uint64_t verify_periods = 0, verify_differed = 0, verify_skipped = 0;
 +  bool Any() const {
 +    uint64_t c = 0;
 +    for (uint64_t v : closes) c += v;
 +    return batched || c || sync_small || sync_option || sync_touchy || sync_just_learned ||
-+           sync_overlap || held_back;
++           sync_overlap || sync_big || sync_no_room || held_back;
 +  }
 +};
 +
@@ -578,26 +637,28 @@ new file mode 100644
 +  }
 +  if (causes.empty()) causes = "none";
 +  const uint64_t sync = s.sync_small + s.sync_option + s.sync_touchy + s.sync_just_learned +
-+                        s.sync_overlap + s.sync_big;
-+  char text[1400];
++                        s.sync_overlap + s.sync_big + s.sync_no_room;
++  char text[1600];
 +  std::snprintf(
 +      text, sizeof(text),
 +      "Memexport batching, last %.0f s (fix 235, %s): %llu exports batched in %llu periods "
 +      "(%.1f a period), %llu read back at once (small %llu, option %llu, touchy %llu, just "
-+      "learned %llu, overlap %llu, too big %llu); closes %llu (%s); held-back uploads %llu; dirty "
++      "learned %llu, overlap %llu, too big %llu, no snapshot room %llu); closes %llu (%s); held-back uploads %llu; dirty "
 +      "units invalidated %llu; kicks %llu; waited %llu times, %.1f ms/s; merged %.1f MiB, stored "
-+      "%llu dwords, kept %llu CPU dwords; verify %llu of %llu periods differed (%llu skipped); "
++      "%llu dwords, kept %llu CPU bytes (%llu CPU bytes in exported bytes, %llu units without a "
++      "snapshot); verify %llu of %llu periods differed (%llu skipped); "
 +      "touchy ranges %zu; latched: %s",
 +      window_s, on ? "on" : "off", (unsigned long long)s.batched, (unsigned long long)s.periods,
 +      s.periods ? double(s.batched) / double(s.periods) : 0.0, (unsigned long long)sync,
 +      (unsigned long long)s.sync_small, (unsigned long long)s.sync_option,
 +      (unsigned long long)s.sync_touchy, (unsigned long long)s.sync_just_learned,
 +      (unsigned long long)s.sync_overlap, (unsigned long long)s.sync_big,
-+      (unsigned long long)closes, causes.c_str(), (unsigned long long)s.held_back,
++      (unsigned long long)s.sync_no_room, (unsigned long long)closes, causes.c_str(), (unsigned long long)s.held_back,
 +      (unsigned long long)s.dirty_invalidated, (unsigned long long)s.kicks,
 +      (unsigned long long)s.waits, window_s > 0 ? double(s.wait_ns) / 1e6 / window_s : 0.0,
 +      double(s.merged_bytes) / (1024.0 * 1024.0), (unsigned long long)s.stored,
-+      (unsigned long long)s.kept_cpu, (unsigned long long)s.verify_differed,
++      (unsigned long long)s.kept_cpu, (unsigned long long)s.cpu_bytes,
++      (unsigned long long)s.no_snapshot, (unsigned long long)s.verify_differed,
 +      (unsigned long long)s.verify_periods, (unsigned long long)s.verify_skipped, touchy,
 +      latched);
 +  return text;
@@ -711,16 +772,27 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/command_processor.cc b/.deps/xenia
    ShutdownContext();
  }
  
-@@ -692,6 +696,8 @@ void CommandProcessor::HandleSpecialRegisterWrite(uint32_t index,
+@@ -692,6 +696,7 @@ void CommandProcessor::HandleSpecialRegisterWrite(uint32_t index,
    RegisterFile& regs = *register_file_;
    // Scratch register writeback.
    if (index >= XE_GPU_REG_SCRATCH_REG0 && index <= XE_GPU_REG_SCRATCH_REG7) {
-+    // Fix 235: the guest reads scratch registers (MMIO) and their write-back.
-+    OnMemexportSyncPoint(xbox360ps5::memexport_batch::kScratch);
++    // (Fix 235's close for scratch registers is in WriteRegister, before the value is stored.)
      uint32_t scratch_reg = index - XE_GPU_REG_SCRATCH_REG0;
      if ((1 << scratch_reg) & regs.values[XE_GPU_REG_SCRATCH_UMSK]) {
        // Enabled - write to address.
-@@ -985,10 +991,12 @@ void CommandProcessor::MakeCoherent() {
+@@ -836,6 +841,11 @@ void CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
+   // chrispy: rearrange check order, place set after checks
+ 
+   if (XE_LIKELY(index < RegisterFile::kRegisterCount)) {
++    // Fix 235: the guest reads scratch registers (MMIO, from the register file) and their
++    // write-back, so batched memory exports reach guest memory before the value is visible.
++    if (XE_UNLIKELY(index - XE_GPU_REG_SCRATCH_REG0 < 8)) {
++      OnMemexportSyncPoint(xbox360ps5::memexport_batch::kScratch);
++    }
+     register_file_->values[index] = value;
+ 
+     // quick pre-test
+@@ -985,10 +995,12 @@ void CommandProcessor::MakeCoherent() {
             base_host + size_host, size_host, action);
  
    // Mark coherent.
@@ -859,7 +931,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/shared_memory.h b/.deps/xenia-cana
  #endif
  
  namespace xe {
-@@ -161,6 +162,31 @@ class SharedMemory {
+@@ -161,6 +162,47 @@ class SharedMemory {
    void MarkGpuOnly(uint32_t start, uint32_t length, uint64_t exporter = 0);
    void ClearGpuOnly(uint32_t start, uint32_t length);
    bool AnyLossy(uint32_t start, uint32_t length) const;
@@ -869,7 +941,10 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/shared_memory.h b/.deps/xenia-cana
 +  // ("hazard"). A request never uploads a pending unit (it holds the newer data): it is
 +  // held back, left invalid and marked dirty. A unit becoming dirty keeps a snapshot of its
 +  // guest bytes (in a write fault: from before the write), so the close lets exactly the
-+  // dwords the CPU changed win. EndBatchPeriod, after the close's merge,
++  // bytes the CPU changed win. The snapshot room is reserved for every pending unit before
++  // it becomes pending (ReserveBatchSnapshots, grown as the periods need, at most
++  // kBatchSnapMaxUnits): an export that does not fit is read back at once instead, so a
++  // dirty unit always has its snapshot. EndBatchPeriod, after the close's merge,
 +  // invalidates the dirty pending units exactly (the next request uploads the merged bytes)
 +  // and clears everything; `cpu_writes` gets the exact addresses of the period's CPU writes
 +  // into pending units (at most kBatchWritesKept).
@@ -883,7 +958,20 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/shared_memory.h b/.deps/xenia-cana
 +  }
 +  bool BatchUnitDirty(uint32_t unit) const;
 +  xbox360ps5::memexport_batch::UnitState BatchUnitState(uint32_t unit) const;
-+  static constexpr uint32_t kBatchSnapUnits = 128;
++  // Fix 235: the snapshot room, in units (9 MiB at most; Halo: Reach's range is 136 units).
++  static constexpr uint32_t kBatchSnapMaxUnits = 2304;
++  // Whether the ranges' units not pending yet fit in the room (counted per range, so ranges
++  // that overlap count twice: never too few). GPU thread.
++  bool BatchSnapshotsFit(const xbox360ps5::memexport_batch::Range* ranges,
++                         size_t count) const {
++    return BatchUnitsNeeded(ranges, count) <= kBatchSnapMaxUnits;
++  }
++  // Grows the room for them (under the global lock); false when they cannot fit. GPU thread,
++  // before SetBatchPending.
++  bool ReserveBatchSnapshots(const xbox360ps5::memexport_batch::Range* ranges,
++                             size_t count);
++  uint32_t batch_pending_units() const { return batch_pending_units_; }
++  uint32_t batch_snap_capacity() const { return batch_snap_capacity_; }
 +  uint32_t batch_unit_log2() const { return page_size_log2_; }
 +  uint32_t EndBatchPeriod(std::vector<uint32_t>* cpu_writes);
 +  // GPU-thread counter: pending units a request held back.
@@ -891,7 +979,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/shared_memory.h b/.deps/xenia-cana
  #endif
  
   protected:
-@@ -332,6 +358,22 @@ class SharedMemory {
+@@ -332,6 +374,26 @@ class SharedMemory {
    std::vector<uint64_t> unit_exporter_;  // Candidate 7: the shader that exported there.
    bool UnitRange(uint32_t start, uint32_t length, uint32_t& first,
                   uint32_t& last) const;
@@ -901,9 +989,13 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/shared_memory.h b/.deps/xenia-cana
 +  uint32_t batch_writes_[kBatchWritesKept] = {};  // global lock
 +  uint32_t batch_write_count_ = 0;                 // global lock
 +  uint64_t batch_held_back_ = 0;                   // GPU thread
-+  std::vector<uint8_t> batch_snap_pool_;           // kBatchSnapUnits units
-+  uint32_t batch_snap_unit_[kBatchSnapUnits] = {};  // global lock
++  std::vector<uint8_t> batch_snap_pool_;    // batch_snap_capacity_ units (global lock)
++  std::vector<uint32_t> batch_snap_unit_;   // their units (global lock)
++  uint32_t batch_snap_capacity_ = 0;        // grown by the GPU thread under the global lock
 +  std::atomic<uint32_t> batch_snap_count_{0};
++  uint32_t batch_pending_units_ = 0;        // GPU thread
++  uint32_t BatchUnitsNeeded(const xbox360ps5::memexport_batch::Range* ranges,
++                            size_t count) const;
 +  // Marks a pending unit dirty with its snapshot (global lock held).
 +  void MarkBatchDirty(uint32_t unit);
 +  std::vector<std::pair<uint32_t, uint32_t>> batch_filtered_;  // GPU thread
@@ -933,20 +1025,23 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc b/.deps/xenia-can
  }  // namespace xbox360ps5
  #endif
  
-@@ -173,6 +175,12 @@ bool SharedMemory::InitializeCommon() {
+@@ -173,6 +175,15 @@ bool SharedMemory::InitializeCommon() {
    gpu_only_bits_.assign(num_system_page_flags_, 0);  // fix 48
    lossy_bits_.assign(num_system_page_flags_, 0);
    unit_exporter_.assign(kBufferSize >> page_size_log2_, 0);
 +  batch_pending_bits_.assign(num_system_page_flags_, 0);  // fix 235
 +  batch_dirty_bits_.assign(num_system_page_flags_, 0);
-+  batch_snap_pool_.assign(size_t(kBatchSnapUnits) << page_size_log2_, 0);
++  batch_snap_pool_.clear();  // grown by ReserveBatchSnapshots
++  batch_snap_unit_.clear();
++  batch_snap_capacity_ = 0;
++  batch_pending_units_ = 0;
 +  batch_snap_count_.store(0, std::memory_order_relaxed);
 +  batch_any_.store(false, std::memory_order_relaxed);
 +  batch_hazard_.store(false, std::memory_order_relaxed);
    {
      // Kept GPU-written units (see the top of this file). Off unless
      // "keep-gpu-data.on" is in the title's folder: with it, MW2 and MW3 stopped
-@@ -210,6 +218,7 @@ bool SharedMemory::InitializeCommon() {
+@@ -210,6 +221,7 @@ bool SharedMemory::InitializeCommon() {
            __atomic_fetch_and(&self.system_page_flags_valid_[unit >> 6], ~bit,
                               __ATOMIC_RELEASE);
            self.system_page_flags_valid_and_gpu_written_[unit >> 6] &= ~bit;
@@ -954,7 +1049,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc b/.deps/xenia-can
            self.FireWatches(unit, unit, false);
            ++kept_changed;
          } else {
-@@ -871,6 +880,146 @@ bool SharedMemory::AnyLossy(uint32_t start, uint32_t length) const {
+@@ -871,6 +883,184 @@ bool SharedMemory::AnyLossy(uint32_t start, uint32_t length) const {
    return UnitRange(start, length, first, last) &&
           xbox360ps5::memexport_loss::AnyUnits(lossy_bits_, first, last);
  }
@@ -963,9 +1058,46 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc b/.deps/xenia-can
 +void SharedMemory::SetBatchPending(uint32_t start, uint32_t length) {
 +  uint32_t first, last;
 +  if (UnitRange(start, length, first, last)) {
++    for (uint32_t unit = first; unit <= last; ++unit) {
++      batch_pending_units_ +=
++          !xbox360ps5::memexport_batch::TestBit(batch_pending_bits_, unit);
++    }
 +    xbox360ps5::memexport_batch::SetBits(batch_pending_bits_, first, last);
 +    batch_any_.store(true, std::memory_order_release);
 +  }
++}
++uint32_t SharedMemory::BatchUnitsNeeded(
++    const xbox360ps5::memexport_batch::Range* ranges, size_t count) const {
++  uint64_t needed = batch_pending_units_;
++  for (size_t i = 0; i < count; ++i) {
++    uint32_t first, last;
++    if (!UnitRange(ranges[i].start, ranges[i].length, first, last)) {
++      continue;
++    }
++    for (uint32_t unit = first; unit <= last; ++unit) {
++      needed += !xbox360ps5::memexport_batch::TestBit(batch_pending_bits_, unit);
++    }
++  }
++  return uint32_t(std::min<uint64_t>(needed, UINT32_MAX));
++}
++bool SharedMemory::ReserveBatchSnapshots(
++    const xbox360ps5::memexport_batch::Range* ranges, size_t count) {
++  const uint32_t needed = BatchUnitsNeeded(ranges, count);
++  if (needed > kBatchSnapMaxUnits) {
++    return false;
++  }
++  if (needed > batch_snap_capacity_) {
++    // Grown in steps (a quarter more at least), never shrunk: the room follows the largest
++    // period seen. The pool moves, so guest threads' faults (which fill it) wait.
++    const uint32_t grown = std::min<uint32_t>(
++        kBatchSnapMaxUnits,
++        std::max<uint32_t>(needed, batch_snap_capacity_ + batch_snap_capacity_ / 4));
++    auto global_lock = global_critical_region_.Acquire();
++    batch_snap_pool_.resize(size_t(grown) << page_size_log2_);
++    batch_snap_unit_.resize(grown);
++    batch_snap_capacity_ = grown;
++  }
++  return true;
 +}
 +bool SharedMemory::BatchUnitDirty(uint32_t unit) const {
 +  return xbox360ps5::memexport_batch::TestBit(batch_dirty_bits_, unit);
@@ -990,7 +1122,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc b/.deps/xenia-can
 +    return;
 +  }
 +  const uint32_t count = batch_snap_count_.load(std::memory_order_relaxed);
-+  if (count < kBatchSnapUnits) {
++  if (count < batch_snap_capacity_) {
 +    std::memcpy(batch_snap_pool_.data() + (size_t(count) << page_size_log2_),
 +                memory().TranslatePhysical(unit << page_size_log2_),
 +                size_t(1) << page_size_log2_);
@@ -1092,6 +1224,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc b/.deps/xenia-can
 +  }
 +  batch_write_count_ = 0;
 +  batch_snap_count_.store(0, std::memory_order_release);
++  batch_pending_units_ = 0;
 +  xbox360ps5::memexport_batch::ClearAll(batch_pending_bits_);
 +  xbox360ps5::memexport_batch::ClearAll(batch_dirty_bits_);
 +  batch_any_.store(false, std::memory_order_release);
@@ -1101,7 +1234,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc b/.deps/xenia-can
  #endif
  
  bool SharedMemory::AllocateSparseHostGpuMemoryRange(
-@@ -1220,6 +1369,12 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
+@@ -1220,6 +1410,12 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
    }
  #endif
  #if XE_PLATFORM_PS5
@@ -1114,7 +1247,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc b/.deps/xenia-can
    // Fix 48: an upload over units holding exported data guest memory lacks
    // replaces that data; such units are read back from now on.
    for (unsigned int i = 0; i < current_upload_range; ++i) {
-@@ -1239,7 +1394,7 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
+@@ -1239,7 +1435,7 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
      }
    }
    // A range with unwatched units is checked again at every request.
@@ -1123,7 +1256,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc b/.deps/xenia-can
  #endif
    return usable;
  }
-@@ -1383,6 +1538,16 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
+@@ -1383,6 +1579,16 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
    auto global_lock = global_critical_region_.Acquire();
  #if XE_PLATFORM_PS5
    request_cache_.Invalidate();
@@ -1169,7 +1302,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h 
  #endif
  
    void ClearTransientDescriptorPools();
-@@ -1246,6 +1258,44 @@ class VulkanCommandProcessor final : public CommandProcessor {
+@@ -1246,6 +1258,45 @@ class VulkanCommandProcessor final : public CommandProcessor {
    uint32_t MemexportReadbackType(uint32_t type_bits, bool fast) const;
    void ReleaseMemexportReadbackMapping();
    void ReleaseMemexportReadbackBuffer();
@@ -1208,6 +1341,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h 
 +  std::vector<uint8_t> mb_verify_snapshot_;
 +  std::chrono::steady_clock::time_point mb_checked_, mb_summary_, mb_start_;
 +  bool mb_logged_ = false;
++  bool mb_no_room_logged_ = false;  // an export that did not fit the snapshot room
 +  uint64_t mb_held_back_seen_ = 0;
 +  std::string mb_from_;
 +#endif
@@ -1235,7 +1369,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
  #endif
    const bool is_copy = register_file_->Get<reg::RB_MODECONTROL>().edram_mode ==
                         xenos::EdramMode::kCopy;
-@@ -5466,6 +5470,67 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+@@ -5466,6 +5470,69 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
    bool apply_host_depth_polygon_offset = false;
    bool zpd_hybrid = false;
  
@@ -1286,7 +1420,9 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
 +      } else if (learned) {
 +        if (mb_batch_.WouldExceed(ranges.data(), ranges.size(),
 +                                  std::min(mb_settings_.max_kib * 1024, mb_half_),
-+                                  mb_settings_.max_exports)) {
++                                  mb_settings_.max_exports) ||
++            !shared_memory_->BatchSnapshotsFit(ranges.data(), ranges.size())) {
++          // Too big for the period, or for its snapshot room: a new period starts with it.
 +          preflight = mb::kPreflightCap;
 +        }
 +      } else if (overlap) {
@@ -1303,7 +1439,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
    // Two iterations because a submission (even the current one - in which case
    // it needs to be ended, and a new one must be started) may need to be awaited
    // in case of a sampler count overflow, and if that happens, all subsystem
-@@ -6037,9 +6102,61 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+@@ -6037,9 +6104,76 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
        xbox360ps5::memexport_loss::Decide(
            GetGPUSetting(GPUSetting::ReadbackMemexport), memexport_total_bytes,
            cvars::readback_memexport_small, memexport_lossy);
@@ -1352,6 +1488,21 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
 +        if (mb_batch_.WouldExceed(ranges.data(), ranges.size(), mb_half_,
 +                                  mb_settings_.max_exports)) {
 +          ++mb_stats_.sync_big;
++        } else if (!shared_memory_->ReserveBatchSnapshots(ranges.data(),
++                                                          ranges.size())) {
++          // Every pending unit has snapshot room, so a CPU write into it is merged exactly;
++          // an export whose units do not fit (even in an empty period) is read back at once.
++          ++mb_stats_.sync_no_room;
++          if (!mb_no_room_logged_) {
++            mb_no_room_logged_ = true;
++            XELOGW(
++                "Memexport batching (fix 235): an export at {:08X} ({} bytes) does not fit the "
++                "snapshot room ({} units pending, at most {}); such exports are read back at "
++                "once",
++                ranges.front().start, memexport_total_bytes,
++                shared_memory_->batch_pending_units(),
++                VulkanSharedMemory::kBatchSnapMaxUnits);
++          }
 +        } else {
 +          memexport_batched = true;
 +        }
@@ -1365,7 +1516,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
    if (memexport_total_bytes) {
      xbox360ps5::memexport_loss::NoteExport(memexport_total_bytes,
                                             memexport_reason,
-@@ -6151,13 +6268,57 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+@@ -6151,13 +6285,57 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
                   memexport_range_base_bytes + memexport_range.size_bytes);
    }
  
@@ -1424,7 +1575,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
      VkBuffer readback_buffer = RequestReadbackBuffer(
          memexport_before_offset + uint32_t(memexport_total_bytes));
      if (readback_buffer != VK_NULL_HANDLE) {
-@@ -6310,9 +6471,47 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+@@ -6310,9 +6488,47 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
                                    vertex_shader->ucode_data_hash());
      }
    }
@@ -1473,7 +1624,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
        !memexport_ranges_.empty()) {
  #if XE_PLATFORM_PS5
      xbox360ps5::frame_cost::SectionScope frame_cost_section(  // candidate 6
-@@ -6511,6 +6710,14 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+@@ -6511,6 +6727,14 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
        }
      }
    }
@@ -1488,19 +1639,53 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
  
    return true;
  }
-@@ -6746,6 +6953,11 @@ bool VulkanCommandProcessor::IssueCopy() {
+@@ -6728,6 +6952,26 @@ bool VulkanCommandProcessor::IssueCopy() {
+   SCOPE_profile_cpu_f("gpu");
+ #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
+ 
++#if XE_PLATFORM_PS5
++  // Fix 235: a resolve into pending bytes closes the period before the resolve is recorded,
++  // so the close's "after" copy holds only the exports, and the submission the close ends
++  // is begun again just below for the resolve, its downscale and its readback. The
++  // destination is the one Resolve() derives (GetResolveInfo's extent, which does not depend
++  // on the resolution scale).
++  if (!mb_batch_.empty()) {
++    draw_util::ResolveInfo mb_resolve_info;
++    if (draw_util::GetResolveInfo(
++            *register_file_, *memory_, trace_writer_, 1, 1,
++            render_target_cache_->IsFixedRG16TruncatedToMinus1To1(),
++            render_target_cache_->IsFixedRGBA16TruncatedToMinus1To1(),
++            mb_resolve_info) &&
++        mb_resolve_info.copy_dest_extent_length &&
++        mb_batch_.Overlaps(mb_resolve_info.copy_dest_extent_start,
++                           mb_resolve_info.copy_dest_extent_length)) {
++      FlushMemexportBatch(xbox360ps5::memexport_batch::kResolve);
++    }
++  }
++#endif
+   if (!BeginSubmission(true)) {
+     return false;
+   }
+@@ -6746,6 +6990,18 @@ bool VulkanCommandProcessor::IssueCopy() {
      return false;
    }
  #if XE_PLATFORM_PS5
-+  // Fix 235: a resolve into pending bytes: the period closes before its readback.
++  // Fix 235: the destination foreseen above missed pending bytes (never expected): the
++  // close's copy now holds the resolve's bytes, so batching stops for this run. The close
++  // ends the submission, which the resolve's downscale and readback below record into, so
++  // it is begun again at once.
 +  if (!mb_batch_.empty() && written_length &&
 +      mb_batch_.Overlaps(written_address, written_length)) {
++    MemexportBatchLatch("a resolve over pending bytes was not foreseen", written_address);
 +    FlushMemexportBatch(xbox360ps5::memexport_batch::kResolve);
++    if (!BeginSubmission(true)) {
++      return false;
++    }
 +  }
    // Fix 47: resolves in the submissions in flight, for a hang report.
    xbox360ps5::hang_watch::RecordResolve(
        GetCurrentSubmission(), written_address, written_length,
-@@ -7893,10 +8105,429 @@ void VulkanCommandProcessor::PrepareForWait() {
+@@ -7893,10 +8149,442 @@ void VulkanCommandProcessor::PrepareForWait() {
  
  // Fix 157: each round of the idle wait for new commands.
  void VulkanCommandProcessor::GuestWaitPoll() {
@@ -1748,6 +1933,13 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
 +  }
 +  mb_stats_.stored += counts.written;
 +  mb_stats_.kept_cpu += counts.kept_cpu;
++  mb_stats_.cpu_bytes += counts.cpu_bytes;
++  mb_stats_.no_snapshot += counts.no_snapshot;
++  if (counts.no_snapshot) {
++    // The room is reserved for every pending unit, so this cannot happen; if it does, the
++    // period's CPU bytes were judged against "before" and batching stops for this run.
++    MemexportBatchLatch("a unit the CPU wrote had no snapshot", pieces.front().start);
++  }
 +  // verify: today's per-export merges replayed on the snapshot, the CPU's writes in dirty
 +  // units last, compared with what the merge left.
 +  if (mb_verify_period_) {
@@ -1833,7 +2025,13 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
 +  std::vector<uint32_t> cpu_writes;
 +  mb_stats_.dirty_invalidated += shared_memory_->EndBatchPeriod(&cpu_writes);
 +  // A CPU write inside a range's exported bytes (not only in a unit it shares) makes that
-+  // range touchy: read back after every export from now on.
++  // range touchy: read back after every export from now on. A write fault names only the
++  // first write into its host page (the page is unprotected after it), so the merge's own
++  // finding is added: the first byte of each dirty unit's exported bytes that the CPU changed
++  // since the snapshot, whichever write changed it.
++  for (uint32_t i = 0; i < counts.cpu_at_count; ++i) {
++    cpu_writes.push_back(counts.cpu_at[i]);
++  }
 +  for (const uint32_t address : cpu_writes) {
 +    for (const MemexportBatchExport& e : mb_exports_) {
 +      for (const mb::Range& r : e.ranges) {
@@ -1930,7 +2128,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
  #endif
  
  bool VulkanCommandProcessor::MapReadbackMemory(VkDeviceMemory memory,
-@@ -8943,6 +9574,11 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+@@ -8943,6 +9631,11 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
    fix142i::title_id = kernel_state_ ? kernel_state_->title_id() : 0;  // fix 184: its preset
    fix142i::Refresh();  // fix 142i: the switch and the line
    Fix142iDeliver();    // fix 142i: the copies the GPU has made since

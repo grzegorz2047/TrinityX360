@@ -601,7 +601,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc b/.deps/xenia-can
  #endif
  
  #include <cstdlib>
-@@ -1369,6 +1371,17 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
+@@ -1410,6 +1412,17 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
    }
  #endif
  #if XE_PLATFORM_PS5
@@ -619,7 +619,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc b/.deps/xenia-can
    // Fix 235: pending units are not uploaded (held back, see HoldBackPending).
    const uint64_t held_back_before = batch_held_back_;
    if (current_upload_range && batch_any_.load(std::memory_order_acquire)) {
-@@ -1548,6 +1561,18 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
+@@ -1589,6 +1602,18 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
      }
      NoteBatchCpuWrite(page_first, page_last, hit_address);
    }
@@ -662,10 +662,10 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h 
  #endif
  
    void ClearTransientDescriptorPools();
-@@ -1293,6 +1300,11 @@ class VulkanCommandProcessor final : public CommandProcessor {
-   std::vector<uint8_t> mb_verify_snapshot_;
+@@ -1294,6 +1301,11 @@ class VulkanCommandProcessor final : public CommandProcessor {
    std::chrono::steady_clock::time_point mb_checked_, mb_summary_, mb_start_;
    bool mb_logged_ = false;
+   bool mb_no_room_logged_ = false;  // an export that did not fit the snapshot room
 +  // Fix 236 (TEST ONLY).
 +  xbox360ps5::memexport_probe::Settings probe_settings_;
 +  std::chrono::steady_clock::time_point probe_checked_, probe_summary_;
@@ -717,7 +717,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
    // Fix 235 (xbox360ps5/memexport_batch.hpp): the pre-flight close, before anything of this
    // draw is recorded or its indices are read by the CPU (the loop below may end and await
    // submissions here too): after a CPU write into a pending unit, when this draw's indices are
-@@ -6472,6 +6484,9 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+@@ -6489,6 +6501,9 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
      }
    }
  #if XE_PLATFORM_PS5
@@ -727,7 +727,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
    if (memexport_batched) {
      // Fix 235: the period's exports (for touchy ranges and verify); verify copies each one's
      // after into its buffer.
-@@ -6669,6 +6684,13 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+@@ -6686,6 +6701,13 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
                  before_bytes += memexport_range.size_bytes;
                }
                fix234_window.merge_ns += mc::NowNs() - fix234_merge_start;
@@ -741,7 +741,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
                ++fix234_window.readbacks;
                fix234_window.bytes_compared += uint64_t(memexport_total_size) * 2;
                if (fix234_fast) {
-@@ -6953,6 +6975,10 @@ bool VulkanCommandProcessor::IssueCopy() {
+@@ -6990,6 +7012,10 @@ bool VulkanCommandProcessor::IssueCopy() {
      return false;
    }
  #if XE_PLATFORM_PS5
@@ -749,10 +749,10 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
 +    xbox360ps5::memexport_probe::Global().OnResolve(written_address, written_length,
 +                           xbox360ps5::frame_cost::NowNs());
 +  }
-   // Fix 235: a resolve into pending bytes: the period closes before its readback.
-   if (!mb_batch_.empty() && written_length &&
-       mb_batch_.Overlaps(written_address, written_length)) {
-@@ -8118,6 +8144,10 @@ void VulkanCommandProcessor::OnMemexportSyncPoint(uint32_t cause,
+   // Fix 235: the destination foreseen above missed pending bytes (never expected): the
+   // close's copy now holds the resolve's bytes, so batching stops for this run. The close
+   // ends the submission, which the resolve's downscale and readback below record into, so
+@@ -8162,6 +8188,10 @@ void VulkanCommandProcessor::OnMemexportSyncPoint(uint32_t cause,
                                                    uint32_t address,
                                                    uint32_t length) {
    namespace mb = xbox360ps5::memexport_batch;
@@ -763,7 +763,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
    if (XE_LIKELY(mb_batch_.empty()) || mb_closing_) {
      return;
    }
-@@ -8477,6 +8507,124 @@ void VulkanCommandProcessor::MemexportBatchBeforeDraw(
+@@ -8534,6 +8564,124 @@ void VulkanCommandProcessor::MemexportBatchBeforeDraw(
  }
  
  // The switch file, at most once a second (logged at each change), and the line every 30 s.
@@ -888,7 +888,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
  void VulkanCommandProcessor::MemexportBatchRefresh() {
    namespace mb = xbox360ps5::memexport_batch;
    const auto now = std::chrono::steady_clock::now();
-@@ -9575,6 +9723,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+@@ -9632,6 +9780,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
    fix142i::Refresh();  // fix 142i: the switch and the line
    Fix142iDeliver();    // fix 142i: the copies the GPU has made since
    MemexportBatchRefresh();  // fix 235: the switch and the line
