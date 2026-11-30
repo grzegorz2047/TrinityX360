@@ -281,6 +281,7 @@ checks=(
   check-display-request.cpp        # fix 227
   check-xex-load-headers.cpp       # fix 230
   check-cover-cache.cpp            # fix 231
+  check-disc-drive.cpp             # issue #7 (reconstructed disc_scan/disc_relay)
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -882,6 +883,13 @@ if "$python" -I "$repo/tools/check-kinect-fake-relay.py"; then
   echo "pass check-kinect-fake-relay.py"
 else
   echo "FAIL check-kinect-fake-relay.py"
+  status=1
+fi
+echo "=== check-disc-helper.py"
+if "$python" -I "$repo/tools/check-disc-helper.py"; then
+  echo "pass check-disc-helper.py"
+else
+  echo "FAIL check-disc-helper.py"
   status=1
 fi
 # Fix 56: the phone camera page and its pairing state (port/phone_camera_page.hpp), with node.
