@@ -220,7 +220,7 @@ diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
 diff --git a/src/launcher.cpp b/src/launcher.cpp
 --- a/src/launcher.cpp
 +++ b/src/launcher.cpp
-@@ -2495,9 +2495,39 @@ void Launcher::CloseSettings() {
+@@ -2495,9 +2495,49 @@ void Launcher::CloseSettings() {
    mode_ = Mode::shelf;
  }
  
@@ -249,6 +249,16 @@ diff --git a/src/launcher.cpp b/src/launcher.cpp
 +      message_.clear();  // the hint takes its line
 +      return;
 +    case circle_exit::Result::confirmed:
++      // Not while a DLC or an update copies in the background: closing would cut the copy short
++      // (a game started from the library waits for it the same way).
++      if ((dlc_hooks_.status && dlc_hooks_.status().busy) || dlc2::copier().Busy()) {
++        message_ = Tr("Wait until DLC installation finishes.");
++        return;
++      }
++      if (tu::copier().Busy()) {
++        message_ = Tr("Wait for the update to finish installing.");
++        return;
++      }
 +      XELOGW("LAUNCHER exit: Circle pressed twice on the main screen (fix 240)");
 +      exit_ = true;
 +      return;
@@ -260,7 +270,7 @@ diff --git a/src/launcher.cpp b/src/launcher.cpp
    if (g_report_open) {
      // Fix 93: the bug report's files; Circle or Cross closes it.
      if (key == Key::circle || key == Key::cross) {
-@@ -4038,6 +4068,13 @@ void Launcher::Draw(ImGuiIO& io) {
+@@ -4038,6 +4078,13 @@ void Launcher::Draw(ImGuiIO& io) {
      // Fix 93: said while it waits for the next game.
      c.Chip(Tr("Logs for a bug report: on for the next game"), NxeUi() ? 560.0f : 96.0f, NxeUi() ? 108.0f : 112.0f, kWarning);
    }
@@ -274,7 +284,20 @@ diff --git a/src/launcher.cpp b/src/launcher.cpp
    draw_version();
    ImGui::End();
  }
-@@ -4582,6 +4619,7 @@ void Launcher::DrawShelf(Canvas& c) {
+@@ -4565,8 +4612,10 @@ void Launcher::DrawShelf(Canvas& c) {
+   const float controls = enter(0.15f, 0.40f);
+   c.alpha = controls;
+   c.offset_y = 10.0f * (1.0f - controls);
+-  if (!message_.empty()) c.Text(message_, 96, 916, 24, kWarning, 1.0f, 0, 1700);
+-  else if(Selected() && Lower(Selected()->name).find("garden warfare")!=std::string::npos)
++  // Fix 240: while the exit hint (Draw) shows, it has this line to itself.
++  const bool exit_hint = circle_exit::Pending(circle_exit_, CircleExitNow()) && MainScreen();
++  if (!exit_hint && !message_.empty()) c.Text(message_, 96, 916, 24, kWarning, 1.0f, 0, 1700);
++  else if(!exit_hint && Selected() && Lower(Selected()->name).find("garden warfare")!=std::string::npos)
+     c.Text(Tr("This game requires online services. Xbox Live/EA authentication is unavailable."),96,916,24,kWarning,1,0,1700);
+   // The settings page's address and key, on the bottom line beside the version.
+   if (!web_plain_.empty())
+@@ -4582,6 +4631,7 @@ void Launcher::DrawShelf(Canvas& c) {
    if (!games_.empty()) x = c.Hint('v', Tr("Search"), x, 990);
    x = c.Hint('m', Tr("Reload list"), x, 990);
    if (NxeUi() || !g_group.empty()) x = c.Hint('o', Tr("Back"), x, 990);  // fix 112: out of the group

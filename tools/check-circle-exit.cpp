@@ -9,9 +9,12 @@
 //      back drops the hint; three Circles in a row exit on the second;
 //  (b) the wiring: Launcher::Press asks MainScreen() before any handler (the bug report, Kinect,
 //      install notice, DLC removal, confirmation, search, profiles and group handlers), arms and
-//      confirms through circle_exit::Press, logs the exit line and sets the flag TakeExit reads;
+//      confirms through circle_exit::Press (not while a DLC or an update copies in the background:
+//      the wait message the library's launch gives instead), logs the exit line and sets the flag
+//      TakeExit reads;
 //      MainScreen() is the shelf with every overlay closed and no game behind the library; Draw
-//      shows the hint while Pending; the classic shelf's legend and the Kinect-era home's legend
+//      shows the hint while Pending, and the classic shelf's message (and Garden Warfare) line gives
+//      way to it; the classic shelf's legend and the Kinect-era home's legend
 //      show Circle "Exit" only without a game behind; canary_game_main.cpp's library loop feeds
 //      ExitPad before the keys, leaves on TakeExit, dismisses the library and takes the guide's
 //      "Exit emulator" way out (close_title: the closing notice, the shaders, the drive, LoadExec
@@ -244,13 +247,28 @@ void CheckWiring() {
   const size_t asked = Find(lc, "  const bool main_screen = MainScreen();\n", press);
   const size_t helper = Find(lc, "  switch (circle_exit::Press(circle_exit_, key == Key::circle, CircleExitNow(), main_screen)) {\n", press);
   const size_t armed = Find(lc, "    case circle_exit::Result::armed:\n      message_.clear();  // the hint takes its line\n      return;\n", press);
+  // Not while a DLC or an update copies in the background (the library's launch waits the same way).
   const size_t confirmed = Find(lc, "    case circle_exit::Result::confirmed:\n"
+                                    "      // Not while a DLC or an update copies in the background: closing would cut the copy short\n"
+                                    "      // (a game started from the library waits for it the same way).\n"
+                                    "      if ((dlc_hooks_.status && dlc_hooks_.status().busy) || dlc2::copier().Busy()) {\n"
+                                    "        message_ = Tr(\"Wait until DLC installation finishes.\");\n"
+                                    "        return;\n      }\n"
+                                    "      if (tu::copier().Busy()) {\n"
+                                    "        message_ = Tr(\"Wait for the update to finish installing.\");\n"
+                                    "        return;\n      }\n"
                                     "      XELOGW(\"LAUNCHER exit: Circle pressed twice on the main screen (fix 240)\");\n"
                                     "      exit_ = true;\n      return;\n", press);
   const size_t other = Find(lc, "      if (key == Key::circle && main_screen) return;\n", press);
   Expect(press != npos && asked != npos && helper != npos && armed != npos && confirmed != npos && other != npos &&
              press < asked && asked < helper && helper < armed && armed < confirmed && confirmed < other,
-         "(b) Press asks MainScreen, then arms, confirms (with the log line) or lets the key through");
+         "(b) Press asks MainScreen, then arms, confirms (not during a DLC or update copy; with the log line) "
+         "or lets the key through");
+  // The library's own launch waits for the same copies with the same words.
+  Expect(Has(lc, "if ((dlc_hooks_.status && dlc_hooks_.status().busy) || dlc2::copier().Busy()) { message_ = "
+                 "Tr(\"Wait until DLC installation finishes.\"); break; }\n"
+                 "          if (tu::copier().Busy()) { message_ = Tr(\"Wait for the update to finish installing.\"); break; }\n"),
+         "(b) the library's launch waits for a DLC or update copy the same way");
   for (const char* handler : {"  if (g_report_open) {\n", "  if (g_kinect_open) {\n", "  if (!loading_.empty()) return;\n",
                               "  if (g_install_notice_open) {\n", "  if (g_dlc_remove_open) {\n", "  if (g_confirm_open) {\n",
                               "  if (g_search_open) {\n", "  if (mode_ == Mode::profiles && home_profiles_open && key == Key::circle) {\n",
@@ -272,6 +290,15 @@ void CheckWiring() {
                                "    c.Chip(exit_hint, NxeUi() ? 216.0f : 96.0f, NxeUi() ? 884.0f : 908.0f, kWarning);\n  }\n"
                                "  draw_version();\n", draw);
   Expect(draw != npos && hint != npos, "(b) Draw shows the hint while it is pending, on the main screen");
+  // The classic shelf's message line (and the Garden Warfare notice there) gives way to the hint.
+  const size_t shelf = Find(lc, "void Launcher::DrawShelf(Canvas& c) {\n");
+  const size_t line = Find(lc, "  // Fix 240: while the exit hint (Draw) shows, it has this line to itself.\n"
+                               "  const bool exit_hint = circle_exit::Pending(circle_exit_, CircleExitNow()) && MainScreen();\n"
+                               "  if (!exit_hint && !message_.empty()) c.Text(message_, 96, 916, 24, kWarning, 1.0f, 0, 1700);\n"
+                               "  else if(!exit_hint && Selected() && Lower(Selected()->name).find(\"garden warfare\")!=std::string::npos)\n",
+                           shelf);
+  Expect(shelf != npos && line != npos, "(b) the shelf's message and Garden Warfare lines give way to the hint");
+  Expect(lc.find("c.Text(message_, 96, 916,") == lc.rfind("c.Text(message_, 96, 916,"), "(b) one shelf message line");
   Expect(Has(lc, "  if (NxeUi() || !g_group.empty()) x = c.Hint('o', Tr(\"Back\"), x, 990);  // fix 112: out of the group\n"
                  "  else if (g_running_path.empty()) x = c.Hint('o', Tr(\"Exit\"), x, 990);"),
          "(b) the classic shelf's legend: Circle Exit, only without a game behind");
