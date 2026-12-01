@@ -33,7 +33,8 @@ int main() {
   std::ifstream in("SOURCES.json", std::ios::binary);
   std::stringstream s;
   s << in.rdbuf();
-  if (s.str().find("\"tools/source-1.0.2/fixes/240-circle-exit.patch\"") != std::string::npos) {
+  // An applied fix is a "patch": entry; fixes_skipped lists the bare path.
+  if (s.str().find("\"patch\": \"tools/source-1.0.2/fixes/240-circle-exit.patch\"") != std::string::npos) {
     std::printf("FAIL: SOURCES.json lists fix 240 as applied, but the tree has no xbox360ps5/circle_exit.hpp\n");
     return 1;
   }
