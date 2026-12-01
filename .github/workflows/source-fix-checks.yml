@@ -288,6 +288,7 @@ on:
       - 'tools/check-resolve-slots.cpp'
       - 'tools/check-memexport-cpu.cpp'
       - 'tools/check-god-multidisc.cpp'
+      - 'tools/check-circle-exit.cpp'
       - 'assets/patches/**'
       - 'tools/check-nui-device-status.cpp'
       - 'tools/check-kernel-timer.cpp'
