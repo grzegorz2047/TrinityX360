@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-// Fix 231 (tools/source-1.0.2/fixes/231-cover-cache.patch): a faster launcher start.
+// Fix 231 (tools/source-1.0.2/fixes/231-cover-cache.patch): a faster launcher start, and
+// fix 231b (231b-cover-stamp-stat.patch): a cover's stamp asks stat only, never lstat.
 // Host check of:
 //  (a) cover_cache::Cache with fake textures that count themselves: a rescan takes over the
 //      texture of an unchanged cover (the same object, its art with it), decodes a changed one
@@ -8,7 +9,8 @@
 //      the same source, remembers no failed decode, and Clear() forgets everything;
 //  (b) cover_cache::StampOf on a temporary folder: a missing file, an empty file and a folder
 //      have none; the same file has the same stamp; another size or another last write time
-//      (with the same size) differs; StampOfBytes follows the bytes;
+//      (with the same size) differs; StampOfBytes follows the bytes; fix 231b: a missing file
+//      and a path through a file (ENOTDIR) are no refusal of stat;
 //  (c) the launcher's flow on real files: three covers scanned, then one unchanged, one
 //      rewritten and one removed: one kept, one decoded, two freed;
 //  (d) cover_shrink: Fit (the longer side at most 1024 px, aspect kept), Downscale (area
@@ -17,7 +19,16 @@
 //      decoder cannot read left alone) and ShrinkFile in place without a part left behind;
 //  (e) the assembled tree: Scan() goes through the cache (no textures_.clear(), every cover
 //      source through CoverFromFile/CoverFromBytes, End() and its log line), SetDrawer clears
-//      the cache, and the web upload shrinks a cover after it is stored, before answering.
+//      the cache, and the web upload shrinks a cover after it is stored, before answering;
+//      fix 231b: StampOf asks stat only (no directory_entry, symlink_status or lstat), and
+//      CoverFromFile decodes a cover whose stat was refused without the cache (and counts it
+//      in the covers line as "without a stamp");
+//  (f) fix 231b, Linux only: the console's sandbox refuses lstat to a process at UID 1 (fixes
+//      46, 50, 60, 109). This check's own lstat refuses paths under "/no-lstat/" (EPERM) while
+//      (f) runs. It first proves the refusal works (fix 231's way, a directory_entry of the
+//      path, fails under it), then that StampOf still stamps a cover there and that a missing
+//      cover there is no refusal. Where the C++ library does not call this lstat, (f) says so
+//      and is skipped; (e) still guards StampOf.
 // Built against the assembled 1.0.2 tree and run from its root (run-fix-checks.sh).
 #undef NDEBUG
 #define STB_IMAGE_STATIC
@@ -39,7 +50,39 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <vector>
+
+#if defined(__linux__)
+#include <atomic>
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+
+// (f) Fix 231b: the console's sandbox refuses lstat to a process at UID 1 (fixes 46, 50, 60,
+// 109). While `refuse_lstat` is set, this check's own lstat (and lstat64, which a C++ library
+// may call instead) refuses every path with "/no-lstat/" in it with EPERM. Everything else goes
+// to the C library's fstatat, which is what its lstat does. A definition in the executable
+// takes the place of the C library's for the C++ library too.
+namespace {
+std::atomic<bool> refuse_lstat{false};
+std::atomic<int> refused_lstats{0};
+bool RefuseLstat(const char* path) {
+  if (!refuse_lstat.load() || !path || !std::strstr(path, "/no-lstat/")) return false;
+  ++refused_lstats;
+  errno = EPERM;
+  return true;
+}
+}  // namespace
+extern "C" int lstat(const char* path, struct stat* info) noexcept {
+  if (RefuseLstat(path)) return -1;
+  return fstatat(AT_FDCWD, path, info, AT_SYMLINK_NOFOLLOW);
+}
+extern "C" int lstat64(const char* path, struct stat64* info) noexcept {
+  if (RefuseLstat(path)) return -1;
+  return fstatat64(AT_FDCWD, path, info, AT_SYMLINK_NOFOLLOW);
+}
+#endif
 
 namespace {
 namespace fs = std::filesystem;
@@ -157,6 +200,16 @@ std::string ReadAll(const fs::path& file) {
 void CheckStamps(const fs::path& folder) {
   cc::Stamp stamp, again;
   Expect(!cc::StampOf(folder / "missing.jpg", &stamp), "(b) a missing file has no stamp");
+  std::error_code refused = std::make_error_code(std::errc::permission_denied);
+  Expect(!cc::StampOf(folder / "missing.jpg", &stamp, &refused) && !refused,
+         "(b) a missing file is no refusal (fix 231b)");
+  WriteFile(folder / "plain", "x");
+  refused = std::make_error_code(std::errc::permission_denied);
+  Expect(!cc::StampOf(folder / "plain" / "x.jpg", &stamp, &refused) && !refused,
+         "(b) a path through a file (ENOTDIR) is no refusal (fix 231b)");
+  refused = std::make_error_code(std::errc::permission_denied);
+  Expect(!cc::StampOf(folder / "no-folder" / "x.jpg", &stamp, &refused) && !refused,
+         "(b) a path through a missing folder is no refusal (fix 231b)");
   WriteFile(folder / "empty.jpg", "");
   Expect(!cc::StampOf(folder / "empty.jpg", &stamp), "(b) an empty file has no stamp");
   fs::create_directories(folder / "dir.jpg");
@@ -181,6 +234,56 @@ void CheckStamps(const fs::path& folder) {
                  cc::StampOfBytes(reinterpret_cast<const uint8_t*>(y.data()), y.size()),
          "(b) a package's picture is stamped by its bytes");
 }
+
+#if defined(__linux__)
+// Fix 231's StampOf as it was before fix 231b (a directory_entry of the path).
+bool StampOfBefore231b(const fs::path& file, cc::Stamp* stamp) {
+  std::error_code ec;
+  const fs::directory_entry entry(file, ec);
+  if (ec) return false;
+  const bool regular = entry.is_regular_file(ec);
+  if (ec || !regular) return false;
+  const uintmax_t size = entry.file_size(ec);
+  if (ec || size == 0) return false;
+  const fs::file_time_type time = entry.last_write_time(ec);
+  if (ec) return false;
+  stamp->size = uint64_t(size);
+  stamp->time = int64_t(time.time_since_epoch().count());
+  return true;
+}
+
+// (f) Fix 231b: a cover's stamp with lstat refused, as at UID 1 on the console.
+void CheckNoLstat(const fs::path& folder) {
+  const fs::path dir = folder / "no-lstat";
+  fs::create_directories(dir);
+  const fs::path file = dir / "454108E2.jpg";
+  WriteFile(file, "a cover");
+  refused_lstats = 0;
+  refuse_lstat = true;
+  // Prove the refusal first: fix 231's way (a directory_entry of the path) must fail under it.
+  std::error_code ec;
+  const fs::directory_entry entry(file, ec);
+  const bool proven = refused_lstats.load() > 0 && ec;
+  cc::Stamp stamp, before;
+  const bool stamped_before = StampOfBefore231b(file, &before);
+  std::error_code refused, missing_refused;
+  const bool stamped = cc::StampOf(file, &stamp, &refused);
+  const bool missing = cc::StampOf(dir / "missing.jpg", &stamp, &missing_refused);
+  refuse_lstat = false;
+  if (!proven) {
+    std::printf("note: this C++ library does not call the check's lstat (%d refused, directory_entry %s); "
+                "(f) skipped, (e) still guards StampOf\n",
+                refused_lstats.load(), ec ? ec.message().c_str() : "ok");
+    return;
+  }
+  std::printf("ok: (f) lstat refused here: fix 231's directory_entry fails (%s)\n", ec.message().c_str());
+  Expect(!stamped_before, "(f) (old) fix 231's StampOf found no stamp with lstat refused: the cover was lost");
+  cc::Stamp plain;
+  Expect(stamped && !refused && cc::StampOf(file, &plain) && plain == stamp && stamp.size == 7,
+         "(f) with lstat refused (UID 1 on the console) a cover file still has its stamp (stat only)");
+  Expect(!missing && !missing_refused, "(f) with lstat refused a missing cover is no refusal");
+}
+#endif
 
 // The launcher's CoverFromFile on real files: the stamp first, a decode only when needed.
 void CheckFiles(const fs::path& folder) {
@@ -337,9 +440,28 @@ void CheckTree() {
   Expect(end != std::string::npos && end > scan.rfind("add(") && Has(scan, "LAUNCHER covers: {} kept from the last scan"),
          "(e) the scan ends the cache after the last game, and logs what it kept, decoded and freed");
   const std::string from_file = Between(launcher, "int Launcher::CoverFromFile(", "\n}\n");
-  Expect(Has(from_file, "cover_cache::StampOf(file, &stamp)") && Has(from_file, "cover_cache_.Get(file.string(), stamp") &&
-             Has(from_file, "ReadFile(file, bytes)") && Has(from_file, "LoadCover(bytes)"),
+  Expect(Has(from_file, "cover_cache::StampOf(file, &stamp, &refused)") &&
+             Has(from_file, "cover_cache_.Get(file.string(), stamp") && Has(from_file, "ReadFile(file, bytes)") &&
+             Has(from_file, "LoadCover(bytes)"),
          "(e) CoverFromFile stamps the file and reads it only to decode");
+  // Fix 231b: a cover stat refused to look at is decoded as before fix 231, outside the cache,
+  // and only a refusal gets there (a missing file still has no cover).
+  const size_t no_stamp = from_file.find("if (!cover_cache::StampOf(file, &stamp, &refused)) {");
+  const size_t fallback = from_file.find("if (!refused || !ReadFile(file, bytes)) return -1;");
+  const size_t cached = from_file.find("cover_cache_.Get(");
+  Expect(no_stamp != std::string::npos && fallback != std::string::npos && cached != std::string::npos &&
+             no_stamp < fallback && fallback < cached && Has(from_file, "cover_unstamped_++") &&
+             Has(from_file, "decoded without the cache"),
+         "(e) CoverFromFile decodes a cover whose stat was refused without the cache, and logs it (fix 231b)");
+  Expect(Has(scan, "cover_unstamped_ = 0;") && Has(scan, "{} freed, {} without a stamp") &&
+             Has(scan, "cover_counts.freed, cover_unstamped_") && Has(header, "size_t cover_unstamped_ = 0;"),
+         "(e) each scan counts its covers without a stamp and logs them in the covers line (fix 231b)");
+  const std::string stamp_of = Between(Read("include/xbox360ps5/cover_cache.hpp"), "inline bool StampOf(", "\n}\n");
+  Expect(!stamp_of.empty() && Has(stamp_of, "fs::status(file, ec)") && Has(stamp_of, "fs::file_size(file, ec)") &&
+             Has(stamp_of, "fs::last_write_time(file, ec)") && !Has(stamp_of, "directory_entry") &&
+             !Has(stamp_of, "symlink_status") && !Has(stamp_of, "lstat"),
+         "(e) StampOf asks stat only (no directory_entry, symlink_status or lstat: the console refuses lstat "
+         "at UID 1; fix 231b)");
   const std::string set_drawer = Between(header, "void SetDrawer(", "\n  }\n");
   Expect(Has(set_drawer, "cover_cache_.Clear();") && Has(set_drawer, "textures_.clear();"),
          "(e) SetDrawer forgets the cache with the textures");
@@ -363,8 +485,12 @@ int main() {
   fs::create_directories(folder / "stamps");
   fs::create_directories(folder / "files");
   fs::create_directories(folder / "shrink");
+  fs::create_directories(folder / "nolstat");
   CheckCache();
   CheckStamps(folder / "stamps");
+#if defined(__linux__)
+  CheckNoLstat(folder / "nolstat");
+#endif
   CheckFiles(folder / "files");
   CheckShrink(folder / "shrink");
   if (fs::exists("src/launcher.cpp")) CheckTree();
