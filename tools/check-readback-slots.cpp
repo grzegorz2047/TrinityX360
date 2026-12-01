@@ -169,7 +169,9 @@ void CheckTree() {
   const std::string h = Read(".deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h");
   assert(!cc.empty() && !h.empty());
   assert(h.find("#include \"xenia/gpu/vulkan/readback_slots.h\"") != std::string::npos);
-  assert(h.find("VkBuffer buffers[readback_slots::kCount]") != std::string::npos);
+  // kCount slots, or fix 233's kMaxCount (a key's slots sized by its passes, resolve_slot_count.h).
+  assert(h.find("VkBuffer buffers[readback_slots::kCount]") != std::string::npos ||
+         h.find("VkBuffer buffers[readback_slots::kMaxCount]") != std::string::npos);
   assert(h.find("current_index") == std::string::npos);
   assert(cc.find("readback_slots::ChooseWrite(") != std::string::npos);
   assert(cc.find("readback_slots::ChooseRead(") != std::string::npos);
