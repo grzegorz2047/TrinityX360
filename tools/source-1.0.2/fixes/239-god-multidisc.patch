@@ -1,0 +1,418 @@
+diff --git a/port/disc_catalog.cpp b/port/disc_catalog.cpp
+index 9db82d5..14ad13e 100644
+--- a/port/disc_catalog.cpp
++++ b/port/disc_catalog.cpp
+@@ -50,7 +50,8 @@ std::string Canonical(const std::string&p,const std::vector<std::string>&roots){
+ std::string Text(const std::string&p,size_t limit){std::ifstream f(NativePath(p),std::ios::binary);Need(bool(f),Error::MissingMedia,"Cannot read playlist");std::string s;std::array<char,4096>b;while(f){f.read(b.data(),b.size());auto n=f.gcount();Need(s.size()+size_t(n)<=limit,Error::MalformedPlaylist,"Playlist exceeds 64 KiB");s.append(b.data(),size_t(n));}Need(f.eof(),Error::MissingMedia,"Playlist read failed");return s;}
+ std::vector<fs::directory_entry> Entries(const std::string&dir,size_t limit){std::error_code ec;fs::directory_iterator it(NativePath(dir),ec),end;Need(!ec,Error::MissingMedia,"Cannot enumerate media directory");std::vector<fs::directory_entry> v;while(it!=end){Need(v.size()<limit,Error::TooManyMembers,"Media directory entry limit exceeded");v.push_back(*it);it.increment(ec);Need(!ec,Error::MissingMedia,"Media enumeration failed");}std::sort(v.begin(),v.end(),[](const auto&a,const auto&b){return PathText(a.path())<PathText(b.path());});return v;}
+ std::string MountInput(const std::string&path,const std::vector<std::string>&roots,const Options&o){auto p=Canonical(path,roots);std::error_code ec;bool directory=fs::is_directory(NativePath(p),ec);Need(!ec,Error::MissingMedia,"Cannot inspect media");if(directory){std::vector<std::string> matches;for(auto&e:Entries(p,o.max_directory_entries))if(Lower(PathText(e.path().filename()))=="default.xex")matches.push_back(PathText(e.path()));Need(matches.size()==1, matches.empty()?Error::MissingMedia:Error::AmbiguousDisc,"Directory needs one unambiguous default.xex");p=Canonical(matches[0],roots);}
+- Need(fs::is_regular_file(NativePath(p),ec)&&!ec,Error::MissingMedia,"Media must be a regular file");auto ext=Extension(p);Need(ext==".xex"||ext==".iso"||ext==".zar",Error::UnsupportedMedia,"Supported mount inputs: XEX, ISO, ZAR or extracted directory");return p;
++ Need(fs::is_regular_file(NativePath(p),ec)&&!ec,Error::MissingMedia,"Media must be a regular file");auto ext=Extension(p);// Fix 239: or a GOD/STFS package's header file (no extension as a rule), mounted as a package.
++ Need(ext==".xex"||ext==".iso"||ext==".zar"||IsPackageFile(p),Error::UnsupportedMedia,"Supported mount inputs: XEX, ISO, ZAR, GOD/STFS package or extracted directory");return p;
+ }
+ struct Hint {unsigned number=0;std::string family;};
+ bool Sep(char c){return c==' '||c=='_'||c=='-'||c=='.';}
+@@ -69,7 +70,21 @@ uint32_t BE(const uint8_t*p){return uint32_t(p[0])<<24|uint32_t(p[1])<<16|uint32
+ bool Valid(const ExecutionInfo&i){return i.title_id!=0 && i.disc_number>=1 && i.disc_count>=1 && i.disc_number<=i.disc_count;}
+ bool Family(const ExecutionInfo&a,const ExecutionInfo&b){return a.title_id==b.title_id && a.disc_count==b.disc_count && a.version==b.version && a.base_version==b.base_version && a.savegame_id==b.savegame_id && a.platform==b.platform && a.executable_table==b.executable_table;}
+ bool Same(const ExecutionInfo&a,const ExecutionInfo&b){return Family(a,b)&&a.disc_number==b.disc_number&&a.media_id==b.media_id;}
+-MetadataResult ProbeInput(const std::string&p,const Probe&probe){return Extension(p)==".xex"?ReadXexExecutionInfo(p):probe?probe(p):MetadataResult{{},"Image metadata requires the read-only VFS probe callback"};}
++// Fix 239: a package header file given as a mount input (not an .xex, .iso or .zar), and what its
++// header says: the content type and title ID always, the execution info when it is valid.
++bool PackageInput(const std::string&p){auto e=Extension(p);return e!=".xex"&&e!=".iso"&&e!=".zar"&&IsPackageFile(p);}
++struct PackageHead {bool package=false;uint32_t content_type=0,title_id=0;std::optional<ExecutionInfo> info;};
++PackageHead ReadPackageHead(const std::string&p){
++ PackageHead head;
++ std::ifstream f(NativePath(p),std::ios::binary);
++ std::array<uint8_t,0x36C> b{};
++ if(!f||!f.read(reinterpret_cast<char*>(b.data()),b.size()))return head;
++ if(memcmp(b.data(),"LIVE",4)&&memcmp(b.data(),"PIRS",4)&&memcmp(b.data(),"CON ",4))return head;
++ head.package=true;head.content_type=BE(b.data()+0x344);head.title_id=BE(b.data()+0x360);
++ head.info=ParsePackageExecutionInfo(b.data(),b.size()).info;
++ return head;
++}
++MetadataResult ProbeInput(const std::string&p,const Probe&probe){if(Extension(p)==".xex")return ReadXexExecutionInfo(p);if(PackageInput(p))return ReadPackageExecutionInfo(p);/* fix 239 */return probe?probe(p):MetadataResult{{},"Image metadata requires the read-only VFS probe callback"};}
+ }
+ 
+ unsigned DiscNumberFromName(const std::string& name) { return DiscHint(name).number; }
+@@ -80,6 +95,29 @@ MetadataResult ParseXexExecutionInfo(const uint8_t*b,size_t bytes){auto bad=[](c
+  ExecutionInfo info{BE(p),BE(p+4),BE(p+8),BE(p+12),BE(p+20),p[16],p[17],p[18],p[19]};if(!Valid(info))return bad("XEX title/disc number/count invalid");return {info,{}};
+ }
+ MetadataResult ReadXexExecutionInfo(const std::string&p){std::ifstream f(NativePath(p),std::ios::binary);if(!f)return {{},"Cannot read default.xex header"};std::array<uint8_t,24> fixed{};if(!f.read(reinterpret_cast<char*>(fixed.data()),fixed.size()))return {{},"Truncated default.xex"};uint32_t size=BE(fixed.data()+8);if(memcmp(fixed.data(),"XEX2",4)||size<24||size>2u<<20)return {{},"Unsupported/oversized XEX2 header"};std::vector<uint8_t>b(size);memcpy(b.data(),fixed.data(),24);if(!f.read(reinterpret_cast<char*>(b.data()+24),size-24))return {{},"Truncated XEX2 optional headers"};return ParseXexExecutionInfo(b.data(),b.size());}
++// Fix 239.
++MetadataResult ParsePackageExecutionInfo(const uint8_t*b,size_t bytes){
++ if(!b||bytes<0x36C)return {{},"Package header truncated"};
++ if(memcmp(b,"LIVE",4)&&memcmp(b,"PIRS",4)&&memcmp(b,"CON ",4))return {{},"Not an STFS/SVOD package header"};
++ const auto*p=b+0x354;  // XContentMetadata's execution info, laid out as the XEX's
++ ExecutionInfo info{BE(p),BE(p+4),BE(p+8),BE(p+12),BE(p+20),p[16],p[17],p[18],p[19]};
++ if(!Valid(info))return {{},"Package title/disc number/count invalid"};
++ return {info,{}};
++}
++MetadataResult ReadPackageExecutionInfo(const std::string&p){
++ std::ifstream f(NativePath(p),std::ios::binary);if(!f)return {{},"Cannot read package header"};
++ std::array<uint8_t,0x36C> b{};
++ if(!f.read(reinterpret_cast<char*>(b.data()),b.size()))return {{},"Truncated package header"};
++ return ParsePackageExecutionInfo(b.data(),b.size());
++}
++bool IsPackageFile(const std::string&p){
++ std::error_code ec;
++ if(!fs::is_regular_file(NativePath(p),ec)||ec)return false;
++ std::ifstream f(NativePath(p),std::ios::binary);
++ std::array<char,4> magic{};
++ if(!f||!f.read(magic.data(),magic.size()))return false;
++ return !memcmp(magic.data(),"LIVE",4)||!memcmp(magic.data(),"PIRS",4)||!memcmp(magic.data(),"CON ",4);
++}
+ std::string NormalizePath(const std::string&base,const std::string&entry,const std::vector<std::string>&roots){Need(!entry.empty(),Error::InvalidPath,"Empty media entry");std::string p=entry;std::replace(p.begin(),p.end(),'\\','/');Need(p.find('\0')==p.npos,Error::InvalidPath,"NUL in media path");auto absolute=(p[0]=='/'||Drive(p))?p:Lexical(base)+"/"+p;auto result=Lexical(absolute);Allowed(result,roots);return result;}
+ std::vector<std::string> ParseM3u(const std::string&input,const std::string&playlist,const Options&o){Need(input.size()<=65536,Error::MalformedPlaylist,"Playlist exceeds 64 KiB");Need(o.max_members>=1&&o.max_members<=255,Error::TooManyMembers,"Invalid member limit");auto pp=Lexical(playlist),dir=Parent(pp);auto roots=o.media_roots.empty()?std::vector<std::string>{dir}:o.media_roots;std::string text=input;if(text.compare(0,3,"\xef\xbb\xbf")==0)text.erase(0,3);Need(Utf8(text)&&text.find('\0')==text.npos,Error::MalformedPlaylist,"Playlist must be UTF8 without NUL");std::vector<std::string> paths;std::set<std::string> seen;size_t at=0;
+  while(at<text.size()){size_t end=text.find('\n',at);if(end==text.npos)end=text.size();auto line=Trim(text.substr(at,end-at));Need(line.size()<=4096,Error::MalformedPlaylist,"Playlist line too long");at=end+1;if(line.empty())continue;if(line[0]=='#'){Need(line.compare(0,7,"#EXT-X-")!=0,Error::MalformedPlaylist,"HLS playlists are not Xbox media sets");continue;}
+@@ -160,8 +198,33 @@ std::vector<std::filesystem::path> CandidatesForDisc(
+         auto path=MountInput(p,roots,options);
+         unsigned hint=DiscHint(Name(path)).number;
+         if(!hint && Lower(Name(path))=="default.xex")hint=DiscHint(Name(Parent(path))).number;
++        if(!hint && PackageInput(path)){  // fix 239: a package's disc number is in its header
++          const auto header=ReadPackageExecutionInfo(path);
++          if(header.info)hint=header.info->disc_number;
++        }
+         inputs.push_back({path,hint});
+       }
++    }else if(PackageInput(launched)){
++      // Fix 239: a GOD game's discs are package header files in one folder (<title ID>/00007000,
++      // each named by a hash, its data in "<name>.data"): the headers with the launched one's title
++      // ID and content type; with disc info in both, the same save game ID and disc count too.
++      // SwapMultiDisc mounts each one and checks its default.xex, as for the images.
++      const auto head=ReadPackageHead(launched);
++      Need(head.package,Error::UnsupportedMedia,"Launched package header unreadable");
++      for(const auto&e:Entries(Canonical(initial_dir,roots),options.max_directory_entries)){
++        auto path=PathText(e.path());
++        bool directory=e.is_directory(ec);Need(!ec,Error::MissingMedia,"Cannot inspect sibling");
++        if(directory||!PackageInput(path))continue;  // the ".data" folders, other files
++        const auto other=ReadPackageHead(path);
++        if(!other.package||other.title_id!=head.title_id||other.content_type!=head.content_type)continue;
++        unsigned number=0;
++        if(head.info&&other.info){
++          if(other.info->savegame_id!=head.info->savegame_id||other.info->disc_count!=head.info->disc_count)continue;
++          number=other.info->disc_number;
++        }
++        Need(inputs.size()<16,Error::TooManyMembers,"Disc set exceeds 16 candidates");
++        inputs.push_back({MountInput(path,roots,options),number});
++      }
+     }else{
+       for(const auto&e:Entries(family_dir,options.max_directory_entries)){
+         auto path=PathText(e.path());auto hint=DiscHint(PathText(e.path().filename()));
+@@ -204,6 +267,20 @@ std::vector<std::filesystem::path> CandidatesForDisc(
+    catch(const std::exception&){error="Filesystem failure; structural disc candidates refused";}
+   return {};
+ }
++// Fix 239.
++std::optional<std::string> MovedLinkTarget(std::string_view target,std::string_view old_mount,std::string_view new_mount) {
++  const auto lower=[](char c){return c>='A'&&c<='Z'?char(c-'A'+'a'):c;};
++  const auto separator=[](char c){return c=='\\'||c=='/';};
++  if(old_mount.empty()||new_mount.empty()||target.size()<old_mount.size())return std::nullopt;
++  for(size_t i=0;i<old_mount.size();++i)if(lower(target[i])!=lower(old_mount[i]))return std::nullopt;
++  auto rest=target.substr(old_mount.size());
++  if(!separator(old_mount.back())&&!rest.empty()&&!separator(rest.front()))return std::nullopt;
++  std::string moved(new_mount);
++  if(!rest.empty()&&separator(rest.front())&&separator(moved.back()))rest.remove_prefix(1);
++  else if(!rest.empty()&&!separator(rest.front())&&!separator(moved.back()))moved.push_back('\\');
++  moved.append(rest);
++  return moved;
++}
+ // Fix 52.
+ unsigned DiscOfImage(const std::filesystem::path& image) {
+   using namespace ps5x360_disc;
+diff --git a/port/disc_catalog.hpp b/port/disc_catalog.hpp
+index 7d36dad..08f6d9e 100644
+--- a/port/disc_catalog.hpp
++++ b/port/disc_catalog.hpp
+@@ -6,6 +6,7 @@
+ #include <filesystem>
+ #include <optional>
+ #include <string>
++#include <string_view>  // fix 239
+ #include <vector>
+ 
+ namespace ps5x360_disc {
+@@ -22,6 +23,13 @@ struct MetadataResult {
+ // Reads only the clear XEX2 optional-header area, never executes/decrypts an image.
+ MetadataResult ParseXexExecutionInfo(const uint8_t* prefix, size_t bytes);
+ MetadataResult ReadXexExecutionInfo(const std::string& default_xex);
++// Fix 239: an STFS/SVOD package's header file ("LIVE", "PIRS" or "CON " at 0; a Games on Demand
++// disc is one) has the same execution info as its XEX in the clear content metadata at 0x354:
++// title ID, disc number and count, save game ID. Iso2God copies them from the disc's XEX.
++MetadataResult ParsePackageExecutionInfo(const uint8_t* header, size_t bytes);
++MetadataResult ReadPackageExecutionInfo(const std::string& package);
++// A regular file that starts like an STFS/SVOD package header.
++bool IsPackageFile(const std::string& path);
+ // A mounted image adapter reads its default.xex header and calls the same parser.
+ // It must not remount the ACTIVE guest device as a side effect of this callback.
+ using Probe = std::function<MetadataResult(const std::string& mount_input)>;
+@@ -77,8 +85,18 @@ namespace xbox360ps5::multidisc {
+ // Structural only: the runtime must read/validate each candidate's XEX before swapping.
+ // At most 16 paths, normalized/canonical and associated with the exact launched medium.
+ // Explicit discs.m3u takes precedence; malformed/ambiguous explicit sets fail closed.
++// Fix 239: from a GOD package's header file, the set is the package header files in its folder
++// (<title ID>/00007000, named by a hash) with its title ID and content type; when both headers
++// have disc info, also its save game ID and disc count, in the order of their disc numbers.
+ std::vector<std::filesystem::path> CandidatesForDisc(
+     const std::filesystem::path& launched, uint32_t requested, std::string& error);
++// Fix 239: where a game link (GAME:, D:) points once the disc swap mounted a GOD disc at a device of
++// its own, `new_mount` (\Device\Content\N\): `target`'s place under `new_mount` when `target` is on
++// the old disc's device `old_mount` (device names without case; a path boundary after it, so
++// "\Device\Content\1\" is not "\Device\Content\10\" and "\Device\Cdrom0" not "\Device\Cdrom01"),
++// else none: that link is not the disc's and stays.
++std::optional<std::string> MovedLinkTarget(std::string_view target, std::string_view old_mount,
++                                           std::string_view new_mount);
+ // Fix 52: the library's name of one disc of a set. The disc number a library entry's image (an
+ // .iso, or the folder of an extracted disc) has in its name ("... (Disc 2).iso"), 0 for none;
+ // and the name with " (Disc N)" appended unless it already names that disc, so two discs of a
+@@ -91,6 +109,8 @@ std::string LibraryName(const std::string& name, unsigned disc);
+ // ("" when none). The XEX execution info (title ID, disc number and count, save game ID) is read
+ // through `probe` only for a disc whose name has a disc number or whose title ID another disc of
+ // the same folder has: a single-disc game is never opened for this.
++// Fix 239: a GOD package is one disc too (family: its header file's folder, name: the header
++// file's name); the probe reads its execution info from the package header.
+ struct LibraryDisc {
+   std::string family, name, title_id;
+ };
+diff --git a/port/library_groups.hpp b/port/library_groups.hpp
+index b57ef74..314847b 100644
+--- a/port/library_groups.hpp
++++ b/port/library_groups.hpp
+@@ -27,6 +27,7 @@
+ #include <map>
+ #include <set>
+ #include <string>
++#include <tuple>  // fix 239
+ #include <vector>
+ 
+ namespace xbox360ps5::library_groups {
+@@ -420,26 +421,46 @@ struct CopyInfo {
+   uint64_t bytes = 0;
+   std::string path;
+   bool copyable = false;
++  // Fix 239: the disc number of a game of several discs (a GOD package's header, an image's name),
++  // 0 for none. Two discs of one game are no copies, also when their files have one size.
++  unsigned disc = 0;
+ };
+ // For each entry, the entry it is shown as: itself, or the copy of the same game (same title ID
+ // and the same size, so the same image or package) on the better drive (DriveRank; of one rank the
+ // first found). Entries that differ in title ID or size stay apart.
++// Fix 239: or in disc number. And copies are in different folders: a title ID, size and disc that
++// two entries of one folder share is no copy at all, so none of its entries merges (the discs of a
++// GOD game are header files of one size, 0xB000, in one <title ID>/00007000 folder, also when
++// their headers say no disc number).
+ inline std::vector<size_t> MergeCopies(const std::vector<CopyInfo>& entries) {
++  using Key = std::tuple<std::string, uint64_t, unsigned>;
++  const auto folder_of = [](const std::string& path) {
++    const std::string p = Slashes(path);
++    const size_t slash = p.rfind('/');
++    return slash == std::string::npos ? std::string() : p.substr(0, slash);
++  };
++  const auto mergeable = [](const CopyInfo& e) {
++    return e.copyable && !e.title_id.empty() && e.title_id != "00000000" && e.bytes;
++  };
+   std::vector<size_t> into(entries.size());
+-  std::map<std::pair<std::string, uint64_t>, size_t> best;
++  std::map<Key, size_t> best;
++  std::map<Key, std::set<std::string>> folders;
++  std::set<Key> same_folder;
+   for (size_t n = 0; n < entries.size(); ++n) {
+     into[n] = n;
+     const auto& e = entries[n];
+-    if (!e.copyable || e.title_id.empty() || e.title_id == "00000000" || !e.bytes) continue;
+-    const auto key = std::make_pair(LowerAscii(e.title_id), e.bytes);
++    if (!mergeable(e)) continue;
++    const Key key{LowerAscii(e.title_id), e.bytes, e.disc};
++    if (!folders[key].insert(folder_of(e.path)).second) same_folder.insert(key);
+     const auto at = best.find(key);
+     if (at == best.end()) best.emplace(key, n);
+     else if (DriveRank(e.path) < DriveRank(entries[at->second].path)) at->second = n;
+   }
+   for (size_t n = 0; n < entries.size(); ++n) {
+     const auto& e = entries[n];
+-    if (!e.copyable || e.title_id.empty() || e.title_id == "00000000" || !e.bytes) continue;
+-    into[n] = best.at(std::make_pair(LowerAscii(e.title_id), e.bytes));
++    if (!mergeable(e)) continue;
++    const Key key{LowerAscii(e.title_id), e.bytes, e.disc};
++    if (!same_folder.count(key)) into[n] = best.at(key);
+   }
+   return into;
+ }
+diff --git a/port/multi_disc.cpp b/port/multi_disc.cpp
+index 26d8656..3643852 100644
+--- a/port/multi_disc.cpp
++++ b/port/multi_disc.cpp
+@@ -10,7 +10,10 @@
+ #include "xenia/kernel/xam/xam_module.h"  // fix 51: the restart mounts the disc in the drive
+ #include "xenia/vfs/virtual_file_system.h"
+ #include "xenia/vfs/file.h"
++#include "xenia/kernel/xam/content_manager.h"  // fix 239: a GOD disc is a package
+ #include <mutex>
++#include <utility>
++#include <vector>
+ namespace xbox360ps5 {
+ using xe::X_STATUS; using xe::X_RESULT;
+ namespace {
+@@ -28,6 +31,46 @@ bool ReadDiscIdentity(xe::vfs::Device& device, multidisc::ExecutionInfo& info) {
+   return file.value->ReadSync(std::span<uint8_t>(dest,count),size_t(offset),&got)==X_STATUS_SUCCESS && got==count;
+  }, info);
+ }
++// Fix 239: a GOD disc (a package header file) mounts as a device of its own, named
++// \Device\Content\N\ by the content manager, which keeps the package (the device reads its
++// layout from it), never at the mount path of the disc in the drive that ReplaceDeviceRetainingOld replaces. A
++// package that is not taken is closed again; the one taken gets the game's links (GAME:, D:).
++// `package` is the package's device path, known before its device is made, so a package whose
++// device cannot be made (its ".data" folder missing) is closed too. Images and XEX discs: "".
++std::unique_ptr<xe::vfs::Device> OpenCandidate(xe::kernel::KernelState* state,const std::filesystem::path& path,const std::string& mount,std::string& package) {
++ package.clear();
++ if(!ps5x360_disc::IsPackageFile(xe::path_to_utf8(path))) return state->emulator()->CreateVfsDevice(path,mount);
++ auto* content=state->content_manager();
++ auto opened=content->OpenPackage(path);
++ if(!opened) return nullptr;
++ package=std::string(opened->GetDevicePath());
++ return content->MountPackageUnregistered(mount,std::move(opened));
++}
++void CloseCandidate(xe::kernel::KernelState* state,std::unique_ptr<xe::vfs::Device>& device,std::string& package) {
++ device.reset();  // before its package: the device reads the package's layout
++ if(!package.empty()) state->content_manager()->CloseContentByDeviceName(package);
++ package.clear();
++}
++// The links that point into the old disc's device are moved to the new one, under the global
++// lock, so no guest thread resolves a path between the two; the old device stays registered and
++// the files the game still has open on it keep working (like ReplaceDeviceRetainingOld's).
++bool MovePackageLinks(xe::vfs::VirtualFileSystem* fs,const std::string& old_mount,std::unique_ptr<xe::vfs::Device>& device) {
++ const std::string mount(device->mount_path());
++ auto global=xe::global_critical_region::AcquireDirect();
++ std::vector<std::pair<std::string,std::string>> moved;
++ for(const char* name:{"GAME:","D:"}) {
++  std::string target;
++  if(!fs->FindSymbolicLink(name,target)) continue;
++  if(auto to=multidisc::MovedLinkTarget(target,old_mount,mount)) moved.push_back({name,*to});
++ }
++ if(moved.empty()) return false;
++ fs->RegisterDevice(std::move(device));
++ for(const auto& [name,target]:moved) {
++  fs->UnregisterSymbolicLink(name);
++  fs->RegisterSymbolicLink(name,target);
++ }
++ return true;
++}
+ }
+ void SetMultiDiscSource(const std::filesystem::path& path) {
+  std::lock_guard lock(source_mutex); source=path;
+@@ -47,21 +90,39 @@ uint32_t SwapMultiDisc(xe::kernel::KernelState* state,uint32_t requested) {
+  if(!root) return X_ERROR_FILE_NOT_FOUND;
+  const std::string mount(root->device()->mount_path());
+  std::unique_ptr<xe::vfs::Device> accepted;
++ std::string accepted_package;  // fix 239: a GOD disc's device path (OpenCandidate)
+  std::filesystem::path accepted_path;
+  multidisc::ExecutionInfo identity{};
+  for(const auto& path:paths) {
+-  auto device=state->emulator()->CreateVfsDevice(path,mount);
+-  if(!device || !device->Initialize()) continue;
++  std::string package;  // fix 239
++  auto device=OpenCandidate(state,path,mount,package);
++  if(!device || !device->Initialize()) {CloseCandidate(state,device,package);continue;}  // fix 239
+   multidisc::ExecutionInfo found;
+   if(!ReadDiscIdentity(*device,found) || found.title_id!=uint32_t(current->title_id) ||
+-     found.disc!=requested || found.count!=current->disc_count || found.savegame_id!=uint32_t(current->savegame_id)) continue;
+-  if(accepted) {XELOGE("Disc swap: ambiguous matching discs for title {:08X}, disc {}",uint32_t(current->title_id),requested);return X_ERROR_INVALID_PARAMETER;}
+-  accepted=std::move(device);accepted_path=path;identity=found;
++     found.disc!=requested || found.count!=current->disc_count || found.savegame_id!=uint32_t(current->savegame_id)) {
++   CloseCandidate(state,device,package);  // fix 239
++   continue;
++  }
++  if(accepted) {
++   XELOGE("Disc swap: ambiguous matching discs for title {:08X}, disc {}",uint32_t(current->title_id),requested);
++   CloseCandidate(state,device,package);CloseCandidate(state,accepted,accepted_package);  // fix 239
++   return X_ERROR_INVALID_PARAMETER;
++  }
++  accepted=std::move(device);accepted_package=package;accepted_path=path;identity=found;
+  }
+  if(!accepted) {XELOGE("Disc swap: no validated disc {} of {} for title {:08X}: {}",requested,current->disc_count,uint32_t(current->title_id),error);return X_ERROR_FILE_NOT_FOUND;}
+  // All aliases keep pointing at the same mount. Replacement is atomic under
+  // the VFS lock; outstanding old file handles retain their original device.
+- if(!fs->ReplaceDeviceRetainingOld(std::move(accepted))) {
++ if(!accepted_package.empty()) {
++  // Fix 239: a GOD disc; its device has a mount path of its own (see MovePackageLinks).
++  const std::string package_mount(accepted->mount_path());
++  if(!MovePackageLinks(fs,mount,accepted)) {
++   XELOGE("Disc swap: no game link points into {}; original disc remains mounted",mount);
++   CloseCandidate(state,accepted,accepted_package);
++   return X_ERROR_INVALID_PARAMETER;
++  }
++  XELOGW("Disc swap: package disc mounted at {}, the game's links moved from {}",package_mount,mount);
++ } else if(!fs->ReplaceDeviceRetainingOld(std::move(accepted))) {
+   XELOGE("Disc swap: replacement refused; original disc remains mounted");
+   return X_ERROR_INVALID_PARAMETER;
+  }
+diff --git a/src/launcher.cpp b/src/launcher.cpp
+index 3b09e5a..c40e771 100644
+--- a/src/launcher.cpp
++++ b/src/launcher.cpp
+@@ -540,7 +540,8 @@ std::string Utf16BE(const uint8_t* data, size_t characters) {
+ uint32_t BE32(const uint8_t* p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; }
+ // An STFS/SVOD package (Games on Demand, XBLA, installed disc): its header
+ // carries the display name, the title id and a thumbnail.
+-struct Package { std::string name, title_id; std::vector<uint8_t> thumbnail; bool game = false; };
++// Fix 239: and the disc number and count (Games on Demand: one package per disc of a game).
++struct Package { std::string name, title_id; std::vector<uint8_t> thumbnail; bool game = false; unsigned disc = 0, discs = 0; };
+ bool ReadPackage(const fs::path& path, Package& package) {
+   std::FILE* file = std::fopen(path.c_str(), "rb");
+   if (!file) return false;
+@@ -560,6 +561,10 @@ bool ReadPackage(const fs::path& path, Package& package) {
+   char id[12];
+   std::snprintf(id, sizeof(id), "%08X", BE32(&header[0x360]));
+   package.title_id = id;
++  if (const auto info = ps5x360_disc::ParsePackageExecutionInfo(header.data(), got).info) {  // fix 239
++    package.disc = info->disc_number;
++    package.discs = info->disc_count;
++  }
+   const uint32_t thumbnail = BE32(&header[0x1712]), title_thumbnail = BE32(&header[0x1716]);
+   if (title_thumbnail && title_thumbnail <= 0x4000 && got >= 0x571A + title_thumbnail)
+     package.thumbnail.assign(&header[0x571A], &header[0x571A] + title_thumbnail);
+@@ -1438,7 +1443,9 @@ void Launcher::Scan() {
+       // Fix 52: one disc of a set ("Battlefield 3 ... (Disc 1).iso") keeps its number in the
+       // name, also once the first launch has named it after the game ("Battlefield 3"): the
+       // two discs looked alike, and the long names were cut before "(Disc N)".
++      const unsigned header_disc = game.kind == "GOD/STFS" ? game.disc : 0;  // fix 239: a GOD disc's, from its header
+       game.disc = multidisc::DiscOfImage(game.kind == "XEX" ? game.path.parent_path() : game.path);
++      if (!game.disc) game.disc = header_disc;
+       game.name = multidisc::LibraryName(game.name, game.disc);
+     }
+     // Cover: a picture the user put beside the game, a downloaded one, the
+@@ -1520,6 +1527,7 @@ void Launcher::Scan() {
+         if (!ReadPackage(path, package) || !package.game) continue;
+         GameEntry game{package.name.empty() ? path.filename().string() : package.name, path, "GOD/STFS", directory.string()};
+         game.title_id = package.title_id;
++        if (package.discs >= 2) game.disc = package.disc;  // fix 239: one disc of a game of several
+         game_bytes[path.string()] = entry.file_size(error);  // fix 112f
+         add(std::move(game), package.thumbnail);
+       }
+@@ -1576,11 +1584,16 @@ void Launcher::Scan() {
+       else if (game.kind == "XEX")  // an extracted disc: the folder above its own holds the set
+         found[n] = {game.path.parent_path().parent_path().string(), game.path.parent_path().filename().string(),
+                     game.title_id};
++      else if (game.kind == "GOD/STFS")  // fix 239: a GOD disc, a header file in <title ID>/00007000
++        found[n] = {game.path.parent_path().string(), game.path.filename().string(), game.title_id};
+     }
+     std::map<size_t, ps5x360_disc::ExecutionInfo> infos;
+     const auto sets = multidisc::GroupLibraryDiscs(found, [&](size_t n) -> std::optional<ps5x360_disc::ExecutionInfo> {
+-      const auto header = ReadGameXexHeader(games_[n].path);
+-      const auto parsed = ps5x360_disc::ParseXexExecutionInfo(header.data(), header.size());
++      // Fix 239: a GOD package's header has the execution info of its XEX (no XEX is read).
++      const bool package = games_[n].kind == "GOD/STFS";
++      const auto header = package ? std::vector<uint8_t>() : ReadGameXexHeader(games_[n].path);
++      const auto parsed = package ? ps5x360_disc::ReadPackageExecutionInfo(games_[n].path.string())
++                                  : ps5x360_disc::ParseXexExecutionInfo(header.data(), header.size());
+       if (parsed.info) infos[n] = *parsed.info;
+       std::string& seen = disc_headers[games_[n].path.string()];  // fix 159
+       if (parsed.info) {
+@@ -1638,6 +1651,7 @@ void Launcher::Scan() {
+       infos[n] = {game.title_id, bytes == game_bytes.end() ? 0 : bytes->second, game.path.string(),
+                   game.discs.empty() && (game.kind == "ISO" || game.kind == "GOD/STFS") &&
+                       game.folder != (kStorage / "disc").string()};
++      infos[n].disc = game.disc;  // fix 239: two discs of a game are no copies
+     }
+     const auto into = library_groups::MergeCopies(infos);
+     std::vector<GameEntry> kept;
