@@ -12,6 +12,23 @@ tree: title paths as they are (`src/`, `include/`, `platform/`, `port/`), core p
 the title files it changes. Some drop files have CRLF line endings; the patches keep them byte
 for byte (`.gitattributes`: `-text`).
 
+**Rule: shader and pipeline cache versions.** A player's Vulkan pipeline cache (`.xpso`) is
+dropped and rebuilt only when its stored version changes, and that version is
+`std::max(PipelineDescription::kVersion, SpirvShaderTranslator::Modification::kVersion)`
+(`.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc:3572-3574`). In our core,
+`PipelineDescription::kVersion` is the date `0x20260920` (`vulkan_pipeline_cache.h:308`) and
+`Modification::kVersion` is the counter `19` (`spirv_shader_translator.h:38`), so the stored
+version is always `0x20260920`: **bumping `Modification::kVersion` as a counter (19 -> 20)
+invalidates nothing**. A fix that changes the bit layout of `SpirvShaderTranslator::Modification`
+or of `PipelineDescription` must set `Modification::kVersion` to a date `0x2026MMDD` greater than
+`0x20260920` (the day of the fix), or raise `PipelineDescription::kVersion` to such a date.
+A fix that does not change either layout must not touch them: a new version makes every
+player's game rebuild its whole pipeline cache once (stutter on each game's next start) for no
+gain. Upstream xenia-canary `cfd00b498a` moved `Modification::kVersion` to a date
+(`0x20261130`) for this reason; we do not take that change without a layout change of our own.
+The stored pipelines are translated again from the stored ucode at each load, so a change of
+the translator's output that keeps both layouts (a new system constant, say) needs no new version.
+
 | Patch | Group |
 |---|---|
 | `01-jit-reserved-barriers` | 1: no `mfence` around `ldarx`/`lwarx`/`stdcx.`/`stwcx.`, word-sized `stwcx.` |
