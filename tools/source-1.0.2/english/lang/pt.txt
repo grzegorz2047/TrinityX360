@@ -459,6 +459,7 @@ Package\scopy\sfailed. = Falha\sao\scopiar\so\spacote.
 Patches = Patches
 Per\sgame = Por\sjogo
 Performance = Desempenho
+Phone\sas\sKinect\s(optional\sKinect) = Telemóvel\scomo\sKinect\s(Kinect\sopcional)
 Phone\sor\scomputer:\s = Telemóvel\sou\scomputador:\s
 Phone:\s = Telemóvel:\s
 Picture\sand\ssmoothness = Imagem\se\sfluidez
@@ -639,6 +640,7 @@ The\skind\sof\sdisplay\sthe\semulated\sconsole\sreports\sto\sthe\sgame.\sSome\sg
 The\sname\smust\sstart\swith\sa\sletter. = O\snome\scomeça\scom\suma\sletra.
 The\snext\sgame\syou\sstart\srecords\smore\sdetails.\sAfterwards\sa\sscreen\slists\sthe\sfiles\sto\sattach\sto\syour\sbug\sreport. = O\spróximo\sjogo\sque\siniciar\sregista\smais\sdetalhes.\sDepois,\sum\secrã\smostra\sos\sficheiros\sa\sanexar\sao\sseu\srelatório\sde\serro.
 The\spackage\sfile\sis\sdeleted\sfrom\sthis\sdrive.\sThis\scan't\sbe\sundone. = O\sficheiro\sdo\spacote\sé\sapagado\sdesta\sunidade.\sNão\sé\spossível\sanular.
+The\sphone\sserves\sas\sthe\sKinect\sin\sthis\sgame,\swhere\sKinect\sis\soptional.\sIt\sneeds\sCamera\smotion\s(research)\son.\sSome\sgames\smay\shang\swith\sit:\sthen\sturn\sit\soff. = O\stelemóvel\sserve\sde\sKinect\sneste\sjogo,\sem\sque\so\sKinect\sé\sopcional.\sRequer\sMovimento\spor\scâmara\s(pesquisa)\sativado.\sAlguns\sjogos\spodem\sbloquear\scom\sisto:\snesse\scaso,\sdesative.
 The\srate\sasked\sof\sthe\sPS5\svideo\soutput.\sUp\sto\s120\sHz\slets\s3x\sand\s4x\sshow\sone\sframe\sper\srefresh\son\sa\s120\sHz\sdisplay,\sand\sa\s60\sFPS\sgame\sbe\sshown\sat\s120.\sIt\sonly\sworks\sif\sthis\sinstallation\sdeclares\s120\sHz\s(param.json)\sand\sthe\sdisplay\saccepts\sit;\sotherwise\sthe\soutput\sstays\sat\s60\sHz\sby\sitself. = A\staxa\spedida\sà\ssaída\sde\svídeo\sda\sPS5.\sAté\s120\sHz\spermite\sque\s3x\se\s4x\smostrem\sum\sfotograma\spor\satualização\snum\secrã\sde\s120\sHz,\se\sque\sum\sjogo\sa\s60\sFPS\sseja\sapresentado\sa\s120.\sSó\sfunciona\sse\sesta\sinstalação\sdeclarar\s120\sHz\s(param.json)\se\so\secrã\saceitar;\scaso\scontrário,\sa\ssaída\spermanece\sautomaticamente\sa\s60\sHz.
 The\sresolution\sthe\semulated\sXbox\s360\sreports\sto\sthe\sgame.\sAt\s480p\sor\s540p\ssome\sgames\sdraw\sfewer\spixels\sand\srun\slighter;\sat\s1080p\ssome\sdraw\smore\s(heavier).\sMany\sgames\signore\sit\sand\sstay\sat\s720p. = A\sresolução\sque\so\sXbox\s360\semulado\sinforma\sao\sjogo.\sEm\s480p\sou\s540p\salguns\sjogos\sdesenham\smenos\spontos\se\sficam\smais\sleves;\sem\s1080p\salguns\sdesenham\smais\s(mais\spesado).\sMuitos\sjogos\signoram\se\scontinuam\sem\s720p.
 The\sresolution\sthe\semulated\sXbox\s360\sreports\sto\sthe\sgame.\sAt\s480p\sor\s540p\ssome\sgames\sdraw\sfewer\spixels\sand\srun\slighter;\sat\s900p\sor\s1080p\ssome\sdraw\smore\s(sharper,\sheavier).\sMany\sgames\signore\sit\sand\sstay\sat\s720p. = A\sresolução\sque\so\sXbox\s360\semulado\sinforma\sao\sjogo.\sEm\s480p\sou\s540p\salguns\sjogos\sdesenham\smenos\spontos\se\sficam\smais\sleves;\sem\s900p\sou\s1080p\salguns\sdesenham\smais\s(mais\snítido,\smais\spesado).\sMuitos\sjogos\signoram\se\scontinuam\sem\s720p.
@@ -661,6 +663,7 @@ This\sdrive\shas\sboth\sPS5X360/saves\sand\sPS5X360Reloaded/saves.\sPS5X360Reloa
 This\sdrive\shas\sthis\sDLC\sboth\sOn\sand\sOff:\sremove\sone\sof\sthe\stwo\sfirst. = Esta\sunidade\stem\seste\sDLC\sAtivada\se\sDesativada:\sremova\sprimeiro\suma\sdas\sduas\scópias.
 This\sfile\stype\scannot\sbe\suploaded\shere. = Este\stipo\sde\sficheiro\snão\spode\sser\senviado\saqui.
 This\sfolder\sis\snot\saccessible\sto\sthe\sapplication. = Esta\spasta\snão\sestá\sacessível\sà\saplicação.
+This\sgame\scan\suse\sthe\sphone\sas\sKinect:\sturn\son\s%s\sin\sthe\sgame's\ssettings,\sthen\sstart\sit\sagain. = Este\sjogo\spode\susar\so\stelemóvel\scomo\sKinect:\sative\s%s\snas\sdefinições\sdo\sjogo\se\sinicie-o\snovamente.
 This\sgame\sis\snot\sin\sthe\sinformation\sarchive\s(x360db). = Este\sjogo\snão\sestá\sno\sficheiro\sde\sinformações\s(x360db).
 This\sgame\sopens\swith = Este\sjogo\sabre\scom
 This\sgame\srequires\sKinect.\sTurn\son\sCamera\smotion\sin\sthe\sguide\s(Settings,\sControls),\sthen\sstart\sthe\sgame\sagain. = Este\sjogo\srequer\so\sKinect.\sAtive\so\sCamera\smotion\sno\sguia\s(Definições,\sComandos)\se\sinicie\so\sjogo\snovamente.

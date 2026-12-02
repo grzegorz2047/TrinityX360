@@ -1,0 +1,567 @@
+diff --git a/.deps/xenia-canary/src/xenia/kernel/kinect_title.h b/.deps/xenia-canary/src/xenia/kernel/kinect_title.h
+--- a/.deps/xenia-canary/src/xenia/kernel/kinect_title.h
++++ b/.deps/xenia-canary/src/xenia/kernel/kinect_title.h
+@@ -14,6 +14,7 @@
+ 
+ #include <cstdint>
+ 
++#include "xbox360ps5/kinect_optional.hpp"  // fix 241
+ #include "xbox360ps5/nui_image_scan.hpp"
+ #include "xenia/cpu/xex_module.h"
+ #include "xenia/kernel/kernel_state.h"
+@@ -37,6 +38,28 @@ inline bool KinectRequiredTitle(KernelState* kernel_state) {
+   return xbox360ps5::motion::SkeletalTrackingRequired(has_flags, flags);
+ }
+ 
++// Xbox360PS5 fix 241 (issue #110): what the executable says about Kinect (required, supported:
++// optional Kinect, or none).
++inline xbox360ps5::kinect_optional::Support KinectSupportOf(KernelState* kernel_state) {
++  auto module = kernel_state->GetExecutableModule();
++  cpu::XexModule* xex = module ? module->xex_module() : nullptr;
++  if (!xex) return xbox360ps5::kinect_optional::Support::none;
++  uint32_t flags = 0;
++  const bool has_flags = xex->GetOptHeader(XEX_HEADER_SYSTEM_FLAGS_32, &flags);
++  return xbox360ps5::kinect_optional::FromFlags(has_flags, flags);
++}
++
++// Xbox360PS5 fix 241: THE rule of the virtual (phone) Kinect, which every gate of it asks (the
++// camera, the skeleton hook, the hand seam, the identity callback, the NUI calls, the Kinect system
++// windows, the microphone): a title that requires Kinect, or one that supports it and has its own
++// "Phone as Kinect (optional Kinect)" on (xbox360ps5/kinect_optional.hpp; off by default, so every
++// game is served as before). KinectRequiredTitle stays for what concerns Kinect-only games and not
++// the camera: their avatars (xam_avatar.cc).
++inline bool VirtualKinectTitle(KernelState* kernel_state) {
++  return xbox360ps5::kinect_optional::VirtualKinect(
++      KinectSupportOf(kernel_state), xbox360ps5::kinect_optional::phone_as_kinect.load());
++}
++
+ // The running executable as loaded, when every page of it is readable; empty
+ // otherwise.
+ inline xbox360ps5::motion::CodeView ExecutableCode(KernelState* kernel_state) {
+diff --git a/.deps/xenia-canary/src/xenia/kernel/nui.cc b/.deps/xenia-canary/src/xenia/kernel/nui.cc
+--- a/.deps/xenia-canary/src/xenia/kernel/nui.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/nui.cc
+@@ -55,11 +55,12 @@ void NUIController::SetSessionId(uint64_t id) { session_id = id; }
+ uint32_t NUIController::NuiHudCheck(uint64_t tracking_id) {
+   // Xbox360PS5 fix 118: the virtual Kinect counts as the sensor the Kinect
+   // system windows are drawn for (xbox360ps5/nui_hud.hpp); without the
+-  // console's Kinect flag every XamShowNui*UI call was refused.
++  // console's Kinect flag every XamShowNui*UI call was refused. Fix 241: for
++  // every title the virtual Kinect serves (kinect_title.h VirtualKinectTitle).
+   const bool kinect_initialized = NuiInitialized();
+   const bool virtual_kinect =
+       !kinect_initialized && xbox360ps5::motion::enabled.load() &&
+-      KinectRequiredTitle(KernelState::shared());
++      VirtualKinectTitle(KernelState::shared());
+   if (!xbox360ps5::motion::NuiHudAllowed(GetNUIDataPtr() && GetUnknown2(),
+                                          kinect_initialized, virtual_kinect)) {
+     return X_ERROR_ACCESS_DENIED;
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xam/apps/xam_app.cc b/.deps/xenia-canary/src/xenia/kernel/xam/apps/xam_app.cc
+--- a/.deps/xenia-canary/src/xenia/kernel/xam/apps/xam_app.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xam/apps/xam_app.cc
+@@ -198,7 +198,7 @@ X_HRESULT XamApp::ExecuteDispatchMessage(uint32_t message, uint32_t buffer_ptr,
+       // with 8301000B and otherwise only clears a flag). There is no such service here: the
+       // answer stays E_FAIL, as before, without an "Unimplemented XAM message" line for each
+       // frame (3887 in two minutes on 1.0.4_candidate_21).
+-      if (xbox360ps5::motion::enabled.load() && KinectRequiredTitle(kernel_state_)) {
++      if (xbox360ps5::motion::enabled.load() && VirtualKinectTitle(kernel_state_)) {
+         static std::atomic<bool> said{false};
+         if (!said.exchange(true))
+           XELOGW("Virtual Kinect: the title sends its skeleton frames to the identity "
+@@ -254,7 +254,7 @@ X_HRESULT XamApp::ExecuteDispatchMessage(uint32_t message, uint32_t buffer_ptr,
+     }
+     case 0x0002C009: {
+       // Registers (non-zero) or removes (zero) a Kinect identity callback.
+-      if (xbox360ps5::motion::enabled.load() && KinectRequiredTitle(kernel_state_)) {
++      if (xbox360ps5::motion::enabled.load() && VirtualKinectTitle(kernel_state_)) {
+         // Xbox360PS5: the title's NUI library registers its identity callback
+         // with this message as the last step of NuiInitialize, and a refusal
+         // fails the whole initialization: the title then shuts its camera
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xam/xam_nui.cc b/.deps/xenia-canary/src/xenia/kernel/xam/xam_nui.cc
+--- a/.deps/xenia-canary/src/xenia/kernel/xam/xam_nui.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xam/xam_nui.cc
+@@ -35,8 +35,9 @@ void KinectIdentityLog(const char* call, uint32_t a, uint32_t b, uint32_t result
+     XELOGW("Kinect identity: {}({:08X}, {:08X}) -> {:08X} (fix 99b)", call, a, b, result);
+ }
+ // Fix 57: every title whose executable requires Kinect (was Dragon Ball Z's title ID).
++// Fix 241: or supports it and has its own "Phone as Kinect" on (kinect_title.h).
+ bool VirtualNuiMode() {
+-  return xbox360ps5::motion::enabled.load() && KinectRequiredTitle(kernel_state());
++  return xbox360ps5::motion::enabled.load() && VirtualKinectTitle(kernel_state());
+ }
+ uint32_t NuiSignedInMask() {
+   uint32_t mask = 0;
+@@ -70,7 +71,7 @@ bool NuiReadWord(uint32_t address, uint32_t* value) {
+   return true;
+ }
+ xbox360ps5::motion::NuiBinding BoundNuiPlayer() {
+-  return xbox360ps5::motion::LiveNuiBinding(KinectRequiredTitle(kernel_state()),
++  return xbox360ps5::motion::LiveNuiBinding(VirtualKinectTitle(kernel_state()),
+                                           NuiSignedInMask());
+ }
+ }  // namespace
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xam/xam_ui.cc b/.deps/xenia-canary/src/xenia/kernel/xam/xam_ui.cc
+--- a/.deps/xenia-canary/src/xenia/kernel/xam/xam_ui.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xam/xam_ui.cc
+@@ -30,6 +30,7 @@
+ #include "xenia/cpu/thread_state.h"  // fix 114: the keyboard request's caller
+ #include "xenia/kernel/XLiveAPI.h"
+ #include "xenia/kernel/kernel_state.h"
++#include "xenia/kernel/kinect_title.h"  // fix 241
+ #include "xenia/kernel/user_module.h"
+ #include "xenia/kernel/util/friends_util.h"
+ #include "xenia/kernel/util/shim_utils.h"
+@@ -2971,6 +2972,20 @@ dword_result_t XamShowNuiTroubleshooterUI_entry(dword_t user_index,
+      XamShowNuiTroubleshooterUI(0xff,0,0) if param = -0x7ff8fffe
+   */
+ 
++  // Xbox360PS5 fix 241 (issue #110): a title whose Kinect is optional asks for its Kinect
++  // while its own "Phone as Kinect (optional Kinect)" is off: one line, and the title's notice
++  // (xbox360ps5/kinect_optional.hpp), once per game start. The dialog below still shows.
++  if (xbox360ps5::kinect_optional::TakeTroubleshooterHint(
++          KinectSupportOf(kernel_state()),
++          xbox360ps5::kinect_optional::phone_as_kinect.load())) {
++    XELOGW("Kinect (fix 241): the game asked for its Kinect (NUI Troubleshooter, flags {:08X}); "
++           "its Kinect is optional and the game's own setting \"{}\" (off) lets the phone "
++           "serve as its Kinect",
++           uint32_t(flags), xbox360ps5::kinect_optional::kLabel);
++    if (xbox360ps5::kinect_optional::troubleshooter_notice)
++      xbox360ps5::kinect_optional::troubleshooter_notice();
++  }
++
+   if (cvars::headless) {
+     return 0;
+   }
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_audio.cc b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_audio.cc
+--- a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_audio.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_audio.cc
+@@ -142,7 +142,7 @@ void MecPumpMain(uint32_t generation) {
+ // For xam_voice.cc (XamVoiceGetMicArrayAudioEx) and xam_nui.cc (fix 170's audio read rule).
+ bool VirtualMicOn() {
+   return cvars::kinect_microphone && xbox360ps5::motion::enabled.load() &&
+-         KinectRequiredTitle(kernel_state());
++         VirtualKinectTitle(kernel_state());
+ }
+ bool VirtualMicSubmit(uint32_t request, uint32_t event) {
+   GuestMemory memory;
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc
+--- a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc
+@@ -961,7 +961,7 @@ void EstimatedHandsHandler(cpu::ppc::PPCContext* context, KernelState* kernel) {
+   context->r[11] = g_hand_seam_r11.load();  // the replaced lis r11,X
+   const uint32_t object = uint32_t(context->r[30]);
+   Memory* memory = kernel->memory();
+-  if (!KinectRequiredTitle(kernel) ||
++  if (!VirtualKinectTitle(kernel) ||
+       !object || uint64_t(object) + 0x2740 > 0x100000000ull ||
+       !IsGuestRangeMapped(memory, object + 0x1D80 + 0x5F8, 4, false) ||
+       !IsGuestRangeMapped(memory, object + 0x2710, 0x78, true)) return;
+@@ -1678,10 +1678,11 @@ void BindIdentity(KernelState* kernel_state, cpu::XexModule* xex, uint32_t base,
+ // request, which is before it can have asked for a skeleton frame.
+ void BindSkeletonSource(KernelState* kernel_state) {
+   // Optional Kinect games must retain their own SDK even if motion is enabled
+-  // globally. Fix 57: every title whose executable requires Kinect (was
++  // globally (fix 241: unless the game's own "Phone as Kinect" is on, kinect_title.h
++  // VirtualKinectTitle). Fix 57: every title whose executable requires Kinect (was
+   // Dragon Ball Z's title ID and the hash of one of its images); the function is
+   // found by the shape of its code, below.
+-  if (!KinectRequiredTitle(kernel_state)) return;
++  if (!VirtualKinectTitle(kernel_state)) return;
+   if (g_skeleton_binding_tried.exchange(true)) {
+     return;
+   }
+@@ -1769,7 +1770,7 @@ void BindSkeletonSource(KernelState* kernel_state) {
+ }  // namespace
+ 
+ void BindVirtualKinectEarly(KernelState* kernel_state) {
+-  if (!xbox360ps5::motion::enabled.load() || !KinectRequiredTitle(kernel_state)) return;
++  if (!xbox360ps5::motion::enabled.load() || !VirtualKinectTitle(kernel_state)) return;
+   BindSkeletonSource(kernel_state);
+   // Fix 108: what the title asks the system for from now on (xbox360ps5/kinect_diag.hpp).
+   if (!xbox360ps5::kinect_diag::enabled.exchange(true))
+@@ -1900,7 +1901,10 @@ dword_result_t PsCamDeviceRequest_entry(dword_t request_ptr) {
+   // Dragon Ball Z for Kinect only; Kinect Sports asked for it in a loop and showed
+   // a white screen). With "Camera motion" off, such a title's first request tells
+   // the player how to turn it on.
+-  if (!KinectRequiredTitle(kernel_state())) return X_STATUS_UNSUCCESSFUL;
++  // Fix 241 (issue #110): also a title whose Kinect is optional with its own "Phone as Kinect"
++  // on (Child of Eden asked for its camera in a loop, was refused here before the request was
++  // read, and showed the NUI Troubleshooter).
++  if (!VirtualKinectTitle(kernel_state())) return X_STATUS_UNSUCCESSFUL;
+   if (!xbox360ps5::motion::enabled.load()) {
+     if (!xbox360ps5::motion::kinect_needed_reported.load())
+       XELOGW("Virtual Kinect: this game requires Kinect and asked for its camera; "
+diff --git a/include/xbox360ps5/covers.hpp b/include/xbox360ps5/covers.hpp
+--- a/include/xbox360ps5/covers.hpp
++++ b/include/xbox360ps5/covers.hpp
+@@ -10,6 +10,8 @@
+ #include <string>
+ #include <thread>
+ #include <vector>
++
++#include "xbox360ps5/kinect_optional.hpp"  // fix 241
+ namespace xbox360ps5 {
+ // The title id in an executable's header (XEX2), "" when there is none.
+ std::string ReadXexTitleId(const std::filesystem::path& xex);
+@@ -19,6 +21,9 @@ std::string ReadIsoTitleId(const std::filesystem::path& iso);
+ // requires Kinect (XEX system flags 32: skeletal tracking required). False for
+ // packages and anything unreadable.
+ bool GameRequiresKinect(const std::filesystem::path& game);
++// Fix 241: what such an executable says about Kinect: required, supported (optional Kinect) or
++// none (also for packages and anything unreadable).
++kinect_optional::Support GameKinectSupport(const std::filesystem::path& game);
+ // Fix 89: the XEX2 header of an executable (.xex) or of a disc image's default.xex (.iso),
+ // at most 1 MiB, empty for anything else or unreadable. The library reads a disc's number and
+ // count from it (disc_catalog.hpp, ParseXexExecutionInfo).
+diff --git a/include/xbox360ps5/kinect_optional.hpp b/include/xbox360ps5/kinect_optional.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/kinect_optional.hpp
+@@ -0,0 +1,124 @@
++// SPDX-License-Identifier: MIT
++// Fix 241 (issue #110): the phone as Kinect for a game whose Kinect is optional, per game.
++//
++// Fix 57 gives the virtual (phone) Kinect only to games whose executable says skeletal tracking is
++// REQUIRED (XEX system flags 32, 0x40): Kinect Sports, Dragon Ball Z for Kinect and the other
++// Kinect-only games. A game that says SUPPORTED (0x80) is played with the controller and keeps its
++// own Kinect SDK, because one of them (Forza Horizon, 4D5309C9) hung with Camera motion on. Child of
++// Eden (5553084C) is such a game: its Kinect mode (RS) found no sensor, since every camera request
++// was refused before it was read, and the game showed the NUI Troubleshooter.
++//
++// Now one predicate decides whether the virtual Kinect serves the running game: required, or
++// supported and the game's own setting "Phone as Kinect (optional Kinect)" (key kinect_optional,
++// game-settings/<TITLE ID>.txt, off by default) is on. Every gate of the virtual Kinect asks it
++// (kinect_title.h VirtualKinectTitle); with the setting off nothing changes for any game. The
++// setting is per game only, shown only on the sheet of a game whose executable says supported, and
++// read when the game starts (the game registers its Kinect callbacks and starts its camera thread
++// at boot). It needs Camera motion (research) on, as the required games do.
++// Pure logic and std only: the core, the launcher and the host check include it.
++#pragma once
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <map>
++#include <string>
++#include <string_view>
++
++namespace xbox360ps5::kinect_optional {
++
++// XEX_HEADER_SYSTEM_FLAGS_32 (xex2_info.h: XEX_SYSTEM_SKELETAL_TRACKING_REQUIRED / _SUPPORTED).
++inline constexpr uint32_t kRequiredFlag = 0x00000040;
++inline constexpr uint32_t kSupportedFlag = 0x00000080;
++inline constexpr uint32_t kSystemFlags32Key = 0x00030100;
++
++// What the executable says about Kinect. Required wins over supported.
++enum class Support { none, supported, required };
++
++inline Support FromFlags(bool has_flags, uint32_t flags) {
++  if (!has_flags) return Support::none;
++  if (flags & kRequiredFlag) return Support::required;
++  if (flags & kSupportedFlag) return Support::supported;
++  return Support::none;
++}
++
++// The same from a raw XEX2 header (the file's first bytes), for the library, which has the file
++// and not a loaded module (covers.cpp GameKinectSupport).
++inline Support FromXexHeader(const uint8_t* header, size_t size) {
++  if (!header || size < 24) return Support::none;
++  auto be32 = [header](size_t at) {
++    return uint32_t(header[at]) << 24 | uint32_t(header[at + 1]) << 16 | uint32_t(header[at + 2]) << 8 |
++           uint32_t(header[at + 3]);
++  };
++  if (be32(0) != 0x58455832) return Support::none;  // "XEX2"
++  const uint32_t count = be32(0x14);
++  for (uint32_t n = 0; n < count && n < 64 && 0x18 + size_t(n) * 8 + 8 <= size; ++n)
++    if (be32(0x18 + size_t(n) * 8) == kSystemFlags32Key) return FromFlags(true, be32(0x18 + size_t(n) * 8 + 4));
++  return Support::none;
++}
++
++inline const char* Name(Support support) {
++  return support == Support::required    ? "required"
++         : support == Support::supported ? "supported"
++                                         : "none";
++}
++
++// THE rule: the virtual Kinect serves a game that requires Kinect, or one that supports it and has
++// its own "Phone as Kinect" on.
++inline bool VirtualKinect(Support support, bool opted_in) {
++  return support == Support::required || (support == Support::supported && opted_in);
++}
++
++// The per-game setting (its row in launcher.cpp's Options() has this label, translated there; the
++// core's log line names it in English).
++inline constexpr const char* kKey = "kinect_optional";
++inline constexpr const char* kLabel = "Phone as Kinect (optional Kinect)";
++
++// Its value in a game's own settings (game-settings/<TITLE ID>.txt as LoadGameOverrides reads it):
++// on only when the game has it at 1. The general settings never turn it on.
++inline bool OptedIn(const std::map<std::string, int>& own) {
++  const auto found = own.find(kKey);
++  return found != own.end() && found->second == 1;
++}
++// Off is the default: the key is left out of the file.
++inline void SetOptedIn(std::map<std::string, int>& own, bool on) {
++  if (on) own[kKey] = 1;
++  else own.erase(kKey);
++}
++
++// Where the option is listed. Only on the sheet of a game whose executable says supported (not
++// required: those always have the phone; not none). Never on the general settings page, the
++// phone's settings page or the guide (it is read as the game starts).
++inline bool Listed(std::string_view key, bool game_sheet, Support support) {
++  return key != kKey || (game_sheet && support == Support::supported);
++}
++
++// The running game's own setting, set by the title before each launch (canary_game_main.cpp);
++// kinect_title.h's VirtualKinectTitle reads it.
++inline std::atomic<bool> phone_as_kinect{false};
++
++// The NUI Troubleshooter hint: a game whose Kinect is optional, with the setting off, asked for
++// its Kinect (XamShowNuiTroubleshooterUI). The core logs one line and calls the title's notice
++// (a console notification) once per game start; the stock dialog still shows.
++inline void (*troubleshooter_notice)() = nullptr;
++inline std::atomic<bool> hint_given{false};
++inline bool TakeTroubleshooterHint(Support support, bool opted_in) {
++  if (support != Support::supported || opted_in) return false;
++  return !hint_given.exchange(true);
++}
++
++// Before each launch: the game's own setting, and the hint may be given again.
++inline void BeginGame(bool opted_in) {
++  phone_as_kinect.store(opted_in);
++  hint_given.store(false);
++}
++
++// The line logged as the game starts, for a game whose Kinect is optional (empty for the others).
++// With the setting on and Camera motion off the phone serves nothing, as for a required game.
++inline std::string StartLine(const std::string& title_id, Support support, bool opted_in, bool motion_on) {
++  if (support != Support::supported) return {};
++  return "Kinect (fix 241): " + title_id + " skeletal tracking supported; phone as Kinect " +
++         (opted_in ? "on" : "off") + " (per-game setting)" +
++         (opted_in && !motion_on ? "; Camera motion (research) is off, so no camera is served" : "");
++}
++
++}  // namespace xbox360ps5::kinect_optional
+diff --git a/include/xbox360ps5/launcher.hpp b/include/xbox360ps5/launcher.hpp
+--- a/include/xbox360ps5/launcher.hpp
++++ b/include/xbox360ps5/launcher.hpp
+@@ -121,6 +121,7 @@ struct Settings {
+   int motion_panel = 0;        // Fix 63: the motion panel over a game: top right, top left, off.
+   int motion_picture = 0;      // Fix 119: the phone's camera picture as the Kinect colour camera.
+   int motion_map = 1;          // Fix 194: the play space from above in the motion panel.
++  int kinect_optional = 0;     // Fix 241: per game only, the phone as an optional Kinect.
+   int ui_sound_volume = 2;      // 0%, 10%, 20%, 35%, 50%, 100%.
+   int xma_decoder = 0;          // 0 new, 1 old, 2 master.
+   int xma_inline = 0;           // XMA is decoded without a thread of its own.
+diff --git a/include/xbox360ps5/option_groups.hpp b/include/xbox360ps5/option_groups.hpp
+--- a/include/xbox360ps5/option_groups.hpp
++++ b/include/xbox360ps5/option_groups.hpp
+@@ -124,6 +124,7 @@ inline constexpr Entry kEntries[] = {
+     {"motion_panel", Group::other, nullptr, nullptr},
+     {"motion_map", Group::other, nullptr, nullptr},  // fix 194
+     {"motion_picture", Group::other, nullptr, nullptr},
++    {"kinect_optional", Group::other, nullptr, nullptr},  // fix 241
+     {"show_fps", Group::other, nullptr, nullptr},
+     {"achievement_toasts", Group::other, nullptr, nullptr},
+     {"web_page", Group::other, nullptr, nullptr},
+diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
+--- a/src/canary_game_main.cpp
++++ b/src/canary_game_main.cpp
+@@ -195,6 +195,7 @@ int PictureState();  // 1: a picture with content was shown; -1: only black for
+ #include "xenia/base/string.h"
+ #include "xenia/base/wait_stats.h"
+ #include "xenia/kernel/kernel_state.h"
++#include "xenia/kernel/kinect_title.h"  // fix 241: KinectSupportOf
+ #include "xenia/kernel/user_module.h"
+ #include "xenia/kernel/xam/profile_manager.h"
+ #include "xenia/kernel/xthread.h"
+@@ -1505,6 +1506,8 @@ std::string WebState(const xbox360ps5::Settings& global, std::vector<std::pair<s
+   });
+   for (const xbox360ps5::Option* entry : ordered) {
+     const xbox360ps5::Option& option = *entry;
++    // Fix 241: per game only, on the sheet of a game whose Kinect is optional (not on this page).
++    if (!xbox360ps5::kinect_optional::Listed(option.key, false, xbox360ps5::kinect_optional::Support::none)) continue;
+     const int section = groups::SectionOf(option.key);
+     const char* when = option.when == xbox360ps5::OptionWhen::live ? "live"
+                      : option.when == xbox360ps5::OptionWhen::launch ? "launch" : "start";
+@@ -2835,6 +2838,22 @@ static void SaveMotionRecording(const std::filesystem::path& folder) {
+ }
+ // Fix 57: a game whose executable requires Kinect asked for its camera with "Camera motion"
+ // off (a start that did not pass the library's question: a forwarder, a package, a title switch).
++// Fix 241 (issue #110): a game whose Kinect is optional asked for its Kinect (the NUI
++// Troubleshooter) with its own "Phone as Kinect (optional Kinect)" off; once per game start.
++static void OptionalKinectNotice() {
++  char text[640];
++  std::snprintf(text, sizeof(text),
++                Tr("This game can use the phone as Kinect: turn on %s in the game's settings, then start it again."),
++                Tr("Phone as Kinect (optional Kinect)"));
++  xbox360ps5::Notify({XBOX360PS5_PRODUCT_NAME, text, "", false});
++}
++// Fix 241: fix 162f's Kinect title rule (Automatic at 1x, the Kinect library's camera classes at
++// 1x at 2x) follows the virtual Kinect's (kinect_optional.hpp): a game that requires Kinect, or
++// supports it and has its own "Phone as Kinect" on; its Kinect library then runs the same passes.
++static bool VirtualKinectGame(xbox360ps5::kinect_optional::Support support, const std::string& title_id) {
++  return xbox360ps5::kinect_optional::VirtualKinect(
++      support, xbox360ps5::kinect_optional::OptedIn(xbox360ps5::LoadGameOverrides(title_id)));
++}
+ static void KinectNeededNotice() {
+   xbox360ps5::Notify({XBOX360PS5_PRODUCT_NAME,
+                       Tr("This game requires Kinect. Turn on Camera motion in the guide (Settings, Controls), then start the game again."),
+@@ -2851,6 +2870,7 @@ extern "C" void Xbox360PS5ElevateProbeLog(const char* step) {
+ int main(int argc, char** argv) {
+   config::config_folder = "/app0/assets";
+   xbox360ps5::motion::kinect_needed = &KinectNeededNotice;
++  xbox360ps5::kinect_optional::troubleshooter_notice = &OptionalKinectNotice;  // fix 241
+   // A window each time a game asks where to save (the core chose the hard drive without one),
+   // and the system windows in the emulator's language.
+   cvars::storage_selection_dialog = true;
+@@ -2984,7 +3004,9 @@ int main(int argc, char** argv) {
+     const std::filesystem::path start_game =
+         !once_game.empty() ? once_game : std::filesystem::path(switch_pending.host_path);
+     if (!settings_title.empty() && !start_game.empty())
+-      xbox360ps5::resolution_scale::NoteKinectTitle(settings_title, xbox360ps5::GameRequiresKinect(start_game));
++      // Fix 241: the virtual Kinect's rule (VirtualKinectGame).
++      xbox360ps5::resolution_scale::NoteKinectTitle(
++          settings_title, VirtualKinectGame(xbox360ps5::GameKinectSupport(start_game), settings_title));
+   }
+   xbox360ps5::GameOverrides overrides = xbox360ps5::LoadGameOverrides(settings_title);
+   // The options in force: the general ones with the running game's own over them.
+@@ -4004,13 +4026,19 @@ int main(int argc, char** argv) {
+         // This game's own options over the general ones.
+         settings_title = log_id;
+         // Fix 162f: whether the chosen game requires Kinect, before its options are worked out.
++        // Fix 241: or supports it and has its own "Phone as Kinect" on (the virtual Kinect's rule).
+         if (!settings_title.empty()) {
+-          const bool requires_kinect = xbox360ps5::GameRequiresKinect(game);
++          const auto kinect_support = xbox360ps5::GameKinectSupport(game);
++          const bool requires_kinect = VirtualKinectGame(kinect_support, settings_title);
+           xbox360ps5::resolution_scale::NoteKinectTitle(settings_title, requires_kinect);
+           if (requires_kinect) {
+-            XELOGW("Resolution scale (fix 162f): {} requires Kinect: Automatic starts it at 1x; at 2x the Kinect "
++            XELOGW("Resolution scale (fix 162f): {} {}: Automatic starts it at 1x; at 2x the Kinect "
+                    "library's camera classes ({}) stay at 1x unless it has a list of its own",
+-                   settings_title, xbox360ps5::resolution_scale::kKinectCameraClasses);
++                   settings_title,
++                   kinect_support == xbox360ps5::kinect_optional::Support::required
++                       ? "requires Kinect"
++                       : "has Phone as Kinect on (fix 241)",
++                   xbox360ps5::resolution_scale::kKinectCameraClasses);
+           }
+         }
+         // Candidate 21: the probes' lines for Battlefield 3 only (the JIT inserts them only into
+@@ -4183,6 +4211,9 @@ int main(int argc, char** argv) {
+         try {
+           xbox360ps5::motion::SetEnabled(settings.motion_phone != 0);
+           xbox360ps5::motion::picture_wanted.store(settings.motion_picture != 0);  // fix 119
++          // Fix 241: this game's own "Phone as Kinect (optional Kinect)", read by the core's
++          // virtual Kinect (kinect_title.h VirtualKinectTitle) from the game's first instruction.
++          xbox360ps5::kinect_optional::BeginGame(xbox360ps5::kinect_optional::OptedIn(overrides));
+           status = emulator.LaunchPath(game);
+         } catch (const std::exception& error) {
+           // The core is half way into the game: only a fresh start is safe.
+@@ -4197,6 +4228,14 @@ int main(int argc, char** argv) {
+         // Fix 56: the phone's camera page now waits for this game's setting, not for a game.
+         xbox360ps5::motion::game_running = status == 0;
+         XELOGW("Game: '{}' title {:08X}, launch status {:08X}", emulator.title_name(), emulator.title_id(), status);
++        // Fix 241: a game whose Kinect is optional (its executable as loaded) says whether the phone
++        // serves as its Kinect.
++        if (!status) {
++          const std::string kinect_line = xbox360ps5::kinect_optional::StartLine(
++              fmt::format("{:08X}", emulator.title_id()), xe::kernel::KinectSupportOf(emulator.kernel_state()),
++              xbox360ps5::kinect_optional::phone_as_kinect.load(), xbox360ps5::motion::enabled.load());
++          if (!kinect_line.empty()) XELOGW("{}", kinect_line);
++        }
+         XELOGW("Graphics: emulated VSync {}", xbox360ps5::EffectiveVsync(settings.vsync) ? "on" : "off");
+         XELOGW("Settings: {} of this game's own ({}); not at the recommended value: {}", overrides.size(),
+                settings_title.empty() ? "title not identified yet" : settings_title, ChangedOptions(settings));
+diff --git a/src/covers.cpp b/src/covers.cpp
+--- a/src/covers.cpp
++++ b/src/covers.cpp
+@@ -310,6 +310,12 @@ bool GameRequiresKinect(const fs::path& game) {
+   return motion::XexHeaderRequiresKinect(header.data(), header.size());
+ }
+ 
++// Fix 241.
++kinect_optional::Support GameKinectSupport(const fs::path& game) {
++  const std::vector<uint8_t> header = ReadGameXexHeader(game);
++  return kinect_optional::FromXexHeader(header.data(), header.size());
++}
++
+ fs::path CoverFile(const std::string& title_id) {
+ #if XE_PLATFORM_PS5
+   const fs::path folder = xbox360ps5::user_storage::Root() / "covers";  // fix 165
+diff --git a/src/launcher.cpp b/src/launcher.cpp
+--- a/src/launcher.cpp
++++ b/src/launcher.cpp
+@@ -6,6 +6,7 @@
+ #include "xbox360ps5/launcher.hpp"
+ #include "xbox360ps5/avatar_skeleton.hpp"  // fix 113
+ #include "xbox360ps5/covers.hpp"  // fix 57: GameRequiresKinect
++#include "xbox360ps5/kinect_optional.hpp"  // fix 241
+ #include "home_navigation.hpp"
+ #include "interface_choices.hpp"
+ #include "kinect_skin.hpp"
+@@ -761,6 +762,12 @@ const std::vector<Option>& Options() {
+       {"motion_picture", &S::motion_picture, 3, W::live, 0, true, "Camera picture for the game",
+        "With a phone as the Kinect, the phone can also send a small picture from its camera for games that show the camera (replays, photos). It goes only to this console, and the emulator keeps it in memory only, never on a drive; a game may still keep photos of its own in its saves. It also needs Camera picture for the game on the phone page. Off, games see a grey picture.",
+        off_on},
++      // Fix 241 (issue #110): the phone as the Kinect of a game whose Kinect is optional. Per game
++      // only, listed only on the sheet of such a game (kinect_optional.hpp Listed); read as the
++      // game starts. Off by default: Forza Horizon (optional Kinect) hung with Camera motion on.
++      {"kinect_optional", &S::kinect_optional, 3, W::launch, 0, true, "Phone as Kinect (optional Kinect)",
++       "The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off.",
++       off_on},
+       {"show_fps", &S::show_fps, 4, W::live, 0, false, "Show FPS in game",
+        "Show game frames per second in the corner of the screen.", off_on},
+       {"achievement_toasts", &S::achievement_toasts, 4, W::live, 1, false, "Achievement notifications",
+@@ -2294,9 +2301,19 @@ bool Launcher::TakeLaunch(GameEntry& game) {
+   return true;
+ }
+ 
++// Fix 241: what the executable of the game whose sheet is open says about Kinect; the sheet lists
++// "Phone as Kinect (optional Kinect)" only when it says supported. Read once per file.
++static kinect_optional::Support g_sheet_kinect = kinect_optional::Support::none;
++static kinect_optional::Support SheetKinectSupport(const GameEntry& game) {
++  static std::map<std::string, kinect_optional::Support> known;
++  const std::string key = game.path.string();
++  if (const auto found = known.find(key); found != known.end()) return found->second;
++  return known[key] = GameKinectSupport(game.path);
++}
+ void Launcher::OpenGameSheet(int tab) {
+   if (!Selected()) return;
+   SelectionChanged();
++  g_sheet_kinect = SheetKinectSupport(*Selected());  // fix 241
+   game_tab_ = tab;
+   g_list_focus_tab = -1;  // fix 109: the tab bar first
+   game_info_scroll = 0;
+@@ -2434,14 +2451,17 @@ std::vector<int> TreeRows(int category, int section, bool game) {
+     if (key == option_groups::kFramegenOutputRowKey) { if (!game) rows.push_back(kFramegenOutputRow); return; }
+     if (key == option_groups::kFsiRowKey) { if (!game) rows.push_back(kFsiRow); return; }
+     for (int n = 0; n < int(options.size()); ++n)
+-      if (key == options[size_t(n)].key && options[size_t(n)].category == category && (!game || options[size_t(n)].per_game))
++      if (key == options[size_t(n)].key && options[size_t(n)].category == category && (!game || options[size_t(n)].per_game) &&
++          kinect_optional::Listed(options[size_t(n)].key, game, g_sheet_kinect))  // fix 241
+         rows.push_back(n);
+   };
+   if (section != option_groups::kNoSection) {
+     for (const char* key : option_groups::SectionKeys(section)) add(key);
+   } else {
+     for (int n = 0; n < int(options.size()); ++n)
+-      if (options[size_t(n)].category == category && (!game || options[size_t(n)].per_game)) rows.push_back(n);
++      if (options[size_t(n)].category == category && (!game || options[size_t(n)].per_game) &&
++          kinect_optional::Listed(options[size_t(n)].key, game, g_sheet_kinect))  // fix 241
++        rows.push_back(n);
+   }
+   return rows;
+ }
+@@ -5056,7 +5076,9 @@ void Launcher::DrawGameOptions(Canvas& c, float x) {
+     for (int n = 0; n < int(game_categories_.size()); ++n) {
+       const int category = game_categories_[size_t(n)];
+       int count = 0, own = 0;
+-      for (const auto& option : options) if (option.per_game && option.category == category) {
++      for (const auto& option : options)
++        if (option.per_game && option.category == category &&
++            kinect_optional::Listed(option.key, true, g_sheet_kinect)) {  // fix 241
+         ++count; if (overrides_.count(option.key)) ++own;
+       }
+       const float y = 336 + n * 88.0f;
