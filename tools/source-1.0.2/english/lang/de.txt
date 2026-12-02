@@ -459,6 +459,7 @@ Package\scopy\sfailed. = Kopieren\sdes\sPakets\sfehlgeschlagen.
 Patches = Patches
 Per\sgame = Pro\sSpiel
 Performance = Leistung
+Phone\sas\sKinect\s(optional\sKinect) = Handy\sals\sKinect\s(optionales\sKinect)
 Phone\sor\scomputer:\s = Handy\soder\sComputer:\s
 Phone:\s = Handy:\s
 Picture\sand\ssmoothness = Bild\sund\sFlüssigkeit
@@ -639,6 +640,7 @@ The\skind\sof\sdisplay\sthe\semulated\sconsole\sreports\sto\sthe\sgame.\sSome\sg
 The\sname\smust\sstart\swith\sa\sletter. = Der\sName\smuss\smit\seinem\sBuchstaben\sbeginnen.
 The\snext\sgame\syou\sstart\srecords\smore\sdetails.\sAfterwards\sa\sscreen\slists\sthe\sfiles\sto\sattach\sto\syour\sbug\sreport. = Das\snächste\sSpiel,\sdas\sdu\sstartest,\sschreibt\smehr\sDetails\smit.\sDanach\szeigt\sein\sBildschirm\sdie\sDateien\sfür\sdeinen\sFehlerbericht.
 The\spackage\sfile\sis\sdeleted\sfrom\sthis\sdrive.\sThis\scan't\sbe\sundone. = Die\sPaketdatei\swird\svon\sdiesem\sLaufwerk\sgelöscht.\sDas\skann\snicht\srückgängig\sgemacht\swerden.
+The\sphone\sserves\sas\sthe\sKinect\sin\sthis\sgame,\swhere\sKinect\sis\soptional.\sIt\sneeds\sCamera\smotion\s(research)\son.\sSome\sgames\smay\shang\swith\sit:\sthen\sturn\sit\soff. = Das\sHandy\sdient\sin\sdiesem\sSpiel\sals\sKinect,\sin\sdem\sKinect\soptional\sist.\sErfordert\seingeschaltete\sKamerabewegung\s(Forschung).\sManche\sSpiele\skönnen\sdamit\shängen\sbleiben:\sdann\sausschalten.
 The\srate\sasked\sof\sthe\sPS5\svideo\soutput.\sUp\sto\s120\sHz\slets\s3x\sand\s4x\sshow\sone\sframe\sper\srefresh\son\sa\s120\sHz\sdisplay,\sand\sa\s60\sFPS\sgame\sbe\sshown\sat\s120.\sIt\sonly\sworks\sif\sthis\sinstallation\sdeclares\s120\sHz\s(param.json)\sand\sthe\sdisplay\saccepts\sit;\sotherwise\sthe\soutput\sstays\sat\s60\sHz\sby\sitself. = Die\svon\sder\sVideoausgabe\sder\sPS5\sverlangte\sRate.\sBis\szu\s120\sHz\slässt\s3x\sund\s4x\sein\sBild\spro\sAktualisierung\sauf\seinem\s120-Hz-Bildschirm\szeigen\sund\sein\s60-FPS-Spiel\smit\s120\sanzeigen.\sFunktioniert\snur,\swenn\sdiese\sInstallation\s120\sHz\smeldet\s(param.json)\sund\sder\sBildschirm\ses\sannimmt;\ssonst\sbleibt\sdie\sAusgabe\svon\sselbst\sbei\s60\sHz.
 The\sresolution\sthe\semulated\sXbox\s360\sreports\sto\sthe\sgame.\sAt\s480p\sor\s540p\ssome\sgames\sdraw\sfewer\spixels\sand\srun\slighter;\sat\s1080p\ssome\sdraw\smore\s(heavier).\sMany\sgames\signore\sit\sand\sstay\sat\s720p. = Die\sAuflösung,\sdie\sdie\semulierte\sXbox\s360\sdem\sSpiel\smeldet.\sBei\s480p\soder\s540p\szeichnen\smanche\sSpiele\sweniger\sPixel\sund\slaufen\sleichter;\sbei\s1080p\szeichnen\smanche\smehr\s(schwerer).\sViele\sSpiele\signorieren\ssie\sund\sbleiben\sbei\s720p.
 The\sresolution\sthe\semulated\sXbox\s360\sreports\sto\sthe\sgame.\sAt\s480p\sor\s540p\ssome\sgames\sdraw\sfewer\spixels\sand\srun\slighter;\sat\s900p\sor\s1080p\ssome\sdraw\smore\s(sharper,\sheavier).\sMany\sgames\signore\sit\sand\sstay\sat\s720p. = Die\sAuflösung,\sdie\sdie\semulierte\sXbox\s360\sdem\sSpiel\smeldet.\sBei\s480p\soder\s540p\szeichnen\smanche\sSpiele\sweniger\sPixel\sund\slaufen\sleichter;\sbei\s900p\soder\s1080p\szeichnen\smanche\smehr\s(schärfer,\sschwerer).\sViele\sSpiele\signorieren\ssie\sund\sbleiben\sbei\s720p.
@@ -661,6 +663,7 @@ This\sdrive\shas\sboth\sPS5X360/saves\sand\sPS5X360Reloaded/saves.\sPS5X360Reloa
 This\sdrive\shas\sthis\sDLC\sboth\sOn\sand\sOff:\sremove\sone\sof\sthe\stwo\sfirst. = Dieses\sLaufwerk\shat\sdiesen\sDLC\sals\sEin\sund\sals\sAus:\sEntferne\szuerst\seine\sder\sbeiden\sKopien.
 This\sfile\stype\scannot\sbe\suploaded\shere. = Dieser\sDateityp\skann\shier\snicht\shochgeladen\swerden.
 This\sfolder\sis\snot\saccessible\sto\sthe\sapplication. = Dieser\sOrdner\sist\sfür\sdie\sAnwendung\snicht\szugänglich.
+This\sgame\scan\suse\sthe\sphone\sas\sKinect:\sturn\son\s%s\sin\sthe\sgame's\ssettings,\sthen\sstart\sit\sagain. = Dieses\sSpiel\skann\sdas\sHandy\sals\sKinect\snutzen:\sSchalte\s%s\sin\sden\sSpieleinstellungen\sein\sund\sstarte\ses\sneu.
 This\sgame\sis\snot\sin\sthe\sinformation\sarchive\s(x360db). = Dieses\sSpiel\sist\snicht\sim\sInformationsarchiv\s(x360db).
 This\sgame\sopens\swith = Dieses\sSpiel\sstartet\smit
 This\sgame\srequires\sKinect.\sTurn\son\sCamera\smotion\sin\sthe\sguide\s(Settings,\sControls),\sthen\sstart\sthe\sgame\sagain. = Dieses\sSpiel\sbenötigt\sKinect.\sSchalte\sCamera\smotion\sim\sGuide\sein\s(Einstellungen,\sSteuerung)\sund\sstarte\sdas\sSpiel\sneu.

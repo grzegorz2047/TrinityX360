@@ -459,6 +459,7 @@ Package\scopy\sfailed. = 複製包失敗。
 Patches = 修補程式
 Per\sgame = 按遊戲
 Performance = 效能
+Phone\sas\sKinect\s(optional\sKinect) = 手機作為\sKinect（選用\sKinect）
 Phone\sor\scomputer:\s = 手機或電腦：\s
 Phone:\s = 手機：\s
 Picture\sand\ssmoothness = 畫面與流暢度
@@ -639,6 +640,7 @@ The\skind\sof\sdisplay\sthe\semulated\sconsole\sreports\sto\sthe\sgame.\sSome\sg
 The\sname\smust\sstart\swith\sa\sletter. = 名稱必須以字母開頭。
 The\snext\sgame\syou\sstart\srecords\smore\sdetails.\sAfterwards\sa\sscreen\slists\sthe\sfiles\sto\sattach\sto\syour\sbug\sreport. = 你下次啟動的遊戲會記錄更多細節。之後會有一個畫面列出要附加到錯誤回報中的檔案。
 The\spackage\sfile\sis\sdeleted\sfrom\sthis\sdrive.\sThis\scan't\sbe\sundone. = 套件檔案將從此磁碟機刪除。此操作無法復原。
+The\sphone\sserves\sas\sthe\sKinect\sin\sthis\sgame,\swhere\sKinect\sis\soptional.\sIt\sneeds\sCamera\smotion\s(research)\son.\sSome\sgames\smay\shang\swith\sit:\sthen\sturn\sit\soff. = 在\sKinect\s為選用的此遊戲中，手機充當\sKinect。需要開啟相機動作（研究）。部分遊戲可能因此卡住：此時請關閉。
 The\srate\sasked\sof\sthe\sPS5\svideo\soutput.\sUp\sto\s120\sHz\slets\s3x\sand\s4x\sshow\sone\sframe\sper\srefresh\son\sa\s120\sHz\sdisplay,\sand\sa\s60\sFPS\sgame\sbe\sshown\sat\s120.\sIt\sonly\sworks\sif\sthis\sinstallation\sdeclares\s120\sHz\s(param.json)\sand\sthe\sdisplay\saccepts\sit;\sotherwise\sthe\soutput\sstays\sat\s60\sHz\sby\sitself. = 向\sPS5\s影片輸出請求的更新率。最高\s120\sHz\s可讓\s3x\s和\s4x\s在\s120\sHz\s螢幕上每次更新顯示一幀，並讓\s60\sFPS\s的遊戲以\s120\s顯示。僅當此安裝宣告\s120\sHz（param.json）且螢幕支援時有效；否則輸出會自動保持\s60\sHz。
 The\sresolution\sthe\semulated\sXbox\s360\sreports\sto\sthe\sgame.\sAt\s480p\sor\s540p\ssome\sgames\sdraw\sfewer\spixels\sand\srun\slighter;\sat\s1080p\ssome\sdraw\smore\s(heavier).\sMany\sgames\signore\sit\sand\sstay\sat\s720p. = 模擬的\sXbox\s360\s告知遊戲的解析度。480p\s或\s540p\s時，部分遊戲繪製的像素更少、執行更輕；1080p\s時部分遊戲繪製更多（更重）。許多遊戲會忽略此設定，保持\s720p。
 The\sresolution\sthe\semulated\sXbox\s360\sreports\sto\sthe\sgame.\sAt\s480p\sor\s540p\ssome\sgames\sdraw\sfewer\spixels\sand\srun\slighter;\sat\s900p\sor\s1080p\ssome\sdraw\smore\s(sharper,\sheavier).\sMany\sgames\signore\sit\sand\sstay\sat\s720p. = 模擬的\sXbox\s360\s告知遊戲的解析度。480p\s或\s540p\s時，部分遊戲繪製的像素更少、執行更輕；900p\s或\s1080p\s時部分遊戲繪製更多（更清晰、更重）。許多遊戲會忽略此設定，保持\s720p。
@@ -661,6 +663,7 @@ This\sdrive\shas\sboth\sPS5X360/saves\sand\sPS5X360Reloaded/saves.\sPS5X360Reloa
 This\sdrive\shas\sthis\sDLC\sboth\sOn\sand\sOff:\sremove\sone\sof\sthe\stwo\sfirst. = 此磁碟機上的這個\sDLC\s同時為開啟與關閉：請先移除其中一個。
 This\sfile\stype\scannot\sbe\suploaded\shere. = 此類檔案無法上傳到這裡。
 This\sfolder\sis\snot\saccessible\sto\sthe\sapplication. = 應用無法訪問此資料夾。
+This\sgame\scan\suse\sthe\sphone\sas\sKinect:\sturn\son\s%s\sin\sthe\sgame's\ssettings,\sthen\sstart\sit\sagain. = 此遊戲可將手機用作\sKinect：請在遊戲設定中開啟%s，然後重新啟動遊戲。
 This\sgame\sis\snot\sin\sthe\sinformation\sarchive\s(x360db). = 資訊存檔（x360db）中沒有此遊戲。
 This\sgame\sopens\swith = 此遊戲的啟動設定
 This\sgame\srequires\sKinect.\sTurn\son\sCamera\smotion\sin\sthe\sguide\s(Settings,\sControls),\sthen\sstart\sthe\sgame\sagain. = 此遊戲需要\sKinect。請在指南（設定、控制）中開啟\sCamera\smotion，然後重新啟動遊戲。

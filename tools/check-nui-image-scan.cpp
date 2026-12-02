@@ -397,8 +397,14 @@ void CheckTree() {
   CHECK(count(cam, "0x821B4E24") <= 3);
   CHECK(cam.find("0x821B4E24") == std::string::npos || cam.find("FindHandSeam") < cam.find("0x821B4E24"));
   CHECK(app.find("CheckIdentityCallback") != std::string::npos);
-  CHECK(app.find("KinectRequiredTitle") != std::string::npos);
-  CHECK(nui.find("KinectRequiredTitle") != std::string::npos);
+  // Fix 241: the gates ask the virtual Kinect's shared rule, VirtualKinectTitle (required, or
+  // supported with the game's own Phone as Kinect on), once that fix is in the tree.
+  const auto kinect_rule = [](const std::string& text, size_t from = 0) {
+    return text.find("KinectRequiredTitle", from) != std::string::npos ||
+           text.find("VirtualKinectTitle", from) != std::string::npos;
+  };
+  CHECK(kinect_rule(app));
+  CHECK(kinect_rule(nui));
   CHECK(cam.find("FindHandSeam") != std::string::npos);
   CHECK(cam.find("CallsOf") != std::string::npos);
   // The 1.0.2 hash stays only for that fallback and the host-only hand probe.
@@ -406,7 +412,7 @@ void CheckTree() {
   CHECK(app.find("0x8FDD4F4AB147612A") == std::string::npos);  // named in a comment only
   // The PsCam entry asks the executable, not the title ID.
   const size_t entry = cam.find("PsCamDeviceRequest_entry");
-  CHECK(entry != std::string::npos && cam.find("KinectRequiredTitle", entry) != std::string::npos);
+  CHECK(entry != std::string::npos && kinect_rule(cam, entry));
   // The title side: the library asks before a Kinect game starts with Camera motion off,
   // and a start that did not ask shows a notice when the game asks for its camera.
   const std::string launcher = ReadText("src/launcher.cpp"), game_main = ReadText("src/canary_game_main.cpp"),

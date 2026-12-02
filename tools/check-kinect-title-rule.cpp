@@ -119,15 +119,24 @@ void Wiring() {
     return main.find(squeezed, from);
   };
   Expect(has("#include \"xbox360ps5/covers.hpp\"") != std::string::npos, "(d) main includes covers.hpp");
-  const size_t start_note = has("xbox360ps5::resolution_scale::NoteKinectTitle(settings_title, "
-                                "xbox360ps5::GameRequiresKinect(start_game));");
+  // Fix 241: the notes follow the virtual Kinect's rule (VirtualKinectGame: required, or supported
+  // with the game's own Phone as Kinect on) once that fix is in the tree.
+  size_t start_note = has("xbox360ps5::resolution_scale::NoteKinectTitle(settings_title, "
+                          "xbox360ps5::GameRequiresKinect(start_game));");
+  if (start_note == std::string::npos)
+    start_note = has("xbox360ps5::resolution_scale::NoteKinectTitle("
+                     "settings_title, VirtualKinectGame(xbox360ps5::GameKinectSupport(start_game), settings_title));");
   const size_t start_overrides = has("xbox360ps5::GameOverrides overrides = xbox360ps5::LoadGameOverrides(settings_title);");
   Expect(start_note != std::string::npos && start_overrides != std::string::npos && start_note < start_overrides,
          "(d) a start straight into a game notes its flag before its options");
   const size_t chosen = has("settings_title = log_id;");
-  const size_t launch_note = has("const bool requires_kinect = xbox360ps5::GameRequiresKinect(game);", chosen);
+  size_t launch_note = has("const bool requires_kinect = xbox360ps5::GameRequiresKinect(game);", chosen);
+  if (launch_note == std::string::npos)  // fix 241
+    launch_note = has("const bool requires_kinect = VirtualKinectGame(kinect_support, settings_title);", chosen);
   const size_t launch_options = has("overrides = xbox360ps5::LoadGameOverrides(settings_title);", chosen);
-  const size_t line = has("\"Resolution scale (fix 162f): {} requires Kinect:", chosen);
+  size_t line = has("\"Resolution scale (fix 162f): {} requires Kinect:", chosen);
+  if (line == std::string::npos)  // fix 241: "requires Kinect" or "has Phone as Kinect on"
+    line = has("\"Resolution scale (fix 162f): {} {}: Automatic starts it at 1x;", chosen);
   Expect(chosen != std::string::npos && launch_note != std::string::npos && launch_options != std::string::npos &&
              line != std::string::npos && launch_note < launch_options && line < launch_options,
          "(d) the launch notes the chosen game's flag and logs it before its options");

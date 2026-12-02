@@ -459,6 +459,7 @@ Package\scopy\sfailed. = Kopiowanie\spakietu\snie\spowiodło\ssię.
 Patches = Łatki
 Per\sgame = Dla\sgry
 Performance = Wydajność
+Phone\sas\sKinect\s(optional\sKinect) = Telefon\sjako\sKinect\s(Kinect\sopcjonalny)
 Phone\sor\scomputer:\s = Telefon\slub\skomputer:\s
 Phone:\s = Telefon:\s
 Picture\sand\ssmoothness = Obraz\si\spłynność
@@ -639,6 +640,7 @@ The\skind\sof\sdisplay\sthe\semulated\sconsole\sreports\sto\sthe\sgame.\sSome\sg
 The\sname\smust\sstart\swith\sa\sletter. = Nazwa\smusi\szaczynać\ssię\sod\slitery.
 The\snext\sgame\syou\sstart\srecords\smore\sdetails.\sAfterwards\sa\sscreen\slists\sthe\sfiles\sto\sattach\sto\syour\sbug\sreport. = Następna\suruchomiona\sgra\szapisze\swięcej\sszczegółów.\sPotem\sekran\spokaże\spliki\sdo\sdołączenia\sdo\szgłoszenia\sbłędu.
 The\spackage\sfile\sis\sdeleted\sfrom\sthis\sdrive.\sThis\scan't\sbe\sundone. = Plik\spakietu\szostanie\susunięty\sz\stego\sdysku.\sTej\soperacji\snie\smożna\scofnąć.
+The\sphone\sserves\sas\sthe\sKinect\sin\sthis\sgame,\swhere\sKinect\sis\soptional.\sIt\sneeds\sCamera\smotion\s(research)\son.\sSome\sgames\smay\shang\swith\sit:\sthen\sturn\sit\soff. = Telefon\ssłuży\sjako\sKinect\sw\stej\sgrze,\sw\sktórej\sKinect\sjest\sopcjonalny.\sWymaga\swłączonej\sopcji\sRuch\sz\skamery\s(badania).\sNiektóre\sgry\smogą\ssię\sz\stym\szawieszać:\swtedy\sją\swyłącz.
 The\srate\sasked\sof\sthe\sPS5\svideo\soutput.\sUp\sto\s120\sHz\slets\s3x\sand\s4x\sshow\sone\sframe\sper\srefresh\son\sa\s120\sHz\sdisplay,\sand\sa\s60\sFPS\sgame\sbe\sshown\sat\s120.\sIt\sonly\sworks\sif\sthis\sinstallation\sdeclares\s120\sHz\s(param.json)\sand\sthe\sdisplay\saccepts\sit;\sotherwise\sthe\soutput\sstays\sat\s60\sHz\sby\sitself. = Częstotliwość,\so\sktórą\sprosi\ssię\swyjście\swideo\sPS5.\sDo\s120\sHz\spozwala\s3x\si\s4x\spokazywać\sjedną\sklatkę\sna\sodświeżenie\sna\sekranie\s120\sHz,\sa\sgrę\s60\sFPS\spokazywać\sw\s120.\sDziała\stylko,\sjeśli\sta\sinstalacja\sdeklaruje\s120\sHz\s(param.json)\si\sekran\sto\sakceptuje;\sw\sprzeciwnym\srazie\swyjście\ssamo\szostaje\sna\s60\sHz.
 The\sresolution\sthe\semulated\sXbox\s360\sreports\sto\sthe\sgame.\sAt\s480p\sor\s540p\ssome\sgames\sdraw\sfewer\spixels\sand\srun\slighter;\sat\s1080p\ssome\sdraw\smore\s(heavier).\sMany\sgames\signore\sit\sand\sstay\sat\s720p. = Rozdzielczość,\sktórą\semulowany\sXbox\s360\szgłasza\sgrze.\sW\s480p\slub\s540p\sniektóre\sgry\srysują\smniej\spikseli\si\sdziałają\slżej;\sw\s1080p\sniektóre\srysują\swięcej\s(ciężej).\sWiele\sgier\sto\signoruje\si\szostaje\sprzy\s720p.
 The\sresolution\sthe\semulated\sXbox\s360\sreports\sto\sthe\sgame.\sAt\s480p\sor\s540p\ssome\sgames\sdraw\sfewer\spixels\sand\srun\slighter;\sat\s900p\sor\s1080p\ssome\sdraw\smore\s(sharper,\sheavier).\sMany\sgames\signore\sit\sand\sstay\sat\s720p. = Rozdzielczość,\sktórą\semulowany\sXbox\s360\szgłasza\sgrze.\sW\s480p\slub\s540p\sniektóre\sgry\srysują\smniej\spikseli\si\sdziałają\slżej;\sw\s900p\slub\s1080p\sniektóre\srysują\swięcej\s(ostrzej,\sciężej).\sWiele\sgier\sto\signoruje\si\szostaje\sprzy\s720p.
@@ -661,6 +663,7 @@ This\sdrive\shas\sboth\sPS5X360/saves\sand\sPS5X360Reloaded/saves.\sPS5X360Reloa
 This\sdrive\shas\sthis\sDLC\sboth\sOn\sand\sOff:\sremove\sone\sof\sthe\stwo\sfirst. = Na\stym\sdysku\sto\sDLC\sjest\sjednocześnie\sWłączone\si\sWyłączone:\snajpierw\susuń\sjedną\sz\sdwóch\skopii.
 This\sfile\stype\scannot\sbe\suploaded\shere. = Tego\stypu\spliku\snie\smożna\stu\swysłać.
 This\sfolder\sis\snot\saccessible\sto\sthe\sapplication. = Ten\sfolder\snie\sjest\sdostępny\sdla\saplikacji.
+This\sgame\scan\suse\sthe\sphone\sas\sKinect:\sturn\son\s%s\sin\sthe\sgame's\ssettings,\sthen\sstart\sit\sagain. = Ta\sgra\smoże\sużywać\stelefonu\sjako\sKinecta:\swłącz\s%s\sw\sustawieniach\sgry,\sa\spotem\suruchom\sją\sponownie.
 This\sgame\sis\snot\sin\sthe\sinformation\sarchive\s(x360db). = Tej\sgry\snie\sma\sw\sarchiwum\sinformacji\s(x360db).
 This\sgame\sopens\swith = Ta\sgra\suruchamia\ssię\sz
 This\sgame\srequires\sKinect.\sTurn\son\sCamera\smotion\sin\sthe\sguide\s(Settings,\sControls),\sthen\sstart\sthe\sgame\sagain. = Ta\sgra\swymaga\sKinecta.\sWłącz\sCamera\smotion\sw\sprzewodniku\s(Ustawienia,\sSterowanie),\sa\spotem\suruchom\sgrę\sponownie.

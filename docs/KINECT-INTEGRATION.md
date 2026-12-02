@@ -122,3 +122,11 @@ A title with optional Kinect must not run with camera motion on: Forza Horizon
 (`4D5309C9`) stayed on its loading screen on experimental.21 after
 `XamContentOpenFile` mounted its speech package. That export is a "file not
 found" stub again unless camera motion is on.
+
+Fix 241 (issue #110, 1.0.8): the virtual Kinect can now serve a game whose
+executable says skeletal tracking is *supported* (optional Kinect, such as Child
+of Eden `5553084C`), but only when that game's own setting "Phone as Kinect
+(optional Kinect)" is on. The setting is off by default, is shown only on such a
+game's sheet and still needs Camera motion (research). With it off, every game
+behaves as described above; the rule is `VirtualKinectTitle` in
+`kinect_title.h` (`include/xbox360ps5/kinect_optional.hpp`).
