@@ -336,7 +336,7 @@ index b6c5c54..dde95ff 100644
            if (apply_web(true) || ++web_tick % 600 == 0) publish_web(settings_title, game_name);
            xbox360ps5::motion::SetEnabled(settings.motion_phone != 0);
            xbox360ps5::motion::picture_wanted.store(settings.motion_picture != 0);  // fix 119
-+          xbox360ps5::power_guard::keep_awake.store(settings.keep_awake != 0);  // fix 242
++          xbox360ps5::power_guard::keep_awake.store(global.keep_awake != 0);  // fix 242
            input->Submit(sample);
            window.SubmitUiPad(sample);
            xbox360ps5::hang_watch::ui_loop.Mark(xbox360ps5::hang_watch::kUiPaint);

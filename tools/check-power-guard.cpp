@@ -19,7 +19,8 @@
 //      sceKernelLoadStartModule + sceKernelDlsym (never declared as imports: 1.0.2 imports
 //      neither), the thread's Loop, CallAll only on tick.call, Rebase after it (Called), the notice
 //      through xbox360ps5::Notify with its Tr text, the resumed line, Start after the logs are up
-//      with the loaded setting, the setting stored from the launcher's and the game's loops;
+//      with the loaded setting, the general setting (global) stored from the launcher's and the
+//      game's loops (the library over a game changes only global);
 //  (d) with the language folder as argument: the label, the hint, the short text and the notice in
 //      each of the 16 language files, translated outside English (the label and the notice keep
 //      the app's name); Polish "Nie usypiaj konsoli, gdy TrinityX360 jest otwarty".
@@ -273,9 +274,9 @@ void CheckWiring() {
   Expect(Has(gm, "            xbox360ps5::motion::picture_wanted.store(global.motion_picture != 0);  // fix 119\n"
                  "            xbox360ps5::power_guard::keep_awake.store(global.keep_awake != 0);  // fix 242\n"),
          "(c) the launcher's loop stores the setting");
-  Expect(Has(gm, "          xbox360ps5::power_guard::keep_awake.store(settings.keep_awake != 0);  // fix 242\n"
+  Expect(Has(gm, "          xbox360ps5::power_guard::keep_awake.store(global.keep_awake != 0);  // fix 242\n"
                  "          input->Submit(sample);\n"),
-         "(c) the game's loop stores the setting");
+         "(c) the game's loop stores the general setting (the library over a game changes only global)");
 }
 
 // A language file: "key = value", spaces written as \s.
