@@ -86,6 +86,7 @@ Back\sbutton = BACK\s버튼
 Background\sshaders = 백그라운드\s셰이더
 Basic = 기본
 Body\stype = 체형\s유형
+Boot\slog\s(boot.log) = 시작\s로그\s(boot.log)
 Bug\sreport\sfiles\s(.zip) = 버그\s신고\s파일\s(.zip)
 CAS\s(sharpening) = CAS(선명화)
 Camera\smotion\s(research) = 카메라\s모션(연구)

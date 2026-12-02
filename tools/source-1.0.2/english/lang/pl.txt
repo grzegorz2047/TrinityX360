@@ -86,6 +86,7 @@ Back\sbutton = Przycisk\sBack
 Background\sshaders = Shadery\sw\stle
 Basic = Prosty
 Body\stype = Budowa\sciała
+Boot\slog\s(boot.log) = Dziennik\sstartu\s(boot.log)
 Bug\sreport\sfiles\s(.zip) = Pliki\szgłoszenia\sbłędu\s(.zip)
 CAS\s(sharpening) = CAS\s(wyostrzanie)
 Camera\smotion\s(research) = Ruch\sz\skamery\s(badania)
