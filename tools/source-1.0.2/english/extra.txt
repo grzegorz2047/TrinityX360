@@ -499,6 +499,11 @@ Output = Saída
 # Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
 Press Circle again to exit %s = Pressione Círculo novamente para sair do %s
 Exit = Sair
+
+# Fix 241: the per-game option Phone as Kinect (optional Kinect), its help, and the notice when such a game asks for its Kinect with it off (%s is the option's name).
+Phone as Kinect (optional Kinect) = Celular como Kinect (Kinect opcional)
+The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = O celular serve como Kinect neste jogo, em que o Kinect é opcional. Requer Movimento por câmera (pesquisa) ligado. Alguns jogos podem travar com isto: nesse caso, desligue.
+This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = Este jogo pode usar o celular como Kinect: ligue %s nas configurações do jogo e inicie-o novamente.
 [added pt]
 Console storage = Armazenamento da consola
 Internal storage = Armazenamento interno
@@ -809,6 +814,11 @@ Output = Saída
 # Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
 Press Circle again to exit %s = Prima Círculo novamente para sair do %s
 Exit = Sair
+
+# Fix 241: the per-game option Phone as Kinect (optional Kinect), its help, and the notice when such a game asks for its Kinect with it off (%s is the option's name).
+Phone as Kinect (optional Kinect) = Telemóvel como Kinect (Kinect opcional)
+The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = O telemóvel serve de Kinect neste jogo, em que o Kinect é opcional. Requer Movimento por câmara (pesquisa) ativado. Alguns jogos podem bloquear com isto: nesse caso, desative.
+This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = Este jogo pode usar o telemóvel como Kinect: ative %s nas definições do jogo e inicie-o novamente.
 [added es]
 Console storage = Almacenamiento de la consola
 Internal storage = Almacenamiento interno
@@ -1119,6 +1129,11 @@ Output = Salida
 # Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
 Press Circle again to exit %s = Pulsa Círculo otra vez para salir de %s
 Exit = Salir
+
+# Fix 241: the per-game option Phone as Kinect (optional Kinect), its help, and the notice when such a game asks for its Kinect with it off (%s is the option's name).
+Phone as Kinect (optional Kinect) = Móvil como Kinect (Kinect opcional)
+The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = El móvil sirve de Kinect en este juego, en el que Kinect es opcional. Requiere Movimiento por cámara (investigación) activado. Algunos juegos pueden bloquearse con esto: en ese caso, desactívalo.
+This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = Este juego puede usar el móvil como Kinect: activa %s en los ajustes del juego y vuelve a iniciarlo.
 [added es-419]
 Console storage = Almacenamiento de la consola
 Internal storage = Almacenamiento interno
@@ -1429,6 +1444,11 @@ Output = Salida
 # Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
 Press Circle again to exit %s = Presiona Círculo otra vez para salir de %s
 Exit = Salir
+
+# Fix 241: the per-game option Phone as Kinect (optional Kinect), its help, and the notice when such a game asks for its Kinect with it off (%s is the option's name).
+Phone as Kinect (optional Kinect) = Celular como Kinect (Kinect opcional)
+The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = El celular funciona como Kinect en este juego, en el que Kinect es opcional. Requiere Movimiento por cámara (investigación) activado. Algunos juegos pueden bloquearse con esto: en ese caso, desactívalo.
+This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = Este juego puede usar el celular como Kinect: activa %s en los ajustes del juego y vuelve a iniciarlo.
 [added de]
 Console storage = Konsolenspeicher
 Internal storage = Interner Speicher
@@ -1739,6 +1759,11 @@ Output = Ausgabe
 # Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
 Press Circle again to exit %s = Drücke erneut Kreis, um %s zu beenden
 Exit = Beenden
+
+# Fix 241: the per-game option Phone as Kinect (optional Kinect), its help, and the notice when such a game asks for its Kinect with it off (%s is the option's name).
+Phone as Kinect (optional Kinect) = Handy als Kinect (optionales Kinect)
+The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = Das Handy dient in diesem Spiel als Kinect, in dem Kinect optional ist. Erfordert eingeschaltete Kamerabewegung (Forschung). Manche Spiele können damit hängen bleiben: dann ausschalten.
+This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = Dieses Spiel kann das Handy als Kinect nutzen: Schalte %s in den Spieleinstellungen ein und starte es neu.
 [added fr]
 Console storage = Stockage de la console
 Internal storage = Stockage interne
@@ -2049,6 +2074,11 @@ Output = Sortie
 # Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
 Press Circle again to exit %s = Appuyez à nouveau sur Rond pour quitter %s
 Exit = Quitter
+
+# Fix 241: the per-game option Phone as Kinect (optional Kinect), its help, and the notice when such a game asks for its Kinect with it off (%s is the option's name).
+Phone as Kinect (optional Kinect) = Téléphone comme Kinect (Kinect facultatif)
+The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = Le téléphone sert de Kinect dans ce jeu, où Kinect est facultatif. Nécessite Mouvement par caméra (recherche) activé. Certains jeux peuvent se bloquer avec : désactivez-le alors.
+This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = Ce jeu peut utiliser le téléphone comme Kinect : activez %s dans les paramètres du jeu, puis relancez-le.
 [added it]
 Console storage = Memoria della console
 Internal storage = Memoria interna
@@ -2359,6 +2389,11 @@ Output = Uscita
 # Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
 Press Circle again to exit %s = Premi di nuovo Cerchio per uscire da %s
 Exit = Esci
+
+# Fix 241: the per-game option Phone as Kinect (optional Kinect), its help, and the notice when such a game asks for its Kinect with it off (%s is the option's name).
+Phone as Kinect (optional Kinect) = Telefono come Kinect (Kinect opzionale)
+The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = Il telefono fa da Kinect in questo gioco, in cui Kinect è opzionale. Richiede Movimento con la fotocamera (ricerca) attivo. Alcuni giochi potrebbero bloccarsi: in tal caso disattivalo.
+This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = Questo gioco può usare il telefono come Kinect: attiva %s nelle impostazioni del gioco, poi riavvialo.
 [added ja]
 Console storage = 本体ストレージ
 Internal storage = 内部ストレージ
@@ -2669,6 +2704,11 @@ Output = 出力
 # Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
 Press Circle again to exit %s = もう一度○ボタンを押すと%sを終了します
 Exit = 終了
+
+# Fix 241: the per-game option Phone as Kinect (optional Kinect), its help, and the notice when such a game asks for its Kinect with it off (%s is the option's name).
+Phone as Kinect (optional Kinect) = スマホをKinectとして使用（Kinect任意）
+The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = Kinectが任意のこのゲームで、スマホをKinectとして使います。カメラによるモーション（研究）をオンにする必要があります。ゲームによってはフリーズすることがあります。その場合はオフにしてください。
+This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = このゲームはスマホをKinectとして使えます。ゲームの設定で%sをオンにしてから、もう一度起動してください。
 [added ko]
 Console storage = 본체 저장 공간
 Internal storage = 내부 저장 공간
@@ -2979,6 +3019,11 @@ Output = 출력
 # Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
 Press Circle again to exit %s = ○ 버튼을 한 번 더 누르면 %s이(가) 종료됩니다
 Exit = 종료
+
+# Fix 241: the per-game option Phone as Kinect (optional Kinect), its help, and the notice when such a game asks for its Kinect with it off (%s is the option's name).
+Phone as Kinect (optional Kinect) = 휴대폰을 Kinect로 사용(Kinect 선택)
+The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = Kinect가 선택 사항인 이 게임에서 휴대폰을 Kinect로 사용합니다. 카메라 모션(연구)을 켜야 합니다. 일부 게임은 멈출 수 있으니, 그러면 끄세요.
+This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = 이 게임은 휴대폰을 Kinect로 사용할 수 있습니다. 게임 설정에서 %s을(를) 켠 다음 다시 시작하세요.
 [added nl]
 Console storage = Consoleopslag
 Internal storage = Interne opslag
@@ -3289,6 +3334,11 @@ Output = Uitvoer
 # Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
 Press Circle again to exit %s = Druk nogmaals op Rondje om %s af te sluiten
 Exit = Afsluiten
+
+# Fix 241: the per-game option Phone as Kinect (optional Kinect), its help, and the notice when such a game asks for its Kinect with it off (%s is the option's name).
+Phone as Kinect (optional Kinect) = Telefoon als Kinect (optionele Kinect)
+The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = De telefoon dient als Kinect in deze game, waarin Kinect optioneel is. Vereist Beweging via camera (onderzoek) aan. Sommige games kunnen hierdoor vastlopen: zet het dan uit.
+This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = Deze game kan de telefoon als Kinect gebruiken: zet %s aan in de game-instellingen en start de game opnieuw.
 [added pl]
 Console storage = Pamięć konsoli
 Internal storage = Pamięć wewnętrzna
@@ -3599,6 +3649,11 @@ Output = Wyjście
 # Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
 Press Circle again to exit %s = Naciśnij kółko jeszcze raz, aby zamknąć %s
 Exit = Zamknij
+
+# Fix 241: the per-game option Phone as Kinect (optional Kinect), its help, and the notice when such a game asks for its Kinect with it off (%s is the option's name).
+Phone as Kinect (optional Kinect) = Telefon jako Kinect (Kinect opcjonalny)
+The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = Telefon służy jako Kinect w tej grze, w której Kinect jest opcjonalny. Wymaga włączonej opcji Ruch z kamery (badania). Niektóre gry mogą się z tym zawieszać: wtedy ją wyłącz.
+This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = Ta gra może używać telefonu jako Kinecta: włącz %s w ustawieniach gry, a potem uruchom ją ponownie.
 [added ru]
 Console storage = Память консоли
 Internal storage = Внутренняя память
@@ -3909,6 +3964,11 @@ Output = Вывод
 # Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
 Press Circle again to exit %s = Нажмите Круг ещё раз, чтобы закрыть %s
 Exit = Выход
+
+# Fix 241: the per-game option Phone as Kinect (optional Kinect), its help, and the notice when such a game asks for its Kinect with it off (%s is the option's name).
+Phone as Kinect (optional Kinect) = Телефон как Kinect (Kinect необязателен)
+The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = Телефон служит Kinect в этой игре, где Kinect необязателен. Нужно включить Движение с камеры (исследование). Некоторые игры могут с этим зависать: тогда выключите.
+This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = Эта игра может использовать телефон как Kinect: включите %s в настройках игры и запустите её снова.
 [added tr]
 Console storage = Konsol depolama alanı
 Internal storage = Dahili depolama
@@ -4219,6 +4279,11 @@ Output = Çıkış
 # Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
 Press Circle again to exit %s = %s uygulamasından çıkmak için Daire'ye tekrar basın
 Exit = Çıkış
+
+# Fix 241: the per-game option Phone as Kinect (optional Kinect), its help, and the notice when such a game asks for its Kinect with it off (%s is the option's name).
+Phone as Kinect (optional Kinect) = Kinect olarak telefon (isteğe bağlı Kinect)
+The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = Kinect'in isteğe bağlı olduğu bu oyunda telefon Kinect olarak kullanılır. Kamera ile hareket (araştırma) açık olmalıdır. Bazı oyunlar bununla donabilir: o zaman kapatın.
+This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = Bu oyun telefonu Kinect olarak kullanabilir: oyunun ayarlarında %s seçeneğini açın, ardından oyunu yeniden başlatın.
 [added zh-Hans]
 Console storage = 主机存储空间
 Internal storage = 内部存储空间
@@ -4529,6 +4594,11 @@ Output = 输出
 # Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
 Press Circle again to exit %s = 再次按圆圈键退出 %s
 Exit = 退出
+
+# Fix 241: the per-game option Phone as Kinect (optional Kinect), its help, and the notice when such a game asks for its Kinect with it off (%s is the option's name).
+Phone as Kinect (optional Kinect) = 手机作为 Kinect（可选 Kinect）
+The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = 在 Kinect 为可选的此游戏中，手机充当 Kinect。需要打开相机动作（研究）。部分游戏可能因此卡住：此时请关闭。
+This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = 此游戏可将手机用作 Kinect：请在游戏设置中打开%s，然后重新启动游戏。
 [added zh-Hant]
 Console storage = 主機儲存空間
 Internal storage = 內部儲存空間
@@ -4838,3 +4908,8 @@ Output = 輸出
 # Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
 Press Circle again to exit %s = 再次按圓圈鍵退出 %s
 Exit = 退出
+
+# Fix 241: the per-game option Phone as Kinect (optional Kinect), its help, and the notice when such a game asks for its Kinect with it off (%s is the option's name).
+Phone as Kinect (optional Kinect) = 手機作為 Kinect（選用 Kinect）
+The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = 在 Kinect 為選用的此遊戲中，手機充當 Kinect。需要開啟相機動作（研究）。部分遊戲可能因此卡住：此時請關閉。
+This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = 此遊戲可將手機用作 Kinect：請在遊戲設定中開啟%s，然後重新啟動遊戲。

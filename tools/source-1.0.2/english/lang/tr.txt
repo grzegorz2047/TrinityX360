@@ -459,6 +459,7 @@ Package\scopy\sfailed. = Paket\skopyalama\sbaşarısız\soldu.
 Patches = Yamalar
 Per\sgame = Oyuna\sgöre
 Performance = Performans
+Phone\sas\sKinect\s(optional\sKinect) = Kinect\solarak\stelefon\s(isteğe\sbağlı\sKinect)
 Phone\sor\scomputer:\s = Telefon\sveya\sbilgisayar:\s
 Phone:\s = Telefon:\s
 Picture\sand\ssmoothness = Görüntü\sve\sakıcılık
@@ -639,6 +640,7 @@ The\skind\sof\sdisplay\sthe\semulated\sconsole\sreports\sto\sthe\sgame.\sSome\sg
 The\sname\smust\sstart\swith\sa\sletter. = Ad\sbir\sharfle\sbaşlamalıdır.
 The\snext\sgame\syou\sstart\srecords\smore\sdetails.\sAfterwards\sa\sscreen\slists\sthe\sfiles\sto\sattach\sto\syour\sbug\sreport. = Başlatacağınız\sbir\ssonraki\soyun\sdaha\sfazla\sayrıntı\skaydeder.\sArdından\sbir\sekran,\shata\sbildiriminize\sekleyeceğiniz\sdosyaları\slisteler.
 The\spackage\sfile\sis\sdeleted\sfrom\sthis\sdrive.\sThis\scan't\sbe\sundone. = Paket\sdosyası\sbu\ssürücüden\ssilinir.\sBu\sişlem\sgeri\salınamaz.
+The\sphone\sserves\sas\sthe\sKinect\sin\sthis\sgame,\swhere\sKinect\sis\soptional.\sIt\sneeds\sCamera\smotion\s(research)\son.\sSome\sgames\smay\shang\swith\sit:\sthen\sturn\sit\soff. = Kinect'in\sisteğe\sbağlı\solduğu\sbu\soyunda\stelefon\sKinect\solarak\skullanılır.\sKamera\sile\shareket\s(araştırma)\saçık\solmalıdır.\sBazı\soyunlar\sbununla\sdonabilir:\so\szaman\skapatın.
 The\srate\sasked\sof\sthe\sPS5\svideo\soutput.\sUp\sto\s120\sHz\slets\s3x\sand\s4x\sshow\sone\sframe\sper\srefresh\son\sa\s120\sHz\sdisplay,\sand\sa\s60\sFPS\sgame\sbe\sshown\sat\s120.\sIt\sonly\sworks\sif\sthis\sinstallation\sdeclares\s120\sHz\s(param.json)\sand\sthe\sdisplay\saccepts\sit;\sotherwise\sthe\soutput\sstays\sat\s60\sHz\sby\sitself. = PS5\svideo\sçıkışından\sistenen\shız.\s120\sHz'e\skadar,\s3x\sve\s4x'in\s120\sHz\sekranda\sher\syenilemede\sbir\skare\sgöstermesini\sve\s60\sFPS'lik\sbir\soyunun\s120'de\sgösterilmesini\ssağlar.\sYalnızca\sbu\skurulum\s120\sHz\sbildiriyorsa\s(param.json)\sve\sekran\skabul\sediyorsa\sçalışır;\saksi\shalde\sçıkış\skendiliğinden\s60\sHz'de\skalır.
 The\sresolution\sthe\semulated\sXbox\s360\sreports\sto\sthe\sgame.\sAt\s480p\sor\s540p\ssome\sgames\sdraw\sfewer\spixels\sand\srun\slighter;\sat\s1080p\ssome\sdraw\smore\s(heavier).\sMany\sgames\signore\sit\sand\sstay\sat\s720p. = Emüle\sedilen\sXbox\s360'ın\soyuna\sbildirdiği\sçözünürlük.\s480p\sveya\s540p'de\sbazı\soyunlar\sdaha\saz\spiksel\sçizer\sve\sdaha\shafif\sçalışır;\s1080p'de\sbazıları\sdaha\sfazla\sçizer\s(daha\sağır).\sBirçok\soyun\sbunu\syok\ssayar\sve\s720p'de\skalır.
 The\sresolution\sthe\semulated\sXbox\s360\sreports\sto\sthe\sgame.\sAt\s480p\sor\s540p\ssome\sgames\sdraw\sfewer\spixels\sand\srun\slighter;\sat\s900p\sor\s1080p\ssome\sdraw\smore\s(sharper,\sheavier).\sMany\sgames\signore\sit\sand\sstay\sat\s720p. = Emüle\sedilen\sXbox\s360'ın\soyuna\sbildirdiği\sçözünürlük.\s480p\sveya\s540p'de\sbazı\soyunlar\sdaha\saz\spiksel\sçizer\sve\sdaha\shafif\sçalışır;\s900p\sveya\s1080p'de\sbazıları\sdaha\sfazla\sçizer\s(daha\snet,\sdaha\sağır).\sBirçok\soyun\sbunu\syok\ssayar\sve\s720p'de\skalır.
@@ -661,6 +663,7 @@ This\sdrive\shas\sboth\sPS5X360/saves\sand\sPS5X360Reloaded/saves.\sPS5X360Reloa
 This\sdrive\shas\sthis\sDLC\sboth\sOn\sand\sOff:\sremove\sone\sof\sthe\stwo\sfirst. = Bu\ssürücüde\sbu\sDLC\shem\sAçık\shem\sKapalı\solarak\svar:\sönce\sikisinden\sbirini\skaldırın.
 This\sfile\stype\scannot\sbe\suploaded\shere. = Bu\sdosya\stürü\sburaya\syüklenemez.
 This\sfolder\sis\snot\saccessible\sto\sthe\sapplication. = Bu\sklasöre\suygulama\serişemiyor.
+This\sgame\scan\suse\sthe\sphone\sas\sKinect:\sturn\son\s%s\sin\sthe\sgame's\ssettings,\sthen\sstart\sit\sagain. = Bu\soyun\stelefonu\sKinect\solarak\skullanabilir:\soyunun\sayarlarında\s%s\sseçeneğini\saçın,\sardından\soyunu\syeniden\sbaşlatın.
 This\sgame\sis\snot\sin\sthe\sinformation\sarchive\s(x360db). = Bu\soyun\sbilgi\sarşivinde\s(x360db)\syok.
 This\sgame\sopens\swith = Bu\soyun\sşununla\saçılır
 This\sgame\srequires\sKinect.\sTurn\son\sCamera\smotion\sin\sthe\sguide\s(Settings,\sControls),\sthen\sstart\sthe\sgame\sagain. = Bu\soyun\sKinect\sgerektirir.\sRehberde\s(Ayarlar,\sKontroller)\sCamera\smotion'ı\saçın\sve\soyunu\syeniden\sbaşlatın.

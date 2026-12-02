@@ -459,6 +459,7 @@ Package\scopy\sfailed. = Pakket\skopiëren\smislukt.
 Patches = Patches
 Per\sgame = Per\sgame
 Performance = Prestaties
+Phone\sas\sKinect\s(optional\sKinect) = Telefoon\sals\sKinect\s(optionele\sKinect)
 Phone\sor\scomputer:\s = Telefoon\sof\scomputer:\s
 Phone:\s = Telefoon:\s
 Picture\sand\ssmoothness = Beeld\sen\svloeiendheid
@@ -639,6 +640,7 @@ The\skind\sof\sdisplay\sthe\semulated\sconsole\sreports\sto\sthe\sgame.\sSome\sg
 The\sname\smust\sstart\swith\sa\sletter. = De\snaam\smoet\smet\seen\sletter\sbeginnen.
 The\snext\sgame\syou\sstart\srecords\smore\sdetails.\sAfterwards\sa\sscreen\slists\sthe\sfiles\sto\sattach\sto\syour\sbug\sreport. = Het\svolgende\sspel\sdat\sje\sstart,\sschrijft\smeer\sdetails\sop.\sDaarna\stoont\seen\sscherm\sde\sbestanden\svoor\sje\sfoutmelding.
 The\spackage\sfile\sis\sdeleted\sfrom\sthis\sdrive.\sThis\scan't\sbe\sundone. = Het\spakketbestand\swordt\svan\sdit\sstation\sgewist.\sDit\skan\sniet\songedaan\sworden\sgemaakt.
+The\sphone\sserves\sas\sthe\sKinect\sin\sthis\sgame,\swhere\sKinect\sis\soptional.\sIt\sneeds\sCamera\smotion\s(research)\son.\sSome\sgames\smay\shang\swith\sit:\sthen\sturn\sit\soff. = De\stelefoon\sdient\sals\sKinect\sin\sdeze\sgame,\swaarin\sKinect\soptioneel\sis.\sVereist\sBeweging\svia\scamera\s(onderzoek)\saan.\sSommige\sgames\skunnen\shierdoor\svastlopen:\szet\shet\sdan\suit.
 The\srate\sasked\sof\sthe\sPS5\svideo\soutput.\sUp\sto\s120\sHz\slets\s3x\sand\s4x\sshow\sone\sframe\sper\srefresh\son\sa\s120\sHz\sdisplay,\sand\sa\s60\sFPS\sgame\sbe\sshown\sat\s120.\sIt\sonly\sworks\sif\sthis\sinstallation\sdeclares\s120\sHz\s(param.json)\sand\sthe\sdisplay\saccepts\sit;\sotherwise\sthe\soutput\sstays\sat\s60\sHz\sby\sitself. = De\sfrequentie\sdie\saan\sde\svideo-uitvoer\svan\sde\sPS5\swordt\sgevraagd.\sTot\s120\sHz\slaat\s3x\sen\s4x\séén\sbeeld\sper\sverversing\stonen\sop\seen\s120\sHz-scherm,\sen\seen\sgame\svan\s60\sFPS\sop\s120\stonen.\sWerkt\salleen\sals\sdeze\sinstallatie\s120\sHz\sopgeeft\s(param.json)\sen\shet\sscherm\shet\saccepteert;\sanders\sblijft\sde\suitvoer\svanzelf\sop\s60\sHz.
 The\sresolution\sthe\semulated\sXbox\s360\sreports\sto\sthe\sgame.\sAt\s480p\sor\s540p\ssome\sgames\sdraw\sfewer\spixels\sand\srun\slighter;\sat\s1080p\ssome\sdraw\smore\s(heavier).\sMany\sgames\signore\sit\sand\sstay\sat\s720p. = De\sresolutie\sdie\sde\sgeëmuleerde\sXbox\s360\saan\sde\sgame\sdoorgeeft.\sBij\s480p\sof\s540p\stekenen\ssommige\sgames\sminder\spixels\sen\sdraaien\slichter;\sbij\s1080p\stekenen\ssommige\ser\smeer\s(zwaarder).\sVeel\sgames\snegeren\shet\sen\sblijven\sop\s720p.
 The\sresolution\sthe\semulated\sXbox\s360\sreports\sto\sthe\sgame.\sAt\s480p\sor\s540p\ssome\sgames\sdraw\sfewer\spixels\sand\srun\slighter;\sat\s900p\sor\s1080p\ssome\sdraw\smore\s(sharper,\sheavier).\sMany\sgames\signore\sit\sand\sstay\sat\s720p. = De\sresolutie\sdie\sde\sgeëmuleerde\sXbox\s360\saan\sde\sgame\sdoorgeeft.\sBij\s480p\sof\s540p\stekenen\ssommige\sgames\sminder\spixels\sen\sdraaien\slichter;\sbij\s900p\sof\s1080p\stekenen\ssommige\ser\smeer\s(scherper,\szwaarder).\sVeel\sgames\snegeren\shet\sen\sblijven\sop\s720p.
@@ -661,6 +663,7 @@ This\sdrive\shas\sboth\sPS5X360/saves\sand\sPS5X360Reloaded/saves.\sPS5X360Reloa
 This\sdrive\shas\sthis\sDLC\sboth\sOn\sand\sOff:\sremove\sone\sof\sthe\stwo\sfirst. = Dit\sstation\sheeft\sdeze\sDLC\szowel\sAan\sals\sUit:\sverwijder\seerst\seen\svan\sde\stwee.
 This\sfile\stype\scannot\sbe\suploaded\shere. = Dit\sbestandstype\skan\shier\sniet\sworden\sgeüpload.
 This\sfolder\sis\snot\saccessible\sto\sthe\sapplication. = Deze\smap\sis\sniet\stoegankelijk\svoor\sde\sapp.
+This\sgame\scan\suse\sthe\sphone\sas\sKinect:\sturn\son\s%s\sin\sthe\sgame's\ssettings,\sthen\sstart\sit\sagain. = Deze\sgame\skan\sde\stelefoon\sals\sKinect\sgebruiken:\szet\s%s\saan\sin\sde\sgame-instellingen\sen\sstart\sde\sgame\sopnieuw.
 This\sgame\sis\snot\sin\sthe\sinformation\sarchive\s(x360db). = Deze\sgame\sstaat\sniet\sin\shet\sinformatiearchief\s(x360db).
 This\sgame\sopens\swith = Deze\sgame\sstart\smet
 This\sgame\srequires\sKinect.\sTurn\son\sCamera\smotion\sin\sthe\sguide\s(Settings,\sControls),\sthen\sstart\sthe\sgame\sagain. = Deze\sgame\svereist\sKinect.\sSchakel\sCamera\smotion\sin\svia\sde\sgids\s(Instellingen,\sBesturing)\sen\sstart\sde\sgame\sopnieuw.

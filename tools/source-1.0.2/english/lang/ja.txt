@@ -459,6 +459,7 @@ Package\scopy\sfailed. = パッケージのコピーに失敗しました。
 Patches = パッチ
 Per\sgame = ゲームごと
 Performance = パフォーマンス
+Phone\sas\sKinect\s(optional\sKinect) = スマホをKinectとして使用（Kinect任意）
 Phone\sor\scomputer:\s = スマホまたはパソコン：\s
 Phone:\s = スマホ：\s
 Picture\sand\ssmoothness = 画質となめらかさ
@@ -639,6 +640,7 @@ The\skind\sof\sdisplay\sthe\semulated\sconsole\sreports\sto\sthe\sgame.\sSome\sg
 The\sname\smust\sstart\swith\sa\sletter. = 名前は文字で始めてください。
 The\snext\sgame\syou\sstart\srecords\smore\sdetails.\sAfterwards\sa\sscreen\slists\sthe\sfiles\sto\sattach\sto\syour\sbug\sreport. = 次に起動するゲームで、より詳しい記録を取ります。その後、不具合報告に添付するファイルが画面に表示されます。
 The\spackage\sfile\sis\sdeleted\sfrom\sthis\sdrive.\sThis\scan't\sbe\sundone. = このドライブからパッケージファイルが削除されます。元に戻すことはできません。
+The\sphone\sserves\sas\sthe\sKinect\sin\sthis\sgame,\swhere\sKinect\sis\soptional.\sIt\sneeds\sCamera\smotion\s(research)\son.\sSome\sgames\smay\shang\swith\sit:\sthen\sturn\sit\soff. = Kinectが任意のこのゲームで、スマホをKinectとして使います。カメラによるモーション（研究）をオンにする必要があります。ゲームによってはフリーズすることがあります。その場合はオフにしてください。
 The\srate\sasked\sof\sthe\sPS5\svideo\soutput.\sUp\sto\s120\sHz\slets\s3x\sand\s4x\sshow\sone\sframe\sper\srefresh\son\sa\s120\sHz\sdisplay,\sand\sa\s60\sFPS\sgame\sbe\sshown\sat\s120.\sIt\sonly\sworks\sif\sthis\sinstallation\sdeclares\s120\sHz\s(param.json)\sand\sthe\sdisplay\saccepts\sit;\sotherwise\sthe\soutput\sstays\sat\s60\sHz\sby\sitself. = PS5\sの映像出力に求めるレート。最大\s120\sHz\sにすると、120\sHz\sの画面で\s3x\sと\s4x\sが\s1\s回のリフレッシュごとに\s1\sフレームを表示でき、60\sFPS\sのゲームを\s120\sで表示できます。このインストールが\s120\sHz\sを宣言し（param.json）、画面が対応している場合のみ動作し、そうでなければ出力は自動的に\s60\sHz\sのままです。
 The\sresolution\sthe\semulated\sXbox\s360\sreports\sto\sthe\sgame.\sAt\s480p\sor\s540p\ssome\sgames\sdraw\sfewer\spixels\sand\srun\slighter;\sat\s1080p\ssome\sdraw\smore\s(heavier).\sMany\sgames\signore\sit\sand\sstay\sat\s720p. = エミュレートされた\sXbox\s360\sがゲームに伝える解像度。480p\sや\s540p\sでは一部のゲームが描画するピクセルが減って軽くなり、1080p\sでは増えます（重くなる）。多くのゲームは無視して\s720p\sのままです。
 The\sresolution\sthe\semulated\sXbox\s360\sreports\sto\sthe\sgame.\sAt\s480p\sor\s540p\ssome\sgames\sdraw\sfewer\spixels\sand\srun\slighter;\sat\s900p\sor\s1080p\ssome\sdraw\smore\s(sharper,\sheavier).\sMany\sgames\signore\sit\sand\sstay\sat\s720p. = エミュレートされた\sXbox\s360\sがゲームに伝える解像度。480p\sや\s540p\sでは一部のゲームが描画するピクセルが減って軽くなり、900p\sや\s1080p\sでは増えます（鮮明になるが重くなる）。多くのゲームは無視して\s720p\sのままです。
@@ -661,6 +663,7 @@ This\sdrive\shas\sboth\sPS5X360/saves\sand\sPS5X360Reloaded/saves.\sPS5X360Reloa
 This\sdrive\shas\sthis\sDLC\sboth\sOn\sand\sOff:\sremove\sone\sof\sthe\stwo\sfirst. = このドライブにはこの\sDLC\sがオンとオフの両方にあります。先にどちらかを削除してください。
 This\sfile\stype\scannot\sbe\suploaded\shere. = この種類のファイルはここにアップロードできません。
 This\sfolder\sis\snot\saccessible\sto\sthe\sapplication. = このフォルダーにはアプリからアクセスできません。
+This\sgame\scan\suse\sthe\sphone\sas\sKinect:\sturn\son\s%s\sin\sthe\sgame's\ssettings,\sthen\sstart\sit\sagain. = このゲームはスマホをKinectとして使えます。ゲームの設定で%sをオンにしてから、もう一度起動してください。
 This\sgame\sis\snot\sin\sthe\sinformation\sarchive\s(x360db). = このゲームは情報アーカイブ（x360db）にありません。
 This\sgame\sopens\swith = このゲームの起動設定
 This\sgame\srequires\sKinect.\sTurn\son\sCamera\smotion\sin\sthe\sguide\s(Settings,\sControls),\sthen\sstart\sthe\sgame\sagain. = このゲームには\sKinect\sが必要です。ガイド（設定、コントロール）で\sCamera\smotion\sをオンにしてから、ゲームを再起動してください。
