@@ -252,8 +252,8 @@ void CheckWiring() {
   const size_t sleep = Find(code, "std::this_thread::sleep_for(std::chrono::milliseconds(pg::kTickMs));", start_line);
   const size_t tick = Find(code, "const pg::Tick tick = loop.OnTick(xbox360ps5::hang_watch::NowMs(), on, pg::Any(calls));", sleep);
   const size_t notice = Find(code, "if (tick.wake_gap_ms) {\n      xbox360ps5::Notify({XBOX360PS5_PRODUCT_NAME,\n"
-                                   "                          xbox360ps5::Tr(\"The console was in rest mode. Save your game in the game first: "
-                                   "closing TrinityX360 now can freeze the PS5. Restarting the console is safer.\"),\n", tick);
+                                   "                          xbox360ps5::Tr(\"The console was in rest mode with TrinityX360 open. Save your game now: "
+                                   "closing the app or restarting the PS5 after rest mode can freeze the console.\"),\n", tick);
   const size_t resumed = Find(code, "XELOGW(\"{}\", pg::ResumedLine(tick.wake_gap_ms));", notice);
   const size_t call = Find(code, "if (tick.call) {\n      const pg::Results results = pg::CallAll(calls);", resumed);
   const size_t first = Find(code, "XELOGW(\"{}\", pg::FirstResultLine(results));", call);
@@ -303,8 +303,8 @@ void CheckLanguages(const fs::path& folder) {
   const std::string hint = "Rest mode with the app open can freeze the PS5 when the app is closed afterwards.";
   const std::string brief = "Stops the console from going to rest mode by itself while the app is open.";
   const std::string notice =
-      "The console was in rest mode. Save your game in the game first: closing TrinityX360 now can freeze the PS5. "
-      "Restarting the console is safer.";
+      "The console was in rest mode with TrinityX360 open. Save your game now: closing the app or restarting the PS5 "
+      "after rest mode can freeze the console.";
   for (const char* lang : kLangs) {
     const auto texts = ReadLanguage(folder / (std::string(lang) + ".txt"));
     for (const std::string& key : {label, hint, brief, notice}) {

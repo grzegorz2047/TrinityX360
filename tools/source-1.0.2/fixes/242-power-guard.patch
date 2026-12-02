@@ -294,7 +294,7 @@ index b6c5c54..dde95ff 100644
 +    const pg::Tick tick = loop.OnTick(xbox360ps5::hang_watch::NowMs(), on, pg::Any(calls));
 +    if (tick.wake_gap_ms) {
 +      xbox360ps5::Notify({XBOX360PS5_PRODUCT_NAME,
-+                          xbox360ps5::Tr("The console was in rest mode. Save your game in the game first: closing TrinityX360 now can freeze the PS5. Restarting the console is safer."),
++                          xbox360ps5::Tr("The console was in rest mode with TrinityX360 open. Save your game now: closing the app or restarting the PS5 after rest mode can freeze the console."),
 +                          "", false});
 +      XELOGW("{}", pg::ResumedLine(tick.wake_gap_ms));
 +    }
