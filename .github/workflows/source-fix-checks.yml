@@ -283,6 +283,7 @@ on:
       - 'tools/check-fps-resolution.cpp'
       - 'tools/check-null-device-cluster.cpp'
       - 'tools/check-display-request.cpp'
+      - 'tools/check-web-boot-log.cpp'
       - 'tools/check-xex-load-headers.cpp'
       - 'tools/check-cover-cache.cpp'
       - 'tools/check-resolve-slots.cpp'

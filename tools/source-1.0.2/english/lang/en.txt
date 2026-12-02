@@ -88,6 +88,7 @@ Back\sbutton = Back\sbutton
 Background\sshaders = Background\sshaders
 Basic = Basic
 Body\stype = Body\stype
+Boot\slog\s(boot.log) = Boot\slog\s(boot.log)
 Bug\sreport\sfiles\s(.zip) = Bug\sreport\sfiles\s(.zip)
 CAS\s(sharpening) = CAS\s(sharpening)
 Camera\smotion\s(research) = Camera\smotion\s(research)

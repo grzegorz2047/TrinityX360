@@ -509,6 +509,8 @@ Keep the console awake while TrinityX360 is open = Manter o console ativo enquan
 Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = O modo de repouso com o app aberto pode travar o PS5 quando o app for fechado depois.
 Stops the console from going to rest mode by itself while the app is open. = Impede que o console entre sozinho no modo de repouso enquanto o app estiver aberto.
 The console was in rest mode with TrinityX360 open. Save your game now: closing the app or restarting the PS5 after rest mode can freeze the console. = O console estava no modo de repouso com o TrinityX360 aberto. Salve seu jogo agora: fechar o aplicativo ou reiniciar o PS5 após o modo de repouso pode travar o console.
+# Fix 228: the web settings page's link to boot.log (Logs tab).
+Boot log (boot.log) = Registro de inicialização (boot.log)
 [added pt]
 Console storage = Armazenamento da consola
 Internal storage = Armazenamento interno
@@ -829,6 +831,8 @@ Keep the console awake while TrinityX360 is open = Manter a consola ativa enquan
 Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = O modo de repouso com a aplicação aberta pode bloquear a PS5 quando a aplicação for fechada depois.
 Stops the console from going to rest mode by itself while the app is open. = Impede que a consola entre sozinha em modo de repouso enquanto a aplicação estiver aberta.
 The console was in rest mode with TrinityX360 open. Save your game now: closing the app or restarting the PS5 after rest mode can freeze the console. = A consola esteve em modo de repouso com o TrinityX360 aberto. Guarde já o jogo: fechar a aplicação ou reiniciar a PS5 depois do modo de repouso pode bloquear a consola.
+# Fix 228: the web settings page's link to boot.log (Logs tab).
+Boot log (boot.log) = Registo de arranque (boot.log)
 [added es]
 Console storage = Almacenamiento de la consola
 Internal storage = Almacenamiento interno
@@ -1149,6 +1153,8 @@ Keep the console awake while TrinityX360 is open = Mantener la consola activa mi
 Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = El modo de reposo con la aplicación abierta puede bloquear la PS5 al cerrar la aplicación después.
 Stops the console from going to rest mode by itself while the app is open. = Evita que la consola entre sola en modo de reposo mientras la aplicación está abierta.
 The console was in rest mode with TrinityX360 open. Save your game now: closing the app or restarting the PS5 after rest mode can freeze the console. = La consola estuvo en modo de reposo con TrinityX360 abierto. Guarda la partida ahora: cerrar la aplicación o reiniciar la PS5 después del modo de reposo puede bloquear la consola.
+# Fix 228: the web settings page's link to boot.log (Logs tab).
+Boot log (boot.log) = Registro de inicio (boot.log)
 [added es-419]
 Console storage = Almacenamiento de la consola
 Internal storage = Almacenamiento interno
@@ -1469,6 +1475,8 @@ Keep the console awake while TrinityX360 is open = Mantener la consola activa mi
 Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = El modo de reposo con la app abierta puede congelar la PS5 al cerrar la app después.
 Stops the console from going to rest mode by itself while the app is open. = Evita que la consola entre sola en modo de reposo mientras la app está abierta.
 The console was in rest mode with TrinityX360 open. Save your game now: closing the app or restarting the PS5 after rest mode can freeze the console. = La consola estuvo en modo de reposo con TrinityX360 abierto. Guarda tu partida ahora: cerrar la aplicación o reiniciar la PS5 después del modo de reposo puede congelar la consola.
+# Fix 228: the web settings page's link to boot.log (Logs tab).
+Boot log (boot.log) = Registro de inicio (boot.log)
 [added de]
 Console storage = Konsolenspeicher
 Internal storage = Interner Speicher
@@ -1789,6 +1797,8 @@ Keep the console awake while TrinityX360 is open = Konsole wach halten, solange 
 Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = Der Ruhemodus bei geöffneter App kann die PS5 einfrieren, wenn die App danach geschlossen wird.
 Stops the console from going to rest mode by itself while the app is open. = Verhindert, dass die Konsole von selbst in den Ruhemodus wechselt, während die App geöffnet ist.
 The console was in rest mode with TrinityX360 open. Save your game now: closing the app or restarting the PS5 after rest mode can freeze the console. = Die Konsole war im Ruhemodus, während TrinityX360 geöffnet war. Speichere jetzt dein Spiel: Wenn du die App schließt oder die PS5 nach dem Ruhemodus neu startest, kann die Konsole einfrieren.
+# Fix 228: the web settings page's link to boot.log (Logs tab).
+Boot log (boot.log) = Startprotokoll (boot.log)
 [added fr]
 Console storage = Stockage de la console
 Internal storage = Stockage interne
@@ -2109,6 +2119,8 @@ Keep the console awake while TrinityX360 is open = Garder la console éveillée 
 Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = Le mode repos avec l'application ouverte peut figer la PS5 lorsque l'application est fermée ensuite.
 Stops the console from going to rest mode by itself while the app is open. = Empêche la console de passer d'elle-même en mode repos tant que l'application est ouverte.
 The console was in rest mode with TrinityX360 open. Save your game now: closing the app or restarting the PS5 after rest mode can freeze the console. = La console était en mode repos avec TrinityX360 ouvert. Sauvegardez votre partie maintenant : fermer l'application ou redémarrer la PS5 après le mode repos peut figer la console.
+# Fix 228: the web settings page's link to boot.log (Logs tab).
+Boot log (boot.log) = Journal de démarrage (boot.log)
 [added it]
 Console storage = Memoria della console
 Internal storage = Memoria interna
@@ -2429,6 +2441,8 @@ Keep the console awake while TrinityX360 is open = Mantieni la console attiva me
 Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = La modalità di riposo con l'app aperta può bloccare la PS5 quando l'app viene chiusa in seguito.
 Stops the console from going to rest mode by itself while the app is open. = Impedisce alla console di entrare da sola in modalità di riposo mentre l'app è aperta.
 The console was in rest mode with TrinityX360 open. Save your game now: closing the app or restarting the PS5 after rest mode can freeze the console. = La console era in modalità di riposo con TrinityX360 aperto. Salva subito la partita: chiudere l'app o riavviare la PS5 dopo la modalità di riposo può bloccare la console.
+# Fix 228: the web settings page's link to boot.log (Logs tab).
+Boot log (boot.log) = Registro di avvio (boot.log)
 [added ja]
 Console storage = 本体ストレージ
 Internal storage = 内部ストレージ
@@ -2749,6 +2763,8 @@ Keep the console awake while TrinityX360 is open = TrinityX360を開いている
 Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = アプリを開いたままレストモードにすると、後でアプリを閉じたときにPS5がフリーズすることがあります。
 Stops the console from going to rest mode by itself while the app is open. = アプリを開いている間、本体が自動でレストモードに入らないようにします。
 The console was in rest mode with TrinityX360 open. Save your game now: closing the app or restarting the PS5 after rest mode can freeze the console. = TrinityX360を開いたまま本体がレストモードになっていました。今すぐゲームをセーブしてください。レストモードの後にアプリを閉じたりPS5を再起動したりすると、本体がフリーズすることがあります。
+# Fix 228: the web settings page's link to boot.log (Logs tab).
+Boot log (boot.log) = 起動ログ (boot.log)
 [added ko]
 Console storage = 본체 저장 공간
 Internal storage = 내부 저장 공간
@@ -3069,6 +3085,8 @@ Keep the console awake while TrinityX360 is open = TrinityX360이 열려 있는 
 Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = 앱을 연 채로 휴식 모드에 들어가면 나중에 앱을 닫을 때 PS5가 멈출 수 있습니다.
 Stops the console from going to rest mode by itself while the app is open. = 앱이 열려 있는 동안 본체가 자동으로 휴식 모드에 들어가지 않게 합니다.
 The console was in rest mode with TrinityX360 open. Save your game now: closing the app or restarting the PS5 after rest mode can freeze the console. = TrinityX360이 열린 상태로 본체가 휴식 모드였습니다. 지금 게임을 저장하세요. 휴식 모드 후에 앱을 닫거나 PS5를 다시 시작하면 본체가 멈출 수 있습니다.
+# Fix 228: the web settings page's link to boot.log (Logs tab).
+Boot log (boot.log) = 시작 로그 (boot.log)
 [added nl]
 Console storage = Consoleopslag
 Internal storage = Interne opslag
@@ -3389,6 +3407,8 @@ Keep the console awake while TrinityX360 is open = Console wakker houden zolang 
 Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = De rustmodus met de app open kan de PS5 laten vastlopen als de app daarna wordt gesloten.
 Stops the console from going to rest mode by itself while the app is open. = Voorkomt dat de console vanzelf naar de rustmodus gaat zolang de app open is.
 The console was in rest mode with TrinityX360 open. Save your game now: closing the app or restarting the PS5 after rest mode can freeze the console. = De console stond in de rustmodus terwijl TrinityX360 open was. Sla nu je spel op: de app sluiten of de PS5 opnieuw opstarten na de rustmodus kan de console laten vastlopen.
+# Fix 228: the web settings page's link to boot.log (Logs tab).
+Boot log (boot.log) = Opstartlogboek (boot.log)
 [added pl]
 Console storage = Pamięć konsoli
 Internal storage = Pamięć wewnętrzna
@@ -3709,6 +3729,8 @@ Keep the console awake while TrinityX360 is open = Nie usypiaj konsoli, gdy Trin
 Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = Tryb spoczynku przy otwartej aplikacji może zawiesić PS5 po jej późniejszym zamknięciu.
 Stops the console from going to rest mode by itself while the app is open. = Konsola nie przejdzie sama w tryb spoczynku, gdy aplikacja jest otwarta.
 The console was in rest mode with TrinityX360 open. Save your game now: closing the app or restarting the PS5 after rest mode can freeze the console. = Konsola była w trybie spoczynku z otwartym TrinityX360. Zapisz teraz postęp w grze: zamknięcie aplikacji albo ponowne uruchomienie PS5 po spoczynku może zawiesić konsolę.
+# Fix 228: the web settings page's link to boot.log (Logs tab).
+Boot log (boot.log) = Dziennik startu (boot.log)
 [added ru]
 Console storage = Память консоли
 Internal storage = Внутренняя память
@@ -4029,6 +4051,8 @@ Keep the console awake while TrinityX360 is open = Не переводить к�
 Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = Режим покоя при открытом приложении может привести к зависанию PS5 при последующем закрытии приложения.
 Stops the console from going to rest mode by itself while the app is open. = Консоль не перейдёт в режим покоя сама, пока приложение открыто.
 The console was in rest mode with TrinityX360 open. Save your game now: closing the app or restarting the PS5 after rest mode can freeze the console. = Консоль была в режиме покоя с открытым TrinityX360. Сохраните игру сейчас: закрытие приложения или перезапуск PS5 после режима покоя может привести к зависанию консоли.
+# Fix 228: the web settings page's link to boot.log (Logs tab).
+Boot log (boot.log) = Журнал запуска (boot.log)
 [added tr]
 Console storage = Konsol depolama alanı
 Internal storage = Dahili depolama
@@ -4349,6 +4373,8 @@ Keep the console awake while TrinityX360 is open = TrinityX360 açıkken konsolu
 Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = Uygulama açıkken dinlenme modu, uygulama sonradan kapatıldığında PS5'in donmasına neden olabilir.
 Stops the console from going to rest mode by itself while the app is open. = Uygulama açıkken konsolun kendiliğinden dinlenme moduna geçmesini önler.
 The console was in rest mode with TrinityX360 open. Save your game now: closing the app or restarting the PS5 after rest mode can freeze the console. = Konsol, TrinityX360 açıkken dinlenme modundaydı. Oyununuzu şimdi kaydedin: dinlenme modundan sonra uygulamayı kapatmak veya PS5'i yeniden başlatmak konsolu dondurabilir.
+# Fix 228: the web settings page's link to boot.log (Logs tab).
+Boot log (boot.log) = Başlatma günlüğü (boot.log)
 [added zh-Hans]
 Console storage = 主机存储空间
 Internal storage = 内部存储空间
@@ -4669,6 +4695,8 @@ Keep the console awake while TrinityX360 is open = TrinityX360 打开时保持�
 Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = 在应用打开时进入待机模式，之后关闭应用可能会导致 PS5 死机。
 Stops the console from going to rest mode by itself while the app is open. = 应用打开时，主机不会自动进入待机模式。
 The console was in rest mode with TrinityX360 open. Save your game now: closing the app or restarting the PS5 after rest mode can freeze the console. = 主机曾在 TrinityX360 打开时处于待机模式。请立即存档：待机模式后关闭应用或重新启动 PS5 可能会导致主机死机。
+# Fix 228: the web settings page's link to boot.log (Logs tab).
+Boot log (boot.log) = 启动日志 (boot.log)
 [added zh-Hant]
 Console storage = 主機儲存空間
 Internal storage = 內部儲存空間
@@ -4988,3 +5016,5 @@ Keep the console awake while TrinityX360 is open = TrinityX360 開啟時保持�
 Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = 在應用程式開啟時進入休眠模式，之後關閉應用程式可能會導致 PS5 當機。
 Stops the console from going to rest mode by itself while the app is open. = 應用程式開啟時，主機不會自動進入休眠模式。
 The console was in rest mode with TrinityX360 open. Save your game now: closing the app or restarting the PS5 after rest mode can freeze the console. = 主機曾在 TrinityX360 開啟時處於休眠模式。請立即存檔：休眠模式後關閉應用程式或重新啟動 PS5 可能會導致主機當機。
+# Fix 228: the web settings page's link to boot.log (Logs tab).
+Boot log (boot.log) = 啟動日誌 (boot.log)

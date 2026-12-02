@@ -86,6 +86,7 @@ Back\sbutton = Back\sdüğmesi
 Background\sshaders = Arka\splan\sgölgelendiricileri
 Basic = Basit
 Body\stype = Vücut\stipi
+Boot\slog\s(boot.log) = Başlatma\sgünlüğü\s(boot.log)
 Bug\sreport\sfiles\s(.zip) = Hata\sbildirimi\sdosyaları\s(.zip)
 CAS\s(sharpening) = CAS\s(keskinleştirme)
 Camera\smotion\s(research) = Kamera\sile\shareket\s(araştırma)
