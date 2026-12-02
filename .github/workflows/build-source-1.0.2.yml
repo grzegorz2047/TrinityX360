@@ -344,6 +344,21 @@ jobs:
             exit 1
           fi
 
+      # Fixes 250-251 (issue #89): smb-helper.elf, the network-share helper. libsmb2 is
+      # LGPL-2.1-or-later, so it lives in this separate program (tools/source-1.0.2/smb-helper),
+      # never in eboot.bin; the eboot streams it to the local payload loader when a share is used.
+      # Non-fatal in a test build (the artifact simply lacks it); a release needs it.
+      - name: Build the network-share helper (libsmb2, LGPL-2.1, separate program)
+        continue-on-error: ${{ inputs.release != true }}
+        run: |
+          set -euo pipefail
+          sdk=.deps/references/PS5_Vulkan/.deps/native/ps5-payload-sdk
+          bash tools/source-1.0.2/smb-helper/build-smb-helper.sh "$sdk" build/src102-out
+          if [[ "${{ inputs.release == true }}" == true && ! -s build/src102-out/smb-helper.elf ]]; then
+            echo "::error::a release needs build/src102-out/smb-helper.elf (fix 251)"
+            exit 1
+          fi
+
       - name: Save compiler cache
         if: always()
         uses: actions/cache/save@v4
@@ -441,6 +456,8 @@ jobs:
             build/src102-out/kinect-fake-relay.elf
             build/src102-out/lapy.elf
             build/src102-out/helper/*
+            build/src102-out/smb-helper.elf
+            build/src102-out/smb-helper/*
             build/src102-out/lang/*.txt
             build/src102/SOURCES.json
             build/src102-build.log

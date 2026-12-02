@@ -173,6 +173,9 @@ TOOLCHAIN = package.toolchain_pins(package.WORKFLOW.read_text(encoding='utf-8'))
 # A stand-in for the build's lapy.elf (fix 186): an ELF header and a marker.
 LAPY = b'\x7fELF\x02\x01\x01\x09' + b'lapy helper fixture\n'
 LAPY_PINS = package.lapy_pins()
+# Fixes 250-251: a stand-in for the build's smb-helper.elf.
+SMB = b'\x7fELF\x02\x01\x01\x09' + b'smb helper fixture\n'
+SMB_PIN = package.smb_pin()
 
 
 def base_files():
@@ -221,7 +224,7 @@ def base_zip(path):
 def build(**changes):
     args = dict(base_files=base_files(), eboot=eboot(), lang=dict(LANG), sources=json.loads(SOURCES_BYTES),
                 version=VERSION, source_url=SOURCE_URL, date=DATE, toolchain=TOOLCHAIN,
-                sources_sha=sha(SOURCES_BYTES), lapy_elf=LAPY)
+                sources_sha=sha(SOURCES_BYTES), lapy_elf=LAPY, smb_helper_elf=SMB)
     args.update(changes)
     return package.build(**args)
 
@@ -245,7 +248,8 @@ def check_files(files, base_sha=package.BASE_ZIP_SHA256):
                     for p in (REPO / 'assets' / skin).glob('*.png')}
     added = {f'licenses/PS5X360-{VERSION}-NOTICE.txt', 'licenses/GPL-3.0.txt',
              'licenses/MBEDTLS-3.6.7-LICENSE.txt', 'licenses/CACERT-MPL-2.0.txt', 'assets/lang/pt-BR.txt',
-             'licenses/PS5X360-MIT.txt', 'licenses/LAPY-LGPL-2.1.txt', 'licenses/LAPY-MIT.txt', 'lapy.elf'}
+             'licenses/PS5X360-MIT.txt', 'licenses/LAPY-LGPL-2.1.txt', 'licenses/LAPY-MIT.txt', 'lapy.elf',
+             'licenses/LIBSMB2-LGPL-2.1.txt', 'licenses/LIBSMB2-COPYING.txt', 'smb-helper.elf'}
     expected = ({name[len(B):] for name in base}
                 - {'readback-auto.off', 'licenses/PS5X360-OPT-NOTICE.txt', 'AUTOLOG.md'}
                 | repo_assets | added)
@@ -256,6 +260,7 @@ def check_files(files, base_sha=package.BASE_ZIP_SHA256):
     # eboot.bin byte for byte; untouched files byte for byte.
     assert files[P + 'eboot.bin'] == eboot()
     assert files[P + 'lapy.elf'] == LAPY
+    assert files[P + 'smb-helper.elf'] == SMB
     for name in ('assets/fonts/font.ttf', 'licenses/WOLFSSL-GPL-3.txt', 'CREDITS.md',
                  'licenses/PS5X360-NOTICE.txt', 'KINECT-source-and-licenses.zip', 'tools/kinect-tracker.elf'):
         assert files[P + name] == base[B + name], name
@@ -381,7 +386,7 @@ def check_files(files, base_sha=package.BASE_ZIP_SHA256):
     assert release['title_id'] == 'PPSA83600' and release['title_name'] == 'TrinityX360'
     assert release['content_version'] == CONTENT_VERSION
     assert release['executable_sha256'] == sha(eboot())
-    assert release['helpers'] == {'lapy.elf': sha(LAPY)}
+    assert release['helpers'] == {'lapy.elf': sha(LAPY), 'smb-helper.elf': sha(SMB)}
     assert release['candidate'] is False and release['published'] is True
     assert release['candidate_id'] == 'src-' + sha(eboot())[:8]
     assert release['build'] == 'source'
@@ -432,11 +437,18 @@ def check_files(files, base_sha=package.BASE_ZIP_SHA256):
                    'not linked into eboot.bin', 'tools/source-1.0.2/lapy-daemon',
                    'https://github.com/mpereiraesaa/PS5-Lapy-JB-Daemon commit ' + LAPY_PINS[0]['commit'],
                    'https://github.com/mpereiraesaa/prospero-win commit ' + LAPY_PINS[1]['commit'],
-                   'PS5-Lapy-JB-Daemon, prospero-win, PS5_PayloadSDK', 'lapy.elf, VERSION',
+                   'PS5-Lapy-JB-Daemon, prospero-win, PS5_PayloadSDK',
                    # lapy.elf links the payload SDK's GPL-3.0-or-later runtime: GPL-3.0-or-later as a
                    # whole, its Lapy parts LGPL-2.1-or-later and MIT (Arksama).
                    'so lapy.elf as a whole is distributed under the GNU GPL version 3 or later',
-                   'licenses/LAPY-MIT.txt', 'Arksama (Team PHU)', 'relax-single-thread.py'):
+                   'licenses/LAPY-MIT.txt', 'Arksama (Team PHU)', 'relax-single-thread.py',
+                   # Fixes 250-251: the separate network-share helper with libsmb2, its licences,
+                   # hash, pin and where its source is.
+                   'smb-helper.elf', sha(SMB), 'licenses/LIBSMB2-LGPL-2.1.txt', 'licenses/LIBSMB2-COPYING.txt',
+                   'https://github.com/sahlberg/libsmb2 commit ' + SMB_PIN['commit'],
+                   'so smb-helper.elf as a whole is\n    distributed under the GNU GPL version 3 or later',
+                   'tools/source-1.0.2/smb-helper', 'RSA Data Security, Inc. MD4', 'lapy.elf, smb-helper.elf, VERSION',
+                   'libsmb2 for smb-helper.elf'):
         assert needle in text, needle
     assert 'code is MIT (LICENSE)' not in text
     assert 'complete source tree' not in text
@@ -506,12 +518,14 @@ def main():
         digest = sha(base_zip(zip_path))
         (tmp / 'eboot.bin').write_bytes(eboot())
         (tmp / 'lapy.elf').write_bytes(LAPY)
+        (tmp / 'smb-helper.elf').write_bytes(SMB)
         (tmp / 'SOURCES.json').write_bytes(SOURCES_BYTES)
         (tmp / 'lang').mkdir()
         for name, data in LANG.items():
             (tmp / 'lang' / name).write_bytes(data)
         argv = ['--base-zip', str(zip_path), '--eboot', str(tmp / 'eboot.bin'), '--lang-dir', str(tmp / 'lang'),
                 '--sources-json', str(tmp / 'SOURCES.json'), '--lapy-elf', str(tmp / 'lapy.elf'),
+                '--smb-helper-elf', str(tmp / 'smb-helper.elf'),
                 '--version', VERSION, '--source-url', SOURCE_URL, '--date', DATE]
         stdout = sys.stdout
         try:
@@ -649,6 +663,10 @@ def main():
         refused('no lapy.elf: the build did not make the helper', lapy_elf=None)
         refused('lapy.elf is not an ELF file', lapy_elf=b'MZ' + LAPY[4:])
         refused('base package already has lapy.elf', base_files=dict(base_files(), **{B + 'lapy.elf': LAPY}))
+        refused('no smb-helper.elf: the build did not make the network-share helper', smb_helper_elf=None)
+        refused('smb-helper.elf is not an ELF file', smb_helper_elf=b'MZ' + SMB[4:])
+        refused('base package already has smb-helper.elf',
+                base_files=dict(base_files(), **{B + 'smb-helper.elf': SMB}))
         (other / 'docs/release-notes').mkdir(parents=True)
         (other / 'docs/release-notes/v1.0.8.md').write_bytes(b'## TrinityX360 v1.0.8\n')
         assert build(repo_root=other)[P + 'RELEASE_NOTES.md'] == b'## TrinityX360 v1.0.8\n'

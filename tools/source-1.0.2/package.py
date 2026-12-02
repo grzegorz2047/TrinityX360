@@ -43,6 +43,8 @@ installed app and keeps its saves. This script:
     this repository over the base's pictures of the same names;
   * adds lapy.elf, the build's optional helper of "Unlimited write speed (root)" (fix 186, a
     separate program: tools/source-1.0.2/lapy-daemon), after checking it is an ELF;
+  * adds smb-helper.elf, the network-share helper (fixes 250-251, a separate program with
+    libsmb2, LGPL-2.1-or-later: tools/source-1.0.2/smb-helper), after checking it is an ELF;
   * writes VERSION, RELEASE.json (a source build), licenses/PS5X360-<version>-NOTICE.txt (the
     GPL-3.0 notice), the licence texts the official package lacks (tools/source-1.0.2/licenses),
     and MANIFEST.json;
@@ -135,6 +137,10 @@ LICENCES = [
      '5749785c8bdefafcb5d798270ed0a967036fe2ca63dcedade1627565dfef81d2'),
     ('LAPY-MIT.txt', 'licenses/LAPY-MIT.txt',
      '5ef18e95f617c9d3a2674cc3256f5c0d6ec2f794a57e9e40f2185dd454c9f8da'),
+    ('LIBSMB2-LGPL-2.1.txt', 'licenses/LIBSMB2-LGPL-2.1.txt',
+     'dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551'),
+    ('LIBSMB2-COPYING.txt', 'licenses/LIBSMB2-COPYING.txt',
+     'fd87b0d474243809ec4b41c6c8e4a6563c143e5c1e1f4039adc54c0151babf76'),
 ]
 # Fix 186: the optional helper of "Unlimited write speed (root)", lapy.elf, a separate program
 # that eboot.bin sends to the console's ELF loader only when the option is on. It links the payload
@@ -143,6 +149,12 @@ LICENCES = [
 # Its upstream pins (the helper and the client the eboot's port/vendor/lapy is adapted from).
 LAPY_MANIFEST = HERE / 'lapy-daemon/manifest.json'
 LAPY_TARGET = 'lapy.elf'
+# Fixes 250-251 (issue #89): the network-share helper, smb-helper.elf, a separate program that
+# eboot.bin sends to the console's ELF loader when a network share is used. It holds libsmb2
+# (LGPL-2.1-or-later) and links the payload SDK's GPL-3.0-or-later runtime, so it is
+# GPL-3.0-or-later as a whole; libsmb2 keeps its licence, our helper_main.c is MIT.
+SMB_MANIFEST = HERE / 'smb-helper/manifest.json'
+SMB_TARGET = 'smb-helper.elf'
 
 # (file in tools/source-1.0.2/package-art, path in the package, (width, height), SHA-256); see
 # package-art/README.md. The sizes are the official package's.
@@ -537,6 +549,21 @@ def lapy_pins():
     return pins
 
 
+def smb_pin():
+    """libsmb2's pin in smb-helper/manifest.json, with repo and a 40-hex commit."""
+    pin = json.loads(SMB_MANIFEST.read_text(encoding='utf-8'))['upstream']['libsmb2']
+    if not re.fullmatch(r'[0-9a-f]{40}', pin.get('commit', '')) or not pin.get('repo', '').startswith('https://'):
+        fail(f'{SMB_MANIFEST.name}: no repo and 40-hex commit for libsmb2')
+    return pin
+
+
+def check_smb_helper(smb_helper_elf):
+    if smb_helper_elf is None:
+        fail('no smb-helper.elf: the build did not make the network-share helper (fix 251)')
+    if not smb_helper_elf.startswith(b'\x7fELF'):
+        fail('smb-helper.elf is not an ELF file')
+
+
 def check_lapy(lapy_elf):
     if lapy_elf is None:
         fail('no lapy.elf: the build did not make the helper of "Unlimited write speed (root)" (fix 186)')
@@ -544,9 +571,10 @@ def check_lapy(lapy_elf):
         fail('lapy.elf is not an ELF file')
 
 
-def notice(version, date, repo, commit, eboot_sha, sources, toolchain, sources_sha, lapy_sha):
+def notice(version, date, repo, commit, eboot_sha, sources, toolchain, sources_sha, lapy_sha, smb_sha):
     release = f'{repo}/releases/tag/v{version}'
     helper, client = lapy_pins()
+    libsmb2 = smb_pin()
     names = source_names(version)
     tarball, toolchain_tar, scripts = names['tarball'], names['toolchain'], names['scripts']
     drops = '\n'.join(f'        {info["asset"]} ({tag})  sha256 {info["sha256"]}'
@@ -627,7 +655,7 @@ Corresponding source (GPL-3.0 section 6)
     sign it (radv-link.sh and ps5-native-tool from PS5_Vulkan). Their source is those public
     repositories at the commits listed under Toolchain above, attached as {toolchain_tar}
     (PS5_Vulkan, PS5_Mesa and PS5_PayloadSDK without .git, and PINS.txt; with PS5-Lapy-JB-Daemon
-    and prospero-win for lapy.elf, below).
+    and prospero-win for lapy.elf, and libsmb2 for smb-helper.elf, below).
 
 lapy.elf
     The optional helper of "Unlimited write speed (root)" (fix 186), sha256 {lapy_sha}: a
@@ -643,6 +671,23 @@ lapy.elf
     Copyright (c) 2026 Arksama (Team PHU) (licenses/LAPY-MIT.txt). Its upstream source at that
     commit, the client's (prospero-win) and the payload SDK's are in {toolchain_tar}
     (PS5-Lapy-JB-Daemon, prospero-win, PS5_PayloadSDK).
+
+smb-helper.elf
+    The network-share helper (fixes 250-251: games on an SMB share), sha256 {smb_sha}: a
+    separate program, not linked into eboot.bin, which eboot.bin sends to the console's ELF
+    loader when a network share is used, and talks to over 127.0.0.1 with TrinityX360's own
+    protocol (smb_protocol.h, MIT). It is built from libsmb2
+    {libsmb2['repo']} commit {libsmb2['commit']} (unmodified)
+    with tools/source-1.0.2/smb-helper (build-smb-helper.sh, helper_main.c, config-ps5/config.h)
+    in {scripts}, and the payload SDK of the Toolchain above. It links that SDK's runtime
+    (GPL-3.0-or-later, licenses/NATIVE-RUNTIME-GPL-3.txt), so smb-helper.elf as a whole is
+    distributed under the GNU GPL version 3 or later (licenses/GPL-3.0.txt). Its parts keep their
+    own licences as well: libsmb2 is LGPL-2.1-or-later (licenses/LIBSMB2-LGPL-2.1.txt, and its
+    COPYING in licenses/LIBSMB2-COPYING.txt; a few of its files are public domain or carry the
+    RSA Data Security, Inc. MD4 Message-Digest Algorithm and RFC 4634 notices, listed per file
+    in tools/source-1.0.2/smb-helper/manifest.json), and helper_main.c is MIT. libsmb2 at that
+    commit is in {toolchain_tar} (libsmb2); anyone may rebuild the helper with a changed
+    libsmb2 and replace smb-helper.elf.
 
 Not linked into this eboot.bin
     The OpenGL renderer stack (Vulkan only), the physical USB Kinect and its relay, and the disc
@@ -662,7 +707,7 @@ Other files
     dlc/README.md and updates/README.md name {PREFIX} instead, AUTOLOG.md is left out),
     assets/lang/*.txt (English-keyed, tools/source-1.0.2/english/lang),
     assets/presets.txt, assets/config/*.toml, assets/patches/*.patch.toml and the home screen's
-    icons assets/skin/*.png and assets/skin-dark/*.png (from the repository), lapy.elf, VERSION, RELEASE.json, MANIFEST.json, this notice, the licence files above
+    icons assets/skin/*.png and assets/skin-dark/*.png (from the repository), lapy.elf, smb-helper.elf, VERSION, RELEASE.json, MANIFEST.json, this notice, the licence files above
     (tools/source-1.0.2/licenses/README.md says where each came from) and LICENSE: the official
     LICENSE, the MIT License, is in licenses/PS5X360-MIT.txt under a header, and LICENSE is the
     GPL-3.0 text.
@@ -671,7 +716,7 @@ Other files
 
 
 def build(base_files, eboot, lang, sources, version, source_url, date, toolchain, sources_sha,
-          repo_root=ROOT, lapy_elf=None):
+          repo_root=ROOT, lapy_elf=None, smb_helper_elf=None):
     """The package's files ({zip name under PPSA83600/: bytes}) from the official base's files
     (under PPSA50011/). `sources` is the parsed SOURCES.json and `sources_sha` the SHA-256 of its
     bytes."""
@@ -679,6 +724,7 @@ def build(base_files, eboot, lang, sources, version, source_url, date, toolchain
     repo, commit = parse_source_url(source_url)
     check_eboot(eboot, version)
     check_lapy(lapy_elf)
+    check_smb_helper(smb_helper_elf)
     check_sources(sources, version)
     english_lang(lang)
     outside = sorted(name for name in base_files if not name.startswith(BASE_PREFIX))
@@ -707,6 +753,9 @@ def build(base_files, eboot, lang, sources, version, source_url, date, toolchain
     if PREFIX + LAPY_TARGET in files:
         fail(f'base package already has {LAPY_TARGET}')
     files[PREFIX + LAPY_TARGET] = lapy_elf
+    if PREFIX + SMB_TARGET in files:
+        fail(f'base package already has {SMB_TARGET}')
+    files[PREFIX + SMB_TARGET] = smb_helper_elf
     for name in base_lang:
         del files[name]
     for name, data in sorted(lang.items()):
@@ -739,14 +788,15 @@ def build(base_files, eboot, lang, sources, version, source_url, date, toolchain
 
     files[PREFIX + 'VERSION'] = (version + '\n').encode()
     files[PREFIX + f'licenses/PS5X360-{version}-NOTICE.txt'] = notice(
-        version, date, repo, commit, eboot_sha, sources, toolchain, sources_sha, sha256(lapy_elf))
+        version, date, repo, commit, eboot_sha, sources, toolchain, sources_sha, sha256(lapy_elf),
+        sha256(smb_helper_elf))
     files[PREFIX + 'RELEASE.json'] = (json.dumps({
         'version': version,
         'title_id': TITLE_ID,
         'title_name': TITLE_NAME,
         'content_version': content_version(version),
         'executable_sha256': eboot_sha,
-        'helpers': {LAPY_TARGET: sha256(lapy_elf)},
+        'helpers': {LAPY_TARGET: sha256(lapy_elf), SMB_TARGET: sha256(smb_helper_elf)},
         'candidate': False,
         'published': True,
         'candidate_id': f'src-{eboot_sha[:8]}',
@@ -819,6 +869,8 @@ def main(argv=None):
     parser.add_argument('--sources-json', type=Path, required=True, help='SOURCES.json of the build')
     parser.add_argument('--lapy-elf', type=Path, required=True,
                         help='lapy.elf of the build (fix 186, src102-out/lapy.elf)')
+    parser.add_argument('--smb-helper-elf', type=Path, required=True,
+                        help='smb-helper.elf of the build (fix 251, src102-out/smb-helper.elf)')
     parser.add_argument('--version', required=True, help='release version X.Y.Z')
     parser.add_argument('--source-url', required=True,
                         help='https://<host>/<owner>/<repo>/tree/<commit> the build was made from')
@@ -834,7 +886,8 @@ def main(argv=None):
     lang = {path.name: path.read_bytes() for path in sorted(args.lang_dir.glob('*.txt'))}
     files = build(base_files, args.eboot.read_bytes(), lang, sources, version, args.source_url,
                   modification_date(args.date), toolchain_pins(WORKFLOW.read_text(encoding='utf-8')),
-                  sha256(sources_bytes), lapy_elf=args.lapy_elf.read_bytes())
+                  sha256(sources_bytes), lapy_elf=args.lapy_elf.read_bytes(),
+                  smb_helper_elf=args.smb_helper_elf.read_bytes())
     digest = write_package(files, args.out_dir)
     out_zip = args.out_dir / f'{TITLE_ID}.zip'
     print(json.dumps({'version': version, 'title_id': TITLE_ID, 'content_version': content_version(version),

@@ -292,6 +292,12 @@ on:
       - 'tools/check-circle-exit.cpp'
       - 'tools/check-kinect-optional.cpp'
       - 'tools/check-power-guard.cpp'
+      - 'tools/check-smb-protocol.cpp'
+      - 'tools/check-net-share-store.cpp'
+      - 'tools/check-net-read-ahead.cpp'
+      - 'tools/check-net-share-web.cpp'
+      - 'tools/check-smb-helper-samba.*'
+      - 'licenses/LIBSMB2-*'
       - 'assets/patches/**'
       - 'tools/check-nui-device-status.cpp'
       - 'tools/check-kernel-timer.cpp'
@@ -344,6 +350,16 @@ jobs:
             sudo apt-get install -y --no-install-recommends ccache lld-18
           fi
 
+      # Fixes 250-251 (issue #89): check-smb-helper-samba.sh runs the network-share helper against
+      # a real Samba server on 127.0.0.1:4445.
+      - name: Samba for the network-share helper check
+        run: |
+          if ! command -v smbd >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends samba
+          fi
+          sudo systemctl stop smbd nmbd 2>/dev/null || true
+
       - name: Restore the source drops
         uses: actions/cache@v4
         with:
@@ -366,6 +382,7 @@ jobs:
           export CCACHE_DIR=$HOME/.cache/ccache CCACHE_MAXSIZE=2G CCACHE_BASEDIR=$GITHUB_WORKSPACE
           export CCACHE_COMPILERCHECK=content CCACHE_SLOPPINESS=time_macros
           clang++-18 --version | head -1
+          export TXSM_SAMBA_REQUIRED=1  # fixes 250-251: the helper's Samba check must run here
           bash tools/source-1.0.2/run-fix-checks.sh build/src102
           ccache -s || true
 
