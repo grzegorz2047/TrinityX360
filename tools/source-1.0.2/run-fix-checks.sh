@@ -286,6 +286,7 @@ checks=(
   check-god-multidisc.cpp          # fix 239
   check-circle-exit.cpp            # fix 240
   check-kinect-optional.cpp        # fix 241
+  check-power-guard.cpp            # fix 242
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -335,6 +336,7 @@ declare -A arguments=(
   [check-fps-resolution.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-circle-exit.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-kinect-optional.cpp]="$repo/tools/source-1.0.2/english/lang"
+  [check-power-guard.cpp]="$repo/tools/source-1.0.2/english/lang"
 )
 # The fix each of these checks belongs to: when a test build leaves that fix out
 # (assemble.py --skip-fix, SOURCES.json fixes_skipped) its check is not run.
@@ -550,6 +552,7 @@ declare -A fix_of=(
   [check-god-multidisc.cpp]=239
   [check-circle-exit.cpp]=240
   [check-kinect-optional.cpp]=241
+  [check-power-guard.cpp]=242
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
 # line in build/fix-checks/<check>.includes for compile-one.sh.

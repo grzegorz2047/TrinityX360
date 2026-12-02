@@ -504,6 +504,11 @@ Exit = Sair
 Phone as Kinect (optional Kinect) = Celular como Kinect (Kinect opcional)
 The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = O celular serve como Kinect neste jogo, em que o Kinect é opcional. Requer Movimento por câmera (pesquisa) ligado. Alguns jogos podem travar com isto: nesse caso, desligue.
 This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = Este jogo pode usar o celular como Kinect: ligue %s nas configurações do jogo e inicie-o novamente.
+# Fix 242 (issue #96): Settings > System, the power guard (label, hint, short text) and the notice after a wake from rest mode.
+Keep the console awake while TrinityX360 is open = Manter o console ativo enquanto o TrinityX360 estiver aberto
+Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = O modo de repouso com o app aberto pode travar o PS5 quando o app for fechado depois.
+Stops the console from going to rest mode by itself while the app is open. = Impede que o console entre sozinho no modo de repouso enquanto o app estiver aberto.
+The console was in rest mode. Save your game in the game first: closing TrinityX360 now can freeze the PS5. Restarting the console is safer. = O console estava no modo de repouso. Salve seu jogo primeiro: fechar o TrinityX360 agora pode travar o PS5. Reiniciar o console é mais seguro.
 [added pt]
 Console storage = Armazenamento da consola
 Internal storage = Armazenamento interno
@@ -819,6 +824,11 @@ Exit = Sair
 Phone as Kinect (optional Kinect) = Telemóvel como Kinect (Kinect opcional)
 The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = O telemóvel serve de Kinect neste jogo, em que o Kinect é opcional. Requer Movimento por câmara (pesquisa) ativado. Alguns jogos podem bloquear com isto: nesse caso, desative.
 This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = Este jogo pode usar o telemóvel como Kinect: ative %s nas definições do jogo e inicie-o novamente.
+# Fix 242 (issue #96): Settings > System, the power guard (label, hint, short text) and the notice after a wake from rest mode.
+Keep the console awake while TrinityX360 is open = Manter a consola ativa enquanto o TrinityX360 estiver aberto
+Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = O modo de repouso com a aplicação aberta pode bloquear a PS5 quando a aplicação for fechada depois.
+Stops the console from going to rest mode by itself while the app is open. = Impede que a consola entre sozinha em modo de repouso enquanto a aplicação estiver aberta.
+The console was in rest mode. Save your game in the game first: closing TrinityX360 now can freeze the PS5. Restarting the console is safer. = A consola esteve em modo de repouso. Guarde primeiro o jogo: fechar o TrinityX360 agora pode bloquear a PS5. Reiniciar a consola é mais seguro.
 [added es]
 Console storage = Almacenamiento de la consola
 Internal storage = Almacenamiento interno
@@ -1134,6 +1144,11 @@ Exit = Salir
 Phone as Kinect (optional Kinect) = Móvil como Kinect (Kinect opcional)
 The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = El móvil sirve de Kinect en este juego, en el que Kinect es opcional. Requiere Movimiento por cámara (investigación) activado. Algunos juegos pueden bloquearse con esto: en ese caso, desactívalo.
 This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = Este juego puede usar el móvil como Kinect: activa %s en los ajustes del juego y vuelve a iniciarlo.
+# Fix 242 (issue #96): Settings > System, the power guard (label, hint, short text) and the notice after a wake from rest mode.
+Keep the console awake while TrinityX360 is open = Mantener la consola activa mientras TrinityX360 esté abierto
+Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = El modo de reposo con la aplicación abierta puede bloquear la PS5 al cerrar la aplicación después.
+Stops the console from going to rest mode by itself while the app is open. = Evita que la consola entre sola en modo de reposo mientras la aplicación está abierta.
+The console was in rest mode. Save your game in the game first: closing TrinityX360 now can freeze the PS5. Restarting the console is safer. = La consola estuvo en modo de reposo. Guarda primero la partida: cerrar TrinityX360 ahora puede bloquear la PS5. Es más seguro reiniciar la consola.
 [added es-419]
 Console storage = Almacenamiento de la consola
 Internal storage = Almacenamiento interno
@@ -1449,6 +1464,11 @@ Exit = Salir
 Phone as Kinect (optional Kinect) = Celular como Kinect (Kinect opcional)
 The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = El celular funciona como Kinect en este juego, en el que Kinect es opcional. Requiere Movimiento por cámara (investigación) activado. Algunos juegos pueden bloquearse con esto: en ese caso, desactívalo.
 This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = Este juego puede usar el celular como Kinect: activa %s en los ajustes del juego y vuelve a iniciarlo.
+# Fix 242 (issue #96): Settings > System, the power guard (label, hint, short text) and the notice after a wake from rest mode.
+Keep the console awake while TrinityX360 is open = Mantener la consola activa mientras TrinityX360 esté abierto
+Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = El modo de reposo con la app abierta puede congelar la PS5 al cerrar la app después.
+Stops the console from going to rest mode by itself while the app is open. = Evita que la consola entre sola en modo de reposo mientras la app está abierta.
+The console was in rest mode. Save your game in the game first: closing TrinityX360 now can freeze the PS5. Restarting the console is safer. = La consola estuvo en modo de reposo. Guarda primero tu partida: cerrar TrinityX360 ahora puede congelar la PS5. Es más seguro reiniciar la consola.
 [added de]
 Console storage = Konsolenspeicher
 Internal storage = Interner Speicher
@@ -1764,6 +1784,11 @@ Exit = Beenden
 Phone as Kinect (optional Kinect) = Handy als Kinect (optionales Kinect)
 The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = Das Handy dient in diesem Spiel als Kinect, in dem Kinect optional ist. Erfordert eingeschaltete Kamerabewegung (Forschung). Manche Spiele können damit hängen bleiben: dann ausschalten.
 This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = Dieses Spiel kann das Handy als Kinect nutzen: Schalte %s in den Spieleinstellungen ein und starte es neu.
+# Fix 242 (issue #96): Settings > System, the power guard (label, hint, short text) and the notice after a wake from rest mode.
+Keep the console awake while TrinityX360 is open = Konsole wach halten, solange TrinityX360 geöffnet ist
+Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = Der Ruhemodus bei geöffneter App kann die PS5 einfrieren, wenn die App danach geschlossen wird.
+Stops the console from going to rest mode by itself while the app is open. = Verhindert, dass die Konsole von selbst in den Ruhemodus wechselt, während die App geöffnet ist.
+The console was in rest mode. Save your game in the game first: closing TrinityX360 now can freeze the PS5. Restarting the console is safer. = Die Konsole war im Ruhemodus. Speichere zuerst im Spiel: Wenn du TrinityX360 jetzt schließt, kann die PS5 einfrieren. Ein Neustart der Konsole ist sicherer.
 [added fr]
 Console storage = Stockage de la console
 Internal storage = Stockage interne
@@ -2079,6 +2104,11 @@ Exit = Quitter
 Phone as Kinect (optional Kinect) = Téléphone comme Kinect (Kinect facultatif)
 The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = Le téléphone sert de Kinect dans ce jeu, où Kinect est facultatif. Nécessite Mouvement par caméra (recherche) activé. Certains jeux peuvent se bloquer avec : désactivez-le alors.
 This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = Ce jeu peut utiliser le téléphone comme Kinect : activez %s dans les paramètres du jeu, puis relancez-le.
+# Fix 242 (issue #96): Settings > System, the power guard (label, hint, short text) and the notice after a wake from rest mode.
+Keep the console awake while TrinityX360 is open = Garder la console éveillée tant que TrinityX360 est ouvert
+Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = Le mode repos avec l'application ouverte peut figer la PS5 lorsque l'application est fermée ensuite.
+Stops the console from going to rest mode by itself while the app is open. = Empêche la console de passer d'elle-même en mode repos tant que l'application est ouverte.
+The console was in rest mode. Save your game in the game first: closing TrinityX360 now can freeze the PS5. Restarting the console is safer. = La console était en mode repos. Sauvegardez d'abord votre partie dans le jeu : fermer TrinityX360 maintenant peut figer la PS5. Redémarrer la console est plus sûr.
 [added it]
 Console storage = Memoria della console
 Internal storage = Memoria interna
@@ -2394,6 +2424,11 @@ Exit = Esci
 Phone as Kinect (optional Kinect) = Telefono come Kinect (Kinect opzionale)
 The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = Il telefono fa da Kinect in questo gioco, in cui Kinect è opzionale. Richiede Movimento con la fotocamera (ricerca) attivo. Alcuni giochi potrebbero bloccarsi: in tal caso disattivalo.
 This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = Questo gioco può usare il telefono come Kinect: attiva %s nelle impostazioni del gioco, poi riavvialo.
+# Fix 242 (issue #96): Settings > System, the power guard (label, hint, short text) and the notice after a wake from rest mode.
+Keep the console awake while TrinityX360 is open = Mantieni la console attiva mentre TrinityX360 è aperto
+Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = La modalità di riposo con l'app aperta può bloccare la PS5 quando l'app viene chiusa in seguito.
+Stops the console from going to rest mode by itself while the app is open. = Impedisce alla console di entrare da sola in modalità di riposo mentre l'app è aperta.
+The console was in rest mode. Save your game in the game first: closing TrinityX360 now can freeze the PS5. Restarting the console is safer. = La console era in modalità di riposo. Salva prima la partita nel gioco: chiudere TrinityX360 ora può bloccare la PS5. Riavviare la console è più sicuro.
 [added ja]
 Console storage = 本体ストレージ
 Internal storage = 内部ストレージ
@@ -2709,6 +2744,11 @@ Exit = 終了
 Phone as Kinect (optional Kinect) = スマホをKinectとして使用（Kinect任意）
 The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = Kinectが任意のこのゲームで、スマホをKinectとして使います。カメラによるモーション（研究）をオンにする必要があります。ゲームによってはフリーズすることがあります。その場合はオフにしてください。
 This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = このゲームはスマホをKinectとして使えます。ゲームの設定で%sをオンにしてから、もう一度起動してください。
+# Fix 242 (issue #96): Settings > System, the power guard (label, hint, short text) and the notice after a wake from rest mode.
+Keep the console awake while TrinityX360 is open = TrinityX360を開いている間は本体をレストモードにしない
+Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = アプリを開いたままレストモードにすると、後でアプリを閉じたときにPS5がフリーズすることがあります。
+Stops the console from going to rest mode by itself while the app is open. = アプリを開いている間、本体が自動でレストモードに入らないようにします。
+The console was in rest mode. Save your game in the game first: closing TrinityX360 now can freeze the PS5. Restarting the console is safer. = 本体はレストモードでした。まずゲーム内でセーブしてください。今TrinityX360を閉じるとPS5がフリーズすることがあります。本体を再起動するほうが安全です。
 [added ko]
 Console storage = 본체 저장 공간
 Internal storage = 내부 저장 공간
@@ -3024,6 +3064,11 @@ Exit = 종료
 Phone as Kinect (optional Kinect) = 휴대폰을 Kinect로 사용(Kinect 선택)
 The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = Kinect가 선택 사항인 이 게임에서 휴대폰을 Kinect로 사용합니다. 카메라 모션(연구)을 켜야 합니다. 일부 게임은 멈출 수 있으니, 그러면 끄세요.
 This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = 이 게임은 휴대폰을 Kinect로 사용할 수 있습니다. 게임 설정에서 %s을(를) 켠 다음 다시 시작하세요.
+# Fix 242 (issue #96): Settings > System, the power guard (label, hint, short text) and the notice after a wake from rest mode.
+Keep the console awake while TrinityX360 is open = TrinityX360이 열려 있는 동안 본체를 휴식 모드로 전환하지 않기
+Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = 앱을 연 채로 휴식 모드에 들어가면 나중에 앱을 닫을 때 PS5가 멈출 수 있습니다.
+Stops the console from going to rest mode by itself while the app is open. = 앱이 열려 있는 동안 본체가 자동으로 휴식 모드에 들어가지 않게 합니다.
+The console was in rest mode. Save your game in the game first: closing TrinityX360 now can freeze the PS5. Restarting the console is safer. = 본체가 휴식 모드였습니다. 먼저 게임에서 저장하세요. 지금 TrinityX360을 닫으면 PS5가 멈출 수 있습니다. 본체를 다시 시작하는 것이 더 안전합니다.
 [added nl]
 Console storage = Consoleopslag
 Internal storage = Interne opslag
@@ -3339,6 +3384,11 @@ Exit = Afsluiten
 Phone as Kinect (optional Kinect) = Telefoon als Kinect (optionele Kinect)
 The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = De telefoon dient als Kinect in deze game, waarin Kinect optioneel is. Vereist Beweging via camera (onderzoek) aan. Sommige games kunnen hierdoor vastlopen: zet het dan uit.
 This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = Deze game kan de telefoon als Kinect gebruiken: zet %s aan in de game-instellingen en start de game opnieuw.
+# Fix 242 (issue #96): Settings > System, the power guard (label, hint, short text) and the notice after a wake from rest mode.
+Keep the console awake while TrinityX360 is open = Console wakker houden zolang TrinityX360 open is
+Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = De rustmodus met de app open kan de PS5 laten vastlopen als de app daarna wordt gesloten.
+Stops the console from going to rest mode by itself while the app is open. = Voorkomt dat de console vanzelf naar de rustmodus gaat zolang de app open is.
+The console was in rest mode. Save your game in the game first: closing TrinityX360 now can freeze the PS5. Restarting the console is safer. = De console stond in de rustmodus. Sla eerst je spel op in de game: TrinityX360 nu sluiten kan de PS5 laten vastlopen. De console opnieuw opstarten is veiliger.
 [added pl]
 Console storage = Pamięć konsoli
 Internal storage = Pamięć wewnętrzna
@@ -3654,6 +3704,11 @@ Exit = Zamknij
 Phone as Kinect (optional Kinect) = Telefon jako Kinect (Kinect opcjonalny)
 The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = Telefon służy jako Kinect w tej grze, w której Kinect jest opcjonalny. Wymaga włączonej opcji Ruch z kamery (badania). Niektóre gry mogą się z tym zawieszać: wtedy ją wyłącz.
 This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = Ta gra może używać telefonu jako Kinecta: włącz %s w ustawieniach gry, a potem uruchom ją ponownie.
+# Fix 242 (issue #96): Settings > System, the power guard (label, hint, short text) and the notice after a wake from rest mode.
+Keep the console awake while TrinityX360 is open = Nie usypiaj konsoli, gdy TrinityX360 jest otwarty
+Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = Tryb spoczynku przy otwartej aplikacji może zawiesić PS5 po jej późniejszym zamknięciu.
+Stops the console from going to rest mode by itself while the app is open. = Konsola nie przejdzie sama w tryb spoczynku, gdy aplikacja jest otwarta.
+The console was in rest mode. Save your game in the game first: closing TrinityX360 now can freeze the PS5. Restarting the console is safer. = Konsola była w trybie spoczynku. Najpierw zapisz postęp w grze: zamknięcie TrinityX360 teraz może zawiesić PS5. Bezpieczniej jest uruchomić konsolę ponownie.
 [added ru]
 Console storage = Память консоли
 Internal storage = Внутренняя память
@@ -3969,6 +4024,11 @@ Exit = Выход
 Phone as Kinect (optional Kinect) = Телефон как Kinect (Kinect необязателен)
 The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = Телефон служит Kinect в этой игре, где Kinect необязателен. Нужно включить Движение с камеры (исследование). Некоторые игры могут с этим зависать: тогда выключите.
 This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = Эта игра может использовать телефон как Kinect: включите %s в настройках игры и запустите её снова.
+# Fix 242 (issue #96): Settings > System, the power guard (label, hint, short text) and the notice after a wake from rest mode.
+Keep the console awake while TrinityX360 is open = Не переводить консоль в режим покоя, пока открыт TrinityX360
+Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = Режим покоя при открытом приложении может привести к зависанию PS5 при последующем закрытии приложения.
+Stops the console from going to rest mode by itself while the app is open. = Консоль не перейдёт в режим покоя сама, пока приложение открыто.
+The console was in rest mode. Save your game in the game first: closing TrinityX360 now can freeze the PS5. Restarting the console is safer. = Консоль была в режиме покоя. Сначала сохраните игру: закрытие TrinityX360 сейчас может привести к зависанию PS5. Безопаснее перезапустить консоль.
 [added tr]
 Console storage = Konsol depolama alanı
 Internal storage = Dahili depolama
@@ -4284,6 +4344,11 @@ Exit = Çıkış
 Phone as Kinect (optional Kinect) = Kinect olarak telefon (isteğe bağlı Kinect)
 The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = Kinect'in isteğe bağlı olduğu bu oyunda telefon Kinect olarak kullanılır. Kamera ile hareket (araştırma) açık olmalıdır. Bazı oyunlar bununla donabilir: o zaman kapatın.
 This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = Bu oyun telefonu Kinect olarak kullanabilir: oyunun ayarlarında %s seçeneğini açın, ardından oyunu yeniden başlatın.
+# Fix 242 (issue #96): Settings > System, the power guard (label, hint, short text) and the notice after a wake from rest mode.
+Keep the console awake while TrinityX360 is open = TrinityX360 açıkken konsolu uyanık tut
+Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = Uygulama açıkken dinlenme modu, uygulama sonradan kapatıldığında PS5'in donmasına neden olabilir.
+Stops the console from going to rest mode by itself while the app is open. = Uygulama açıkken konsolun kendiliğinden dinlenme moduna geçmesini önler.
+The console was in rest mode. Save your game in the game first: closing TrinityX360 now can freeze the PS5. Restarting the console is safer. = Konsol dinlenme modundaydı. Önce oyunda kaydedin: TrinityX360'ı şimdi kapatmak PS5'i dondurabilir. Konsolu yeniden başlatmak daha güvenlidir.
 [added zh-Hans]
 Console storage = 主机存储空间
 Internal storage = 内部存储空间
@@ -4599,6 +4664,11 @@ Exit = 退出
 Phone as Kinect (optional Kinect) = 手机作为 Kinect（可选 Kinect）
 The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = 在 Kinect 为可选的此游戏中，手机充当 Kinect。需要打开相机动作（研究）。部分游戏可能因此卡住：此时请关闭。
 This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = 此游戏可将手机用作 Kinect：请在游戏设置中打开%s，然后重新启动游戏。
+# Fix 242 (issue #96): Settings > System, the power guard (label, hint, short text) and the notice after a wake from rest mode.
+Keep the console awake while TrinityX360 is open = TrinityX360 打开时保持主机唤醒
+Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = 在应用打开时进入待机模式，之后关闭应用可能会导致 PS5 死机。
+Stops the console from going to rest mode by itself while the app is open. = 应用打开时，主机不会自动进入待机模式。
+The console was in rest mode. Save your game in the game first: closing TrinityX360 now can freeze the PS5. Restarting the console is safer. = 主机曾处于待机模式。请先在游戏中存档：现在关闭 TrinityX360 可能会导致 PS5 死机。重新启动主机更安全。
 [added zh-Hant]
 Console storage = 主機儲存空間
 Internal storage = 內部儲存空間
@@ -4913,3 +4983,8 @@ Exit = 退出
 Phone as Kinect (optional Kinect) = 手機作為 Kinect（選用 Kinect）
 The phone serves as the Kinect in this game, where Kinect is optional. It needs Camera motion (research) on. Some games may hang with it: then turn it off. = 在 Kinect 為選用的此遊戲中，手機充當 Kinect。需要開啟相機動作（研究）。部分遊戲可能因此卡住：此時請關閉。
 This game can use the phone as Kinect: turn on %s in the game's settings, then start it again. = 此遊戲可將手機用作 Kinect：請在遊戲設定中開啟%s，然後重新啟動遊戲。
+# Fix 242 (issue #96): Settings > System, the power guard (label, hint, short text) and the notice after a wake from rest mode.
+Keep the console awake while TrinityX360 is open = TrinityX360 開啟時保持主機喚醒
+Rest mode with the app open can freeze the PS5 when the app is closed afterwards. = 在應用程式開啟時進入休眠模式，之後關閉應用程式可能會導致 PS5 當機。
+Stops the console from going to rest mode by itself while the app is open. = 應用程式開啟時，主機不會自動進入休眠模式。
+The console was in rest mode. Save your game in the game first: closing TrinityX360 now can freeze the PS5. Restarting the console is safer. = 主機曾處於休眠模式。請先在遊戲中存檔：現在關閉 TrinityX360 可能會導致 PS5 當機。重新啟動主機較安全。

@@ -10,7 +10,7 @@
 //  (b) the launcher's table (src/launcher.cpp): every option the guide shows is decided by its
 //      flag; the ones kept for every game are exactly the console's own (the interface sounds and
 //      their volume, Sound, the touchpad click, Show FPS, achievement notifications, Smooth
-//      gradients), and the ones the report named (video rate, anisotropic filtering) and Game
+//      gradients, and with fix 242 the console kept awake), and the ones the report named (video rate, anisotropic filtering) and Game
 //      volume are kept for the game;
 //  (c) a game's file cannot hold an option without the flag (LoadGameOverrides drops it), which
 //      is why those stay general;
@@ -89,8 +89,13 @@ void CheckTable() {
     if (row.when != "live" || row.key == "detailed_logs" || row.key == "bug_report") continue;
     (gq::WhereToKeep(row.per_game, true) == gq::Keep::game ? game : general).insert(row.key);
   }
-  const std::set<std::string> console_own = {"dither",        "mute",     "ui_sounds",         "ui_sound_volume",
-                                             "touchpad_menu", "show_fps", "achievement_toasts"};
+  std::set<std::string> console_own = {"dither",        "mute",     "ui_sounds",         "ui_sound_volume",
+                                       "touchpad_menu", "show_fps", "achievement_toasts"};
+#if __has_include("xbox360ps5/power_guard.hpp")
+  // Fix 242: "Keep the console awake while TrinityX360 is open" is the console's own (no
+  // per-game flag); a tree without fix 242 has neither the header nor the row.
+  console_own.insert("keep_awake");
+#endif
   Expect(general == console_own,
          "(b) the guide keeps for every game exactly the console's own options (a new option without the per-game "
          "flag needs a decision here)");

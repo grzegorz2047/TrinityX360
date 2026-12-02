@@ -1,0 +1,357 @@
+diff --git a/include/xbox360ps5/launcher.hpp b/include/xbox360ps5/launcher.hpp
+index 4503a18..0ae003a 100644
+--- a/include/xbox360ps5/launcher.hpp
++++ b/include/xbox360ps5/launcher.hpp
+@@ -135,6 +135,9 @@ struct Settings {
+   // System.
+   int achievement_toasts = 1;
+   int web_page = 1;             // The settings page for a phone on the same network.
++  // Fix 242 (issue #96, power_guard.hpp): while the app is open the console does not go to rest
++  // mode by itself (its idle timer). On by default, global-only, live.
++  int keep_awake = 1;
+   int arcade_full = 0;          // Arcade packages run with their full-version licence.
+   // Fix 27: where a game saves without asking. 0 asks every time, 1 the console's storage,
+   // 2 and on one drive slot each (storage::SaveDriveDeviceId: /mnt/ext0-ext3, /mnt/usb0-usb7).
+diff --git a/include/xbox360ps5/option_groups.hpp b/include/xbox360ps5/option_groups.hpp
+index faa47d8..09df980 100644
+--- a/include/xbox360ps5/option_groups.hpp
++++ b/include/xbox360ps5/option_groups.hpp
+@@ -127,6 +127,7 @@ inline constexpr Entry kEntries[] = {
+     {"show_fps", Group::other, nullptr, nullptr},
+     {"achievement_toasts", Group::other, nullptr, nullptr},
+     {"web_page", Group::other, nullptr, nullptr},
++    {"keep_awake", Group::other, nullptr, nullptr},  // fix 242
+     {"arcade_full", Group::other, nullptr, nullptr},
+     {"save_drive", Group::other, nullptr, nullptr},
+     {"detailed_logs", Group::other, nullptr, nullptr},
+@@ -313,6 +314,7 @@ inline constexpr Brief kBriefs[] = {
+     {"motion_picture", "Sends the phone camera's picture to games that show the camera."},
+     {"show_fps", "Shows the frames per second in a corner."},
+     {"achievement_toasts", "Shows a notification when you unlock an achievement."},
++    {"keep_awake", "Stops the console from going to rest mode by itself while the app is open."},  // fix 242
+     {"save_drive", "Where the game keeps its saves."},
+ };
+ inline const char* BriefOf(std::string_view key) {
+diff --git a/include/xbox360ps5/power_guard.hpp b/include/xbox360ps5/power_guard.hpp
+new file mode 100644
+index 0000000..a475639
+--- /dev/null
++++ b/include/xbox360ps5/power_guard.hpp
+@@ -0,0 +1,197 @@
++// SPDX-License-Identifier: MIT
++// Fix 242 (tools/source-1.0.2/fixes/242-power-guard.patch, issue #96): the power guard and the
++// wake notice.
++//
++// After a rest mode with a homebrew app open, closing the app (PS button > Close Application) can
++// freeze the whole PS5. It happens with no game running and with other homebrew apps too, so it is
++// not this app's own teardown; closing the app before the rest avoids it. The report began with the
++// console going to rest by itself (its idle timer) during a game. This header keeps the decisions,
++// free of the rest of the title, so tools/check-power-guard.cpp drives them with fake times:
++//   * Scheduler: while the app is open and the setting (Settings > System, "Keep the console awake
++//     while TrinityX360 is open", key keep_awake, on by default) is on, the system's own reset of
++//     its rest timer is called every kGuardIntervalMs: sceSystemServicePowerTick and
++//     sceShellCoreUtilResetAutoPowerDownTimer, each when the console's library has it. They are
++//     looked up at run time (sceKernelLoadStartModule + sceKernelDlsym, as fix 190 and
++//     platform/ps5/notify.cpp do): 1.0.2 imports neither, and an import the firmware leaves
++//     unresolved is a call to address 0. CallAll never calls a null pointer; with neither found the
++//     guard does nothing (one log line). A rest the player chooses (PS button > Power) still works.
++//   * WakeDetector: a background thread's tick every kTickMs. A gap of kWakeGapMs or more on
++//     steady_clock (which counts the suspend: fix 238's "resumed after N s" on the console) is a
++//     wake from rest mode: exactly one per stop, so one notice per wake.
++#pragma once
++#include <atomic>
++#include <cstdarg>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++
++namespace xbox360ps5::power_guard {
++
++constexpr uint64_t kTickMs = 1000;            // the thread's tick
++constexpr uint64_t kWakeGapMs = 5000;         // a stop of the tick this long is a wake from rest mode
++constexpr uint64_t kGuardIntervalMs = 30000;  // the rest timer's reset, this often
++inline constexpr const char* kSettingKey = "keep_awake";  // settings.txt, Settings::keep_awake
++
++// The setting, live: the launcher's and the game's loops store it every frame.
++inline std::atomic<bool> keep_awake{true};
++
++// The system's functions, null when the console's library refused the module or the name.
++using PowerCall = int (*)();
++struct Calls {
++  PowerCall tick = nullptr;   // sceSystemServicePowerTick (libSceSystemService)
++  PowerCall reset = nullptr;  // sceShellCoreUtilResetAutoPowerDownTimer (libSceShellCoreUtil)
++};
++inline bool Any(const Calls& calls) { return calls.tick != nullptr || calls.reset != nullptr; }
++struct Results {
++  bool tick_called = false, reset_called = false;
++  int tick = 0, reset = 0;
++};
++// Each function that was found, once; never a null one.
++inline Results CallAll(const Calls& calls) {
++  Results results;
++  if (calls.tick) {
++    results.tick_called = true;
++    results.tick = calls.tick();
++  }
++  if (calls.reset) {
++    results.reset_called = true;
++    results.reset = calls.reset();
++  }
++  return results;
++}
++
++// When the guard calls: at once when it can (the first tick, the setting turned on, after a wake),
++// then every kGuardIntervalMs. Never with the setting off or no function found.
++class Scheduler {
++ public:
++  bool Due(uint64_t now_ms, bool enabled, bool have_call) {
++    if (!enabled || !have_call) {
++      armed_ = false;  // on again: at once
++      return false;
++    }
++    if (armed_ && now_ms >= last_ms_ && now_ms - last_ms_ < kGuardIntervalMs) return false;
++    armed_ = true;
++    last_ms_ = now_ms;
++    ++calls_;
++    return true;
++  }
++  // After a wake the timer is reset at once.
++  void Woke() { armed_ = false; }
++  uint64_t calls() const { return calls_; }
++
++ private:
++  bool armed_ = false;
++  uint64_t last_ms_ = 0, calls_ = 0;
++};
++
++// The tick's gap. Tick: the gap since the last tick or rebase (ms) when it is a wake, else 0.
++// Rebase: after the guard's calls, so a slow call never reads as a wake.
++class WakeDetector {
++ public:
++  uint64_t Tick(uint64_t now_ms) {
++    if (!started_) {
++      Rebase(now_ms);
++      return 0;
++    }
++    const uint64_t gap = now_ms > last_ms_ ? now_ms - last_ms_ : 0;
++    if (now_ms > last_ms_) last_ms_ = now_ms;
++    if (gap < kWakeGapMs) return 0;
++    ++wakes_;
++    return gap;
++  }
++  void Rebase(uint64_t now_ms) {
++    started_ = true;
++    if (now_ms > last_ms_) last_ms_ = now_ms;
++  }
++  uint32_t wakes() const { return wakes_; }
++
++ private:
++  bool started_ = false;
++  uint64_t last_ms_ = 0;
++  uint32_t wakes_ = 0;
++};
++
++// The thread's tick, its only decision: a wake (its gap: one notice) and whether the guard calls.
++struct Tick {
++  uint64_t wake_gap_ms = 0;  // non-zero: the process was stopped this long (rest mode)
++  bool call = false;         // CallAll now
++};
++class Loop {
++ public:
++  void Start(uint64_t now_ms) { wake_.Rebase(now_ms); }
++  Tick OnTick(uint64_t now_ms, bool enabled, bool have_call) {
++    Tick tick;
++    tick.wake_gap_ms = wake_.Tick(now_ms);
++    if (tick.wake_gap_ms) guard_.Woke();
++    tick.call = guard_.Due(now_ms, enabled, have_call);
++    return tick;
++  }
++  // After CallAll: its time is not a gap.
++  void Called(uint64_t now_ms) { wake_.Rebase(now_ms); }
++  uint32_t wakes() const { return wake_.wakes(); }
++  uint64_t calls() const { return guard_.calls(); }
++
++ private:
++  WakeDetector wake_;
++  Scheduler guard_;
++};
++
++// The settings line, as Settings::Save writes every option ("key=value"), and its reading as
++// Settings::Load reads it (an Off/On option: a value out of range is clamped; absent: on).
++inline std::string SettingLine(bool on) { return std::string(kSettingKey) + "=" + (on ? "1" : "0"); }
++inline bool SettingFrom(const std::string& text) {
++  size_t at = 0;
++  while (at < text.size()) {
++    size_t end = text.find('\n', at);
++    if (end == std::string::npos) end = text.size();
++    std::string line = text.substr(at, end - at);
++    at = end + 1;
++    if (!line.empty() && line.back() == '\r') line.pop_back();
++    const size_t equal = line.find('=');
++    if (equal == std::string::npos || line.substr(0, equal) != kSettingKey) continue;
++    return std::atol(line.c_str() + equal + 1) > 0;  // clamp(value, 0, 1)
++  }
++  return true;  // the recommended value
++}
++
++// ---- The log lines. ----
++inline std::string Printf(const char* format, ...) __attribute__((format(printf, 1, 2)));
++inline std::string Printf(const char* format, ...) {
++  char text[400];
++  va_list args;
++  va_start(args, format);
++  std::vsnprintf(text, sizeof(text), format, args);
++  va_end(args);
++  return text;
++}
++inline std::string Names(const Calls& calls) {
++  std::string names;
++  if (calls.tick) names = "sceSystemServicePowerTick";
++  if (calls.reset) names += std::string(names.empty() ? "" : " and ") + "sceShellCoreUtilResetAutoPowerDownTimer";
++  return names;
++}
++inline std::string StartLine(const Calls& calls, bool enabled) {
++  if (!Any(calls))
++    return "Power guard (fix 242): neither sceSystemServicePowerTick nor sceShellCoreUtilResetAutoPowerDownTimer "
++           "was found: the console's own rest timer applies; the wake notice still runs";
++  return Printf("Power guard (fix 242): %s every %d s while the app is open (setting %s); a stop of %d s or more on "
++                "a %d s tick is a wake from rest mode",
++                Names(calls).c_str(), int(kGuardIntervalMs / 1000), enabled ? "on" : "off",
++                int(kWakeGapMs / 1000), int(kTickMs / 1000));
++}
++inline std::string FirstResultLine(const Results& r) {
++  std::string line = "Power guard (fix 242): first call:";
++  if (r.tick_called) line += Printf(" sceSystemServicePowerTick gave %08x", unsigned(r.tick));
++  if (r.reset_called)
++    line += Printf("%s sceShellCoreUtilResetAutoPowerDownTimer gave %08x", r.tick_called ? "," : "", unsigned(r.reset));
++  return line;
++}
++inline std::string SettingChangedLine(bool on) {
++  return on ? "Power guard (fix 242): on (setting): the console stays awake while the app is open"
++            : "Power guard (fix 242): off (setting): the console's own rest timer applies";
++}
++inline std::string ResumedLine(uint64_t gap_ms) {
++  return Printf("Rest mode (fix 242): resumed after %.1f s; notice shown", double(gap_ms) / 1000.0);
++}
++}  // namespace xbox360ps5::power_guard
+diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
+index b6c5c54..dde95ff 100644
+--- a/src/canary_game_main.cpp
++++ b/src/canary_game_main.cpp
+@@ -160,6 +160,7 @@ int PictureState();  // 1: a picture with content was shown; -1: only black for
+ #include "xbox360ps5/display_surface.hpp"
+ #include "xbox360ps5/dualsense_input.hpp"
+ #include "xbox360ps5/focus_gate.hpp"  // fix 190: the pad rests while the system's UI is on top
++#include "xbox360ps5/power_guard.hpp"  // fix 242: the console kept awake, the notice after a wake
+ #include "xbox360ps5/frame_cost.hpp"  // fix 49: where a frame's time goes
+ #include "xbox360ps5/auto_scale.hpp"  // fix 163
+ #include "xbox360ps5/resolution_scale.hpp"  // fix 117
+@@ -2021,6 +2022,68 @@ void HangWatchRawBatch(const std::vector<std::string>& lines) {
+ // exit() (Canary's HalReturnToFirmware calls it) and quick_exit() leave a line too.
+ void HangWatchAtExit() { xbox360ps5::hang_watch::Raw("PROCESS exit(): atexit handlers run"); }
+ void HangWatchAtQuickExit() { xbox360ps5::hang_watch::Raw("PROCESS quick_exit(): handlers run"); }
++// Fix 242 (tools/source-1.0.2/fixes/242-power-guard.patch, xbox360ps5/power_guard.hpp, issue #96):
++// one thread of its own, never joined. Its tick every second: a stop of 5 s or more is a wake from
++// rest mode (steady_clock counts the suspend), and the player gets one notice per wake (the
++// system's toast, over the launcher and over a game). Every 30 s while the setting is on, the
++// system's reset of its rest timer, looked up at run time (1.0.2 imports neither function: an
++// unresolved import is a call to address 0); none found: one line, and the guard does nothing.
++namespace power242 {
++namespace pg = xbox360ps5::power_guard;
++// A function of the first module of `modules` the console loads; null when it refuses them all.
++pg::PowerCall Find(std::initializer_list<const char*> modules, const char* symbol) {
++  int handle = -1;
++  for (const char* name : modules) {
++    handle = sceKernelLoadStartModule(name, 0, nullptr, 0, nullptr, nullptr);
++    XELOGW("Power guard (fix 242): loading {} gave {:08X}", name, unsigned(handle));
++    if (handle >= 0) break;
++  }
++  if (handle < 0) return nullptr;
++  void* address = nullptr;
++  const int found = sceKernelDlsym(handle, symbol, &address);
++  XELOGW("Power guard (fix 242): {} lookup gave {:08X}", symbol, unsigned(found));
++  return found >= 0 && address != nullptr ? reinterpret_cast<pg::PowerCall>(address) : nullptr;
++}
++void Run() {
++  pg::Calls calls;
++  calls.tick = Find({"libSceSystemService.sprx", "/system/common/lib/libSceSystemService.sprx"},
++                    "sceSystemServicePowerTick");
++  calls.reset = Find({"libSceShellCoreUtil.sprx", "/system/common/lib/libSceShellCoreUtil.sprx"},
++                     "sceShellCoreUtilResetAutoPowerDownTimer");
++  bool setting = pg::keep_awake.load();
++  XELOGW("{}", pg::StartLine(calls, setting));
++  pg::Loop loop;
++  bool first_call = true;
++  loop.Start(xbox360ps5::hang_watch::NowMs());
++  for (;;) {
++    std::this_thread::sleep_for(std::chrono::milliseconds(pg::kTickMs));
++    const bool on = pg::keep_awake.load();
++    if (on != setting) {
++      setting = on;
++      XELOGW("{}", pg::SettingChangedLine(on));
++    }
++    const pg::Tick tick = loop.OnTick(xbox360ps5::hang_watch::NowMs(), on, pg::Any(calls));
++    if (tick.wake_gap_ms) {
++      xbox360ps5::Notify({XBOX360PS5_PRODUCT_NAME,
++                          xbox360ps5::Tr("The console was in rest mode. Save your game in the game first: closing TrinityX360 now can freeze the PS5. Restarting the console is safer."),
++                          "", false});
++      XELOGW("{}", pg::ResumedLine(tick.wake_gap_ms));
++    }
++    if (tick.call) {
++      const pg::Results results = pg::CallAll(calls);
++      if (first_call) {
++        first_call = false;
++        XELOGW("{}", pg::FirstResultLine(results));
++      }
++      loop.Called(xbox360ps5::hang_watch::NowMs());  // a slow call is not a wake
++    }
++  }
++}
++void Start(bool keep_awake) {
++  pg::keep_awake.store(keep_awake);
++  std::thread(Run).detach();
++}
++}  // namespace power242
+ // Candidate 11: every sceSystemServiceLoadExec below (the title ends or starts again) says so
+ // first, with its line here, in the crash report and hang-watch.txt (Stage is mirrored there).
+ int LoadExecLogged(const char* path, const char** argv, int line) {
+@@ -3092,6 +3155,7 @@ int main(int argc, char** argv) {
+   // Fix 186g: the elevation probe moved UP to the single-threaded window (see above); it no longer
+   // runs here (after InitializeLogging), where the async logger thread made the helper reject us.
+   if (log_ready) XELOGW("Logs: {}", game_log->session.Path().string());
++  power242::Start(global.keep_awake != 0);  // fix 242: the power guard and the wake notice
+   // Fix 204b: the prune of old Game-*.log sessions (fix 204) no longer runs here, before the
+   // window; it starts at "BOOT pad" below, on a thread of its own.
+   if (imported.plan.decision != xbox360ps5::official_import::Decision::kAlreadyDone) {
+@@ -3980,6 +4044,7 @@ int main(int argc, char** argv) {
+             xbox360ps5::MuteUiSounds(global.mute || !global.ui_sounds);
+             xbox360ps5::motion::SetEnabled(global.motion_phone != 0);
+             xbox360ps5::motion::picture_wanted.store(global.motion_picture != 0);  // fix 119
++            xbox360ps5::power_guard::keep_awake.store(global.keep_awake != 0);  // fix 242
+             xbox360ps5::SetUiSoundVolume(global.ui_sound_volume);
+             if (pressed & 0x2000) xbox360ps5::PlayUiSound(xbox360ps5::UiSound::back);
+             else if (pressed & 0xD008) xbox360ps5::PlayUiSound(xbox360ps5::UiSound::select);
+@@ -4723,6 +4788,7 @@ int main(int argc, char** argv) {
+           if (apply_web(true) || ++web_tick % 600 == 0) publish_web(settings_title, game_name);
+           xbox360ps5::motion::SetEnabled(settings.motion_phone != 0);
+           xbox360ps5::motion::picture_wanted.store(settings.motion_picture != 0);  // fix 119
++          xbox360ps5::power_guard::keep_awake.store(global.keep_awake != 0);  // fix 242
+           input->Submit(sample);
+           window.SubmitUiPad(sample);
+           xbox360ps5::hang_watch::ui_loop.Mark(xbox360ps5::hang_watch::kUiPaint);
+diff --git a/src/launcher.cpp b/src/launcher.cpp
+index 1e98d4c..401b832 100644
+--- a/src/launcher.cpp
++++ b/src/launcher.cpp
+@@ -768,6 +768,10 @@ const std::vector<Option>& Options() {
+       {"web_page", &S::web_page, 4, W::start, 1, false, "Settings page for a phone",
+        "Lets a phone or PC on the same network open the emulator's settings page and download the logs. It only works with the code shown on the TV.",
+        {"Off||feminine", "On||feminine"}},
++      // Fix 242 (issue #96, xbox360ps5/power_guard.hpp): the console's rest timer is reset every 30 s
++      // while the app is open; a rest the player chooses still works. Global-only, live.
++      {"keep_awake", &S::keep_awake, 4, W::live, 1, false, "Keep the console awake while TrinityX360 is open",
++       "Rest mode with the app open can freeze the PS5 when the app is closed afterwards.", off_on},
+       {"arcade_full", &S::arcade_full, 4, W::launch, 0, true, "Arcade games",
+        "Xbox Live Arcade games start as a trial or as the full version. Use the full version with the games you bought.",
+        {"Trial", "Full version"}},
