@@ -159,9 +159,10 @@ checks=(
   check-swap-pacing.cpp            # fix 116
   check-nui-hud-check.cpp          # fix 118
   check-kinect-camera-picture.cpp  # fix 119
+  check-camera-picture-smooth.cpp  # fix 214
   check-dynamic-constants.cpp      # fix 120
   check-file-sector.cpp            # fix 121
-  check-content-checked.cpp        # fix 125
+  check-content-checked.cpp        # fixes 125 and 216
   check-sample-ticket.cpp          # fix 126
   check-vfs-host-ops.cpp           # fix 129
   check-submit-parts.cpp           # fix 130
@@ -230,6 +231,7 @@ checks=(
   check-nui-speech.cpp             # fix 170
   check-xbox-fitness.cpp           # fix 171
   check-cache-churn.cpp            # fix 172
+  check-ks2-motion-report.cpp      # fix 211
   check-exit-cache-timing.cpp      # fix 173
   check-pipeline-cache-skip.cpp    # fixes 173b and 173c
   check-guest-object-close.cpp     # fix 174
@@ -239,6 +241,7 @@ checks=(
   check-camera-figure.cpp          # fix 185
   check-elevate-probe.cpp          # fix 186
   check-unlimited-write.cpp        # fix 186
+  check-root-elevate-retry.cpp     # fix 210
   check-hp-voice-skip.cpp          # fix 187 (assets/patches)
   check-title-memory-stats.cpp     # fix 188
   check-focus-gate.cpp             # fix 190
@@ -249,6 +252,42 @@ checks=(
   check-emergency-pad-source.cpp   # fix 196
   check-emergency-hold-hint.cpp    # fix 196b
   check-osk-odd-buffer.cpp         # fix 198
+  check-readback-deliver.cpp       # fix 142i
+  check-reader-wait.cpp            # fix 157
+  check-readback-deliver-preset.cpp  # fix 184
+  check-jit-thunk-align.cpp        # fix 200
+  check-sims-async-preset.cpp      # fix 215
+  check-auto-scale-gpu.cpp         # fix 217
+  check-swapchain-pipeline-reuse.cpp  # fix 218
+  check-indirection-slot.cpp       # fix 219
+  check-log-rotation.cpp           # fix 204
+  check-log-prune-background.cpp   # fix 204b
+  check-saves-zip.cpp              # fix 205
+  check-play-stats.cpp             # fix 206
+  check-favorites.cpp              # fix 207
+  check-stick-tuning.cpp           # fix 208
+  check-picture-features.cpp       # fix 213
+  check-web-upload.cpp             # fix 212
+  check-pm4-event-write-cfl.cpp    # fix 220
+  check-longjmp-resolve-guards.cpp # fix 221
+  check-xna-context-and-xam-wait.cpp  # fix 222
+  check-jit-upstream-small.cpp     # fix 223
+  check-gpu-upstream-small.cpp     # fix 224
+  check-vulkan-tess-control-points.cpp # fix 224b
+  check-kernel-upstream-small.cpp  # fix 225
+  check-xam-net-upstream-small.cpp # fix 226
+  check-fps-resolution.cpp         # fix 232
+  check-null-device-cluster.cpp    # fix 226d
+  check-display-request.cpp        # fix 227
+  check-web-boot-log.cpp           # fix 228
+  check-xex-load-headers.cpp       # fix 230
+  check-cover-cache.cpp            # fixes 231, 231b
+  check-resolve-slots.cpp          # fix 233
+  check-memexport-cpu.cpp          # fix 234
+  check-god-multidisc.cpp          # fix 239
+  check-circle-exit.cpp            # fix 240
+  check-kinect-optional.cpp        # fix 241
+  check-power-guard.cpp            # fix 242
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -289,6 +328,17 @@ declare -A arguments=(
   [check-dlc-remove.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-kinect-camera-picture.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-avatar-skeleton.cpp]="$repo/tools/source-1.0.2/english/lang"
+  [check-saves-zip.cpp]="$repo/tools/source-1.0.2/english/lang"
+  [check-stick-tuning.cpp]="$repo/tools/source-1.0.2/english/lang"
+  [check-picture-features.cpp]="$repo/tools/source-1.0.2/english/lang"
+  [check-web-upload.cpp]="$repo/tools/source-1.0.2/english/lang"
+  [check-play-stats.cpp]="$repo/tools/source-1.0.2/english/lang"
+  [check-favorites.cpp]="$repo/tools/source-1.0.2/english/lang"
+  [check-fps-resolution.cpp]="$repo/tools/source-1.0.2/english/lang"
+  [check-circle-exit.cpp]="$repo/tools/source-1.0.2/english/lang"
+  [check-kinect-optional.cpp]="$repo/tools/source-1.0.2/english/lang"
+  [check-power-guard.cpp]="$repo/tools/source-1.0.2/english/lang"
+  [check-web-boot-log.cpp]="$repo/tools/source-1.0.2/english/lang"
 )
 # The fix each of these checks belongs to: when a test build leaves that fix out
 # (assemble.py --skip-fix, SOURCES.json fixes_skipped) its check is not run.
@@ -378,9 +428,10 @@ declare -A fix_of=(
   [check-guide-counter.cpp]=115d
   [check-guide-measure.cpp]=115e
   [check-kinect-camera-picture.cpp]=119
+  [check-camera-picture-smooth.cpp]=214
   [check-dynamic-constants.cpp]=120
   [check-file-sector.cpp]=121
-  [check-content-checked.cpp]=125
+  [check-content-checked.cpp]=125  # fix 216 too, detected by its header when left out
   [check-sample-ticket.cpp]=126
   [check-vfs-host-ops.cpp]=129
   [check-submit-parts.cpp]=130
@@ -449,6 +500,7 @@ declare -A fix_of=(
   [check-nui-speech.cpp]=170
   [check-xbox-fitness.cpp]=171
   [check-cache-churn.cpp]=172
+  [check-ks2-motion-report.cpp]=211
   [check-exit-cache-timing.cpp]=173
   [check-pipeline-cache-skip.cpp]=173b
   [check-guest-object-close.cpp]=174
@@ -458,6 +510,7 @@ declare -A fix_of=(
   [check-camera-figure.cpp]=185
   [check-elevate-probe.cpp]=186
   [check-unlimited-write.cpp]=186
+  [check-root-elevate-retry.cpp]=210
   [check-title-memory-stats.cpp]=188
   [check-focus-gate.cpp]=190
   [check-xna-usermode.cpp]=191
@@ -466,6 +519,48 @@ declare -A fix_of=(
   [check-emergency-pad-source.cpp]=196
   [check-emergency-hold-hint.cpp]=196b
   [check-osk-odd-buffer.cpp]="114 198"
+  [check-readback-deliver.cpp]=142i
+  [check-reader-wait.cpp]=157
+  [check-readback-deliver-preset.cpp]=184
+  [check-jit-thunk-align.cpp]=200
+  [check-sims-async-preset.cpp]=215
+  [check-auto-scale-gpu.cpp]=217
+  [check-swapchain-pipeline-reuse.cpp]=218
+  [check-indirection-slot.cpp]="191 219"
+  [check-log-rotation.cpp]=204
+  [check-log-prune-background.cpp]="204 204b"
+  [check-saves-zip.cpp]=205
+  [check-play-stats.cpp]=206
+  [check-favorites.cpp]=207
+  [check-stick-tuning.cpp]=208
+  [check-picture-features.cpp]=213
+  [check-web-upload.cpp]=212
+  [check-pm4-event-write-cfl.cpp]="75 96 220"
+  [check-longjmp-resolve-guards.cpp]=221
+  [check-xna-context-and-xam-wait.cpp]="191 222"
+  [check-jit-upstream-small.cpp]=223
+  [check-gpu-upstream-small.cpp]=224
+  [check-vulkan-tess-control-points.cpp]=224b
+  # check-kernel-upstream-small.cpp: no entry; its 225, 225b and 225c parts each skip
+  # themselves when that fix is left out, so the other two are still checked.
+  [check-xam-net-upstream-small.cpp]=226
+  [check-fps-resolution.cpp]=232
+  [check-null-device-cluster.cpp]=226d
+  [check-display-request.cpp]=227
+  [check-web-boot-log.cpp]=228
+  [check-xex-load-headers.cpp]="230"
+  [check-cover-cache.cpp]="231 231b"
+  [check-resolve-slots.cpp]=233
+  [check-memexport-cpu.cpp]=234
+  [check-god-multidisc.cpp]=239
+  [check-circle-exit.cpp]=240
+  [check-kinect-optional.cpp]=241
+  [check-power-guard.cpp]=242
+)
+# Include roots a check needs beyond the common ones (paths from the tree's root), one per
+# line in build/fix-checks/<check>.includes for compile-one.sh.
+declare -A include_dirs=(
+  [check-display-request.cpp]=".deps/xenia-canary/third_party/Vulkan-Headers/include"  # fix 227
 )
 skipped_fixes=$("$python" -I -c 'import json, sys, os
 report = json.load(open(sys.argv[1], encoding="utf-8"))
@@ -485,10 +580,15 @@ log="$FIX_CHECKS_TREE/build/fix-checks/build-logs/${name%.cpp}.log"
 rc_file="$FIX_CHECKS_TREE/build/fix-checks/build-logs/${name%.cpp}.rc"
 read -r -a launcher_arr <<< "${FIX_CHECKS_LAUNCHER:-}"
 read -r -a ldflag_arr <<< "${FIX_CHECKS_LDFLAG:-}"
+include_arr=()
+if [[ -f "$exe.includes" ]]; then
+  mapfile -t include_dirs < "$exe.includes"
+  for dir in "${include_dirs[@]}"; do include_arr+=(-I"$dir"); done
+fi
 if (cd "$FIX_CHECKS_TREE" &&
     ${launcher_arr[@]+"${launcher_arr[@]}"} "$FIX_CHECKS_CXX" -std=c++20 -O1 -g -pthread -march=znver2 \
       -Wall -Wno-unused-function -Iinclude -Ireconstructed \
-      -I.deps/xenia-canary/src -I.deps/xenia-canary \
+      -I.deps/xenia-canary/src -I.deps/xenia-canary ${include_arr[@]+"${include_arr[@]}"} \
       -c "tools/$name" -o "$exe.o" &&
     "$FIX_CHECKS_CXX" -O1 -g -pthread ${ldflag_arr[@]+"${ldflag_arr[@]}"} "$exe.o" -o "$exe" &&
     rm -f "$exe.o") > "$log" 2>&1; then
@@ -512,6 +612,9 @@ for name in "${checks[@]}"; do
     continue
   fi
   cp "$repo/tools/$name" "$tree/tools/$name"
+  includes_file="$tree/build/fix-checks/${name%.cpp}.includes"
+  rm -f "$includes_file"
+  for dir in ${include_dirs[$name]:-}; do printf '%s\n' "$dir" >> "$includes_file"; done
   printf '%s\n' "$name" >> "$compile_queue"
 done
 
@@ -578,6 +681,33 @@ else
     echo "pass fix 137 shaders"
   else
     echo "FAIL fix 137 shaders"
+    status=1
+  fi
+fi
+# Fix 213: UI presenter shaders (integer scaling nearest & post-scale CRT scanlines).
+echo "=== fix 213 UI shaders (glslangValidator)"
+if [[ " $skipped_fixes " == *" 213 "* ]]; then
+  echo "skip fix 213 UI shaders (fix 213 left out of this build)"
+elif ! command -v glslangValidator > /dev/null || ! command -v spirv-opt > /dev/null || ! command -v spirv-dis > /dev/null; then
+  echo "skip fix 213 UI shaders (no glslangValidator, spirv-opt and spirv-dis on the PATH)"
+else
+  ui_shader_status=0
+  mkdir -p "$tree/build/fix-checks/spirv-ui"
+  for shader in guest_output_nearest.ps.glsl guest_output_nearest_dither.ps.glsl guest_output_scanlines.ps.glsl; do
+    header="$tree/build/fix-checks/spirv-ui/$(echo "${shader%.glsl}" | tr . _).h"
+    if "$python" -I "$tree/.deps/xenia-canary/tools/build/compile_shader_spirv.py" \
+          "$tree/.deps/xenia-canary/src/xenia/ui/shaders/$shader" "$header" &&
+       grep -q 'OpEntryPoint Fragment' "$header"; then
+      echo "compiled $shader"
+    else
+      echo "FAIL: $shader"
+      ui_shader_status=1
+    fi
+  done
+  if [[ $ui_shader_status == 0 ]]; then
+    echo "pass fix 213 UI shaders"
+  else
+    echo "FAIL fix 213 UI shaders"
     status=1
   fi
 fi
@@ -740,6 +870,15 @@ else
   echo "FAIL check-core-commit.py"
   status=1
 fi
+# The mihawk-99 reference pins: PS5_Vulkan fde9e379 and the PS5_Mesa and PS5_PayloadSDK commits its
+# recipe names (their ids since the 2026-10-05 history rewrite), checked by build-radv-platform.sh.
+echo "=== check-reference-pins.py"
+if "$python" -I "$repo/tools/check-reference-pins.py"; then
+  echo "pass check-reference-pins.py"
+else
+  echo "FAIL check-reference-pins.py"
+  status=1
+fi
 echo "=== check-title-id.py"
 if [[ " $skipped_fixes " == *" 46 "* || " $skipped_fixes " == *" 199 "* ]]; then
   echo "skip check-title-id.py (fix 46 or the TrinityX360 rename left out of this build)"
@@ -821,6 +960,16 @@ elif node "$repo/tools/check-kinect-camera-picture.mjs" "$tree"; then
   echo "pass check-kinect-camera-picture.mjs"
 else
   echo "FAIL check-kinect-camera-picture.mjs"
+  status=1
+fi
+# Fix 214: the phone page's pictures drawn and encoded one at a time, every wait bounded, with node.
+echo "=== check-camera-picture-smooth.mjs"
+if [[ " $skipped_fixes " == *" 214 "* ]]; then
+  echo "skip check-camera-picture-smooth.mjs (fix 214 left out of this build)"
+elif node "$repo/tools/check-camera-picture-smooth.mjs" "$tree"; then
+  echo "pass check-camera-picture-smooth.mjs"
+else
+  echo "FAIL check-camera-picture-smooth.mjs"
   status=1
 fi
 # Fix 169: the phone page's steadier pose frames and its tolerance of one failed request, with node.

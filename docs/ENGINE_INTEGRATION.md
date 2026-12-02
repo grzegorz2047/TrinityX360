@@ -77,9 +77,15 @@ The upstream dump points to five imports without a complete implementation: XamS
 RtlUnwind, RtlCaptureContext, ExThreadObjectType and __C_specific_handler. Therefore,
 loading the module does not prove that all services used by the game are ready.
 
-RADV uses Mesa 0b2d6d1a61d9bbf89cf8beb88a696144f67c61f8, PS5_Vulkan reference
-3f3ee69607013b345d2baa6d6a37c86745649a08 and SDK fork
-95c08f27386fc698f6bbe21dde3030140a41d10b. Xenia remains at
+RADV uses PS5_Vulkan reference fde9e3798c2ec1d8fccc90d5067cd6060490607f, Mesa
+7b59ef27c1b09b9671bc4153c41940c3155c3af2 and SDK fork
+b83202be73e930050e00de0f1b4d9ec46c0391bf, the Mesa and SDK commits that PS5_Vulkan's recipe
+at that revision names itself (by their ids since the forks' history rewrite of 2026-10-05).
+tools/build-radv-platform.sh checks the three commits by their trees and refuses a recipe
+that names anything else. Mesa 7b59ef27c1b is four VideoOut commits past the tree built
+before (once 0b2d6d1a61d9, re-pinned as 504adad77f96): among them, the driver lists a display
+mode for each buffer size VideoOut takes, 3840x2160, 2560x1440 and 1920x1080, so fix 227 asks
+for 3840x2160 to keep the 4K output. Xenia remains at
 95a5c3ee250f80c3b9d139658649d9ffb6db3eec, FFmpeg at
 15ece0882e8d5875051ff5b73c5a8326f7cee9f5. Recipes do not modify the Xenia checkout.
 

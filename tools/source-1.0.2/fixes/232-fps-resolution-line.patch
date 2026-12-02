@@ -1,0 +1,378 @@
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+index ca09608..76d86da 100644
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -14,6 +14,7 @@
+ #include "xbox360ps5/app_identity.hpp"  // fix 46: the title's folder
+ #include "xbox360ps5/readback_keys.hpp"  // fix 91 diagnostic
+ #include "xbox360ps5/resolution_scale.hpp"  // fix 117
++#include "xbox360ps5/resolution_line.hpp"  // fix 232
+ #include "xbox360ps5/exit_cache_timing.hpp"  // fix 173
+ #include <sys/stat.h>
+ #include <algorithm>
+@@ -4165,6 +4166,10 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
+   if (swap_texture_view == VK_NULL_HANDLE) {
+     return;
+   }
++  // Fix 232: the sizes for the FPS overlay's resolution line (stored only when they change).
++  xbox360ps5::resolution_line::NoteSwap(frontbuffer_width, frontbuffer_height,
++                                        frontbuffer_width_scaled,
++                                        frontbuffer_height_scaled);
+ 
+   auto aspect = graphics_system_->GetScaledAspectRatio();
+ 
+diff --git a/include/xbox360ps5/phone_qr_panel.hpp b/include/xbox360ps5/phone_qr_panel.hpp
+index 4a402cc..5070c18 100644
+--- a/include/xbox360ps5/phone_qr_panel.hpp
++++ b/include/xbox360ps5/phone_qr_panel.hpp
+@@ -103,7 +103,9 @@ struct QrPanelLayout {
+ };
+ constexpr QrPanelLayout kQrPanel{};
+ // "Motion panel: Top left": the same box moved to x 24-374 (below the FPS counter, which ends
+-// at y 94), for games that draw their own camera view at the top right (Dragon Ball Z).
++// at y 94, or at y 122 with fix 232's resolution line: then the panel, like fix 147c's music keys
++// panel there, moves down by 28, resolution_line.hpp's LeftPanelDrop), for games that draw their
++// own camera view at the top right (Dragon Ball Z).
+ constexpr float kQrPanelLeftShift = 24 - 1550;
+ // 1.0.5_candidate_10: the panel's skeleton is a mirror, as the player expects: their left hand on
+ // the left. The phone's (and the game's) X grows towards the player's left, which the panel drew
+diff --git a/include/xbox360ps5/resolution_line.hpp b/include/xbox360ps5/resolution_line.hpp
+new file mode 100644
+index 0000000..fa6590e
+--- /dev/null
++++ b/include/xbox360ps5/resolution_line.hpp
+@@ -0,0 +1,216 @@
++// SPDX-License-Identifier: MIT
++// Fix 232: the FPS overlay's resolution line, under "Game N FPS" and "Output (present) ...":
++//   "Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94"
++// - Render WxH: the front buffer size the game swaps (the PM4 swap packet's width and height, as
++//   IssueSwap gets them), not resolution scaled;
++// - xN: the resolution scale in use this session (fix 117's counters.scale, set when the GPU device is
++//   made: 1x, 2x, or what fix 163's Automatic chose at the start);
++// - -> WxH: the swap texture's size (RequestSwapTexture's scaled size: the game's front buffer at
++//   the scale when it is a scaled resolve, else the same as the front buffer). It is left out at 1x
++//   when it equals the front buffer;
++// - Output WxH@Hz: the VK_KHR_display mode CreateDisplaySurface chose (fix 146c's "chosen" in the
++//   log; fix 227 asks for 3840x2160). Left out while no display surface was made (or off the PS5).
++// The swap and the surface creation only store a changed value (one relaxed load per swap); the
++// overlay formats the line again only when one of them, the scale or the interface language
++// changed (Cache), so a frame costs four relaxed loads and a compare. The words "Render" and
++// "Output" are Tr keys (english/extra.txt); the numbers and "x", "->", "|", "@" are not translated.
++// Sizes are kept in 16 bits each (up to 65535), the refresh in 32 bits of millihertz.
++// The line makes the FPS box 28 units taller (y 24-122 instead of 24-94 at 1080p), so the panels
++// placed at the top left under it (phone_qr_panel.hpp's kQrPanel moved by kQrPanelLeftShift:
++// "Motion panel: Top left" and fix 147c's "Music keys needed") move down by as much while it shows
++// (LeftPanelDrop, MoveDrawnDown).
++#pragma once
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++
++namespace xbox360ps5 {
++namespace resolution_line {
++
++// Sizes packed 16 bits each, so a reader never sees a width from one swap and a height from another.
++inline constexpr uint64_t Pack4(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
++  return (uint64_t(a & 0xFFFFu) << 48) | (uint64_t(b & 0xFFFFu) << 32) | (uint64_t(c & 0xFFFFu) << 16) |
++         uint64_t(d & 0xFFFFu);
++}
++inline constexpr uint32_t Part(uint64_t packed, int index) {
++  return uint32_t(packed >> (48 - 16 * index)) & 0xFFFFu;
++}
++
++struct State {
++  std::atomic<uint64_t> swap{0};     // front buffer W, H, swap texture W, H (0: no swap yet)
++  std::atomic<uint64_t> display{0};  // display mode W, H (16 bits each), refresh in millihertz
++};
++inline State state;
++
++inline void StoreIfChanged(std::atomic<uint64_t>& slot, uint64_t value) {
++  if (slot.load(std::memory_order_relaxed) != value) slot.store(value, std::memory_order_relaxed);
++}
++// IssueSwap, once a swap texture was found.
++inline void NoteSwap(State& s, uint32_t guest_width, uint32_t guest_height, uint32_t swap_width,
++                     uint32_t swap_height) {
++  StoreIfChanged(s.swap, Pack4(guest_width, guest_height, swap_width, swap_height));
++}
++inline void NoteSwap(uint32_t guest_width, uint32_t guest_height, uint32_t swap_width, uint32_t swap_height) {
++  NoteSwap(state, guest_width, guest_height, swap_width, swap_height);
++}
++// CreateDisplaySurface, after the surface was made.
++inline void NoteDisplay(State& s, uint32_t width, uint32_t height, uint32_t refresh_millihz) {
++  StoreIfChanged(s.display, (uint64_t(width & 0xFFFFu) << 48) | (uint64_t(height & 0xFFFFu) << 32) |
++                                uint64_t(refresh_millihz));
++}
++inline void NoteDisplay(uint32_t width, uint32_t height, uint32_t refresh_millihz) {
++  NoteDisplay(state, width, height, refresh_millihz);
++}
++
++struct Values {
++  uint32_t guest_width = 0, guest_height = 0;  // the front buffer
++  uint32_t swap_width = 0, swap_height = 0;    // the swap texture (scaled)
++  uint32_t scale = 1;                          // the resolution scale in use
++  uint32_t display_width = 0, display_height = 0, display_millihz = 0;
++};
++inline Values Unpack(uint64_t swap, uint64_t display, uint32_t scale) {
++  Values v;
++  v.guest_width = Part(swap, 0); v.guest_height = Part(swap, 1);
++  v.swap_width = Part(swap, 2); v.swap_height = Part(swap, 3);
++  v.scale = scale ? scale : 1;
++  v.display_width = Part(display, 0); v.display_height = Part(display, 1);
++  v.display_millihz = uint32_t(display & 0xFFFFFFFFu);
++  return v;
++}
++
++// "59.94", "60", "119.88", "59.9": the refresh with at most two decimals, cut as fix 146c's log does.
++inline int FormatHz(char* out, size_t capacity, uint32_t millihz) {
++  const uint32_t whole = millihz / 1000, hundredths = millihz % 1000 / 10;
++  if (!hundredths) return std::snprintf(out, capacity, "%u", whole);
++  if (hundredths % 10 == 0) return std::snprintf(out, capacity, "%u.%u", whole, hundredths / 10);
++  return std::snprintf(out, capacity, "%u.%02u", whole, hundredths);
++}
++
++// The line, or "" (returns 0) before the game's first swap. `render` and `output` are the
++// translated words. Never writes past `capacity`; the text is cut when it does not fit.
++inline size_t Format(char* out, size_t capacity, const Values& v, const char* render, const char* output) {
++  if (!out || !capacity) return 0;
++  out[0] = '\0';
++  if (!v.guest_width || !v.guest_height) return 0;
++  size_t used = 0;
++  const auto append = [&](int written) {
++    if (written > 0) used += size_t(written);
++    if (used >= capacity) used = capacity - 1;
++  };
++  append(std::snprintf(out, capacity, "%s %ux%u x%u", render ? render : "", v.guest_width, v.guest_height,
++                       v.scale));
++  const bool swap_known = v.swap_width && v.swap_height;
++  const bool same = v.swap_width == v.guest_width && v.swap_height == v.guest_height;
++  if (swap_known && (v.scale > 1 || !same))
++    append(std::snprintf(out + used, capacity - used, " -> %ux%u", v.swap_width, v.swap_height));
++  if (v.display_width && v.display_height) {
++    append(std::snprintf(out + used, capacity - used, " | %s %ux%u", output ? output : "", v.display_width,
++                         v.display_height));
++    if (v.display_millihz) {
++      append(std::snprintf(out + used, capacity - used, "@"));
++      append(FormatHz(out + used, capacity - used, v.display_millihz));
++    }
++  }
++  return used;
++}
++
++// The overlay's copy. Each draw: Stale() (four relaxed loads: the two slots here, and the scale and
++// the language the caller loads; then a compare); only when it says true are the words looked up
++// (Tr) and the line formatted again (Update). The language is part of the key, so a language change
++// gives the translated words. The text's width is kept with it (Width): measured again only after
++// Update or at another font size.
++class Cache {
++ public:
++  bool Stale(const State& s, uint32_t scale, int language) {
++    const uint64_t swap = s.swap.load(std::memory_order_relaxed);
++    const uint64_t display = s.display.load(std::memory_order_relaxed);
++    if (formatted_ && swap == swap_ && display == display_ && scale == scale_ && language == language_)
++      return false;
++    formatted_ = true; swap_ = swap; display_ = display; scale_ = scale; language_ = language;
++    return true;
++  }
++  void Update(const char* render, const char* output) {
++    length_ = Format(text_, sizeof(text_), Unpack(swap_, display_, scale_), render, output);
++    ++formats_;
++    width_known_ = false;
++  }
++  // The text's width at `font_size`: `measure(text())` (the font's CalcTextSizeA) only when the
++  // text was formatted again or the size changed since the last call; 0 for an empty line.
++  template <class Measure>
++  float Width(float font_size, Measure&& measure) {
++    if (!width_known_ || font_size != width_size_) {
++      width_ = length_ ? float(measure(text_)) : 0.0f;
++      width_size_ = font_size;
++      width_known_ = true;
++      ++measures_;
++    }
++    return width_;
++  }
++  const char* text() const { return text_; }
++  size_t length() const { return length_; }
++  bool empty() const { return length_ == 0; }
++  uint64_t formats() const { return formats_; }    // for the host check
++  uint64_t measures() const { return measures_; }  // for the host check
++
++ private:
++  bool formatted_ = false, width_known_ = false;
++  uint64_t swap_ = 0, display_ = 0, formats_ = 0, measures_ = 0;
++  uint32_t scale_ = 0;
++  int language_ = 0;
++  char text_[160] = {};
++  size_t length_ = 0;
++  float width_ = 0, width_size_ = 0;
++};
++
++// The FPS box (canary_game_main.cpp FpsOverlay), in 1080p units: from y 24, "Game N FPS" and
++// "Output (present) ..." end at 94; the resolution line (22 units, drawn at y 93) adds 28.
++inline constexpr float kFpsBoxTop = 24, kFpsBoxTwoLines = 94, kResolutionLineHeight = 28;
++inline constexpr float FpsBoxBottom(bool resolution_shown) {
++  return kFpsBoxTwoLines + (resolution_shown ? kResolutionLineHeight : 0.0f);
++}
++// The panels at the top left (phone_qr_panel.hpp's kQrPanel, top `panel_top` = 100, moved to x
++// 24-374) start kPanelGap under the two-line box. While the FPS box shows, they keep that gap
++// under its foot: with the resolution line they move down by its height (28), else they stay.
++inline constexpr float kPanelGap = 6;
++inline constexpr float LeftPanelDrop(float panel_top, bool fps_shown, bool resolution_shown) {
++  return fps_shown && FpsBoxBottom(resolution_shown) + kPanelGap > panel_top
++             ? FpsBoxBottom(resolution_shown) + kPanelGap - panel_top
++             : 0.0f;
++}
++
++// Moving a panel already drawn into an ImGui draw list down by `dy` pixels, so its many drawing
++// calls (the box, the texts, the QR code, the skeleton, the play-space map, the reach bars) keep
++// their own coordinates: every vertex added since MarkDrawList, and the clip rectangles the drawing
++// pushed (the commands since the mark whose clip is not the one in force at the mark: the
++// skeleton's and the map's clips). The drawing must have popped every clip it pushed. Templates,
++// so the host check drives them with a fake draw list.
++struct DrawMark {
++  int vertices = 0, command = 0;
++  float clip[4] = {};  // x1, y1, x2, y2 in force at the mark
++};
++template <class List>
++inline DrawMark MarkDrawList(const List& list) {
++  DrawMark mark;
++  mark.vertices = list.VtxBuffer.Size;
++  mark.command = list.CmdBuffer.Size > 0 ? list.CmdBuffer.Size - 1 : 0;
++  const auto low = list.GetClipRectMin();
++  const auto high = list.GetClipRectMax();
++  mark.clip[0] = low.x; mark.clip[1] = low.y; mark.clip[2] = high.x; mark.clip[3] = high.y;
++  return mark;
++}
++template <class List>
++inline void MoveDrawnDown(List& list, const DrawMark& mark, float dy) {
++  if (dy == 0) return;
++  for (int n = mark.vertices; n < list.VtxBuffer.Size; ++n) list.VtxBuffer[n].pos.y += dy;
++  for (int n = mark.command; n < list.CmdBuffer.Size; ++n) {
++    auto& clip = list.CmdBuffer[n].ClipRect;
++    if (clip.x == mark.clip[0] && clip.y == mark.clip[1] && clip.z == mark.clip[2] && clip.w == mark.clip[3])
++      continue;
++    clip.y += dy;
++    clip.w += dy;
++  }
++}
++
++}  // namespace resolution_line
++}  // namespace xbox360ps5
+diff --git a/platform/ps5/vulkan_platform.cpp b/platform/ps5/vulkan_platform.cpp
+index 822201d..cc8f1dc 100644
+--- a/platform/ps5/vulkan_platform.cpp
++++ b/platform/ps5/vulkan_platform.cpp
+@@ -3,6 +3,7 @@
+ // reference implementations and revisions are recorded in
+ // docs/PS5_REFERENCES.md.
+ #include "xbox360ps5/vulkan_platform.hpp"
++#include "xbox360ps5/resolution_line.hpp"  // fix 232
+ #include <algorithm>
+ #include <cstring>
+ #include <limits>
+@@ -212,6 +213,8 @@ bool CreateDisplaySurface(PFN_vkGetInstanceProcAddr driver, VkInstance instance_
+   surface_ = created_surface;
+   extent_ = chosen.imageExtent;
+   refresh_ = chosen_refresh;
++  // Fix 232: the chosen mode for the FPS overlay's resolution line.
++  xbox360ps5::resolution_line::NoteDisplay(extent_.width, extent_.height, chosen_refresh);
+   ModeListText() = listed + "; chosen " + std::to_string(extent_.width) + "x" +
+                    std::to_string(extent_.height) + "@" + std::to_string(chosen_refresh / 1000) +
+                    "." + std::to_string(chosen_refresh % 1000 / 100) +
+diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
+index a2747d2..1dba5a7 100644
+--- a/src/canary_game_main.cpp
++++ b/src/canary_game_main.cpp
+@@ -163,6 +163,7 @@ int PictureState();  // 1: a picture with content was shown; -1: only black for
+ #include "xbox360ps5/frame_cost.hpp"  // fix 49: where a frame's time goes
+ #include "xbox360ps5/auto_scale.hpp"  // fix 163
+ #include "xbox360ps5/resolution_scale.hpp"  // fix 117
++#include "xbox360ps5/resolution_line.hpp"  // fix 232: the FPS overlay's resolution line
+ #include "xbox360ps5/video_mode.hpp"  // fix 140c
+ #include "xbox360ps5/system_heap_watch.hpp"  // fix 79: the system heap by holder
+ #include "xbox360ps5/enum_trace.hpp"  // fix 81: the enumerators' lives by kind
+@@ -448,6 +449,17 @@ class FpsOverlay final : public xe::ui::ImGuiDialog {
+         motion_panel_(motion_panel), motion_map_(motion_map) {}
+  protected:
+   void OnDraw(ImGuiIO& io) override {
++    namespace rl = xbox360ps5::resolution_line;
++    // Fix 232: the FPS box's resolution line (resolution_line.hpp), while "Show FPS in game" is on:
++    // the words are looked up and the line formatted again only when a size, the scale or the
++    // language changed. Looked at first: the panels at the top left start under the box, which
++    // grows by the line (LeftPanelDrop), so they are moved down after drawing (MoveDrawnDown).
++    if (shown_ && resolution_line_.Stale(rl::state,
++                                         xbox360ps5::resolution_scale::counters.scale.load(std::memory_order_relaxed),
++                                         xbox360ps5::ui_language.load(std::memory_order_relaxed)))
++      resolution_line_.Update(Tr("Render"), Tr("Output"));
++    const bool resolution_shown = shown_ && !resolution_line_.empty();
++    const float left_drop = rl::LeftPanelDrop(xbox360ps5::motion::kQrPanel.top, shown_ != 0, resolution_shown);
+     // Fix 147c: the Harmonix music keys panel while a game asks for them (harmonix_keys.hpp), on
+     // the side the motion panel does not use; the address is looked up every 2 s.
+     if (xbox360ps5::harmonix_keys::needed.load()) {
+@@ -461,9 +473,15 @@ class FpsOverlay final : public xe::ui::ImGuiDialog {
+           keys_qr_ = url.empty() ? xbox360ps5::QrCode() : xbox360ps5::MakeQrCode(url);
+         }
+       }
+-      if (keys_qr_.size)
+-        DrawKeysPanel(ImGui::GetForegroundDrawList(), io.DisplaySize.y / 1080.0f,
++      if (keys_qr_.size) {
++        // Fix 232: at the top left (motion_panel_ != 1) it starts under the FPS box (left_drop).
++        const float keys_scale = io.DisplaySize.y / 1080.0f;
++        ImDrawList* keys_list = ImGui::GetForegroundDrawList();
++        const rl::DrawMark keys_mark = rl::MarkDrawList(*keys_list);
++        DrawKeysPanel(keys_list, keys_scale,
+                       motion_panel_ == 1 ? 0.0f : xbox360ps5::motion::kQrPanelLeftShift);
++        if (motion_panel_ != 1) rl::MoveDrawnDown(*keys_list, keys_mark, left_drop * keys_scale);
++      }
+     }
+     // Sample on every overlay draw, including when its FPS setting is hidden.
+     // The presenter owns these counters; this overlay only loads them.
+@@ -493,6 +511,9 @@ class FpsOverlay final : public xe::ui::ImGuiDialog {
+           phone_qr_ = url.empty() ? xbox360ps5::QrCode() : xbox360ps5::MakeQrCode(url);
+         }
+       }
++      // Fix 232: at the top left the panel starts under the FPS box (left_drop): drawn in its
++      // place, then moved down with its clips (MoveDrawnDown).
++      const rl::DrawMark panel_mark = rl::MarkDrawList(*draw);
+       // Fix 169: the panel's flips to "no phone connected" and back, in the log.
+       if (const auto flip = xbox360ps5::motion::panel_flips.Note(
+               xbox360ps5::motion::ChoosePanelView(pose.received, now, phone_url_), pose.received, now))
+@@ -530,6 +551,7 @@ class FpsOverlay final : public xe::ui::ImGuiDialog {
+       DrawFootLine(draw, scale, place, hands.valid);  // fix 107; fix 194: the game's place
+       if (hands.valid) DrawReachBars(draw, scale, hands);
+       }
++      if (shift_ != 0) rl::MoveDrawnDown(*draw, panel_mark, left_drop * scale);  // fix 232
+     }
+     // Fix 45: after a guest crash the game does not come back; the notice says so and how to
+     // leave it, in place of "no new frames" (the FPS counter alone showed 0).
+@@ -555,12 +577,20 @@ class FpsOverlay final : public xe::ui::ImGuiDialog {
+       list->AddText(ImGui::GetFont(),24*scale,ImVec2(42*scale,1010*scale),IM_COL32(245,204,137,255),notice);
+     }
+     if(!shown_) return;
++    // Fix 232: a third line, the resolution (resolution_line.hpp, formatted at the top of OnDraw):
++    // the game's front buffer, the resolution scale in use, the swap picture's size and the display
++    // mode. Its width is kept with the text: measured again only when the text or the size changed.
+     const ImVec2 game_size = ImGui::GetFont()->CalcTextSizeA(28 * scale, 4096, 0, text);
+     const ImVec2 output_size = ImGui::GetFont()->CalcTextSizeA(22 * scale, 4096, 0, output_text);
+-    const float width = std::max(game_size.x, output_size.x) + 24 * scale;
+-    list->AddRectFilled(ImVec2(24 * scale, 24 * scale), ImVec2(24 * scale + width, 94 * scale), IM_COL32(0, 0, 0, 150), 8 * scale);
++    const float resolution_width = !resolution_shown ? 0.0f : resolution_line_.Width(22 * scale, [&](const char* line) {
++      return ImGui::GetFont()->CalcTextSizeA(22 * scale, 4096, 0, line).x;
++    });
++    const float width = std::max(std::max(game_size.x, output_size.x), resolution_width) + 24 * scale;
++    list->AddRectFilled(ImVec2(24 * scale, rl::kFpsBoxTop * scale), ImVec2(24 * scale + width, rl::FpsBoxBottom(resolution_shown) * scale), IM_COL32(0, 0, 0, 150), 8 * scale);
+     list->AddText(ImGui::GetFont(), 28 * scale, ImVec2(36 * scale, 30 * scale), IM_COL32(120, 230, 140, 255), text);
+     list->AddText(ImGui::GetFont(), 22 * scale, ImVec2(36 * scale, 65 * scale), IM_COL32(220, 230, 240, 255), output_text);
++    if (resolution_shown)  // fix 232
++      list->AddText(ImGui::GetFont(), 22 * scale, ImVec2(36 * scale, 93 * scale), IM_COL32(190, 205, 225, 255), resolution_line_.text());
+   }
+  private:
+   // Fix 107: a Kinect game without a body from the phone for 3 s: how to bring the last pose back
+@@ -819,6 +849,7 @@ class FpsOverlay final : public xe::ui::ImGuiDialog {
+   std::string phone_url_, phone_key_;
+   xbox360ps5::QrCode phone_qr_;
+   ps5x360::overlay::Rates output_rates_;
++  xbox360ps5::resolution_line::Cache resolution_line_;  // fix 232
+   const float& fps_;
+   const int& shown_;
+   const bool& stalled_;

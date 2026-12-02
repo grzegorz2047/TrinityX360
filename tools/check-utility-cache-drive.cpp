@@ -247,7 +247,11 @@ void InMemory() {
   Expect(CacheInMemory("545407F2", ""), "fix 150d: GTA IV (545407F2): cache in memory");
   Expect(CacheInMemory("545407f2", "\n"), "fix 150d: its title ID in lower case too");
   Expect(CacheInMemory("4D5308C9", ""), "fix 150d: Kinect Sports (4D5308C9): cache in memory");
+#if __has_include("xbox360ps5/motion_place_log.hpp")  // fix 211 is in the tree
+  Expect(CacheInMemory("4D5309D6", ""), "fix 211: Kinect Sports Season Two (4D5309D6): cache in memory");
+#else
   Expect(!CacheInMemory("4D5309D6", ""), "fix 150d: Kinect Sports Season Two (not measured): on the drive");
+#endif
   Expect(!CacheInMemory("4D53085B", ""), "fix 150d: another game (Halo: Reach): on the drive");
   Expect(!CacheInMemory("", ""), "fix 150d: no title ID: on the drive");
   Expect(CacheInMemory("4D53085B", "ram\n"), "fix 150d: \"ram\" in the file: in memory for every game");

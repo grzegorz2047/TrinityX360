@@ -1,0 +1,475 @@
+diff --git a/include/xbox360ps5/web_upload.hpp b/include/xbox360ps5/web_upload.hpp
+new file mode 100644
+index 0000000..51d89d2
+--- /dev/null
++++ b/include/xbox360ps5/web_upload.hpp
+@@ -0,0 +1,265 @@
++// SPDX-License-Identifier: MIT
++// Fix 212 (issue #32): the web settings page's Upload tab takes a game patch (.patch.toml) or a
++// cover (.jpg/.png) and writes it where the emulator reads it from:
++//   patches: XBOX360PS5_DATA_ROOT "/assets/patches" (game_patches.cpp's PatchFolders, also
++//            when fix 165 falls back to the internal storage)
++//   covers:  user_storage::Root()/covers/<TITLE ID>.jpg (covers.cpp's CoverFile; a cover beside
++//            the game is still shown first)
++// Small files only (4 MiB, a cover at most 4096 x 4096 pixels): the page server has one thread,
++// and a big picture would cost the launcher hundreds of MB to decode. Title updates and DLC
++// need a reworked server for multi-GB files and are not taken.
++// The body goes in 64 KiB pieces to a hidden "." + name + ".upload.part" beside the target (the
++// folders' scanners skip dot files), is checked, and is renamed into place; parts left by an
++// interrupted upload are removed before the next upload into that folder.
++// Errors are short codes the page turns into its translated texts.
++// Header-only, no Xenia headers: tools/check-web-upload.cpp builds and runs it directly.
++#pragma once
++#include <algorithm>
++#include <cctype>
++#include <cstdint>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <iterator>
++#include <string>
++#include <string_view>
++#include <system_error>
++#include <vector>
++
++namespace xbox360ps5::web_upload {
++namespace fs = std::filesystem;
++
++enum class Kind { kNone, kPatch, kCover };
++
++inline constexpr size_t kChunkBytes = 64u << 10;        // 64 KiB pieces
++inline constexpr uint64_t kMaxPatchBytes = 4ull << 20;  // 4 MiB
++inline constexpr uint64_t kMaxCoverBytes = 4ull << 20;  // 4 MiB
++inline constexpr uint32_t kMaxCoverPixels = 4096;       // width and height
++inline constexpr uint64_t kSpaceMargin = 64ull << 20;   // kept free on the drive
++inline constexpr uint64_t kDrainBytes = 8ull << 20;     // read before refusing, so the page sees why
++inline constexpr const char* kPartSuffix = ".upload.part";
++
++inline Kind ParseKind(std::string_view text) {
++  if (text == "patch") return Kind::kPatch;
++  if (text == "cover") return Kind::kCover;
++  return Kind::kNone;
++}
++
++inline uint64_t MaxBytes(Kind kind) {
++  switch (kind) {
++    case Kind::kPatch: return kMaxPatchBytes;
++    case Kind::kCover: return kMaxCoverBytes;
++    case Kind::kNone: return 0;
++  }
++  return 0;
++}
++
++inline std::string LowerAscii(std::string_view text) {
++  std::string out(text);
++  for (char& c : out) c = char(std::tolower(static_cast<unsigned char>(c)));
++  return out;
++}
++
++inline bool EndsWithCi(std::string_view text, std::string_view suffix) {
++  if (text.size() < suffix.size()) return false;
++  return LowerAscii(text.substr(text.size() - suffix.size())) == LowerAscii(suffix);
++}
++
++inline bool SafeFilename(std::string_view name) {
++  if (name.empty() || name.size() > 180 || name.front() == '.') return false;
++  if (name.find("..") != std::string_view::npos) return false;
++  for (const unsigned char c : name) {
++    if (c < 0x20 || c == 0x7F) return false;
++    if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
++      return false;
++  }
++  return true;
++}
++
++inline std::string NormalizeTitleId(std::string_view raw) {
++  if (raw.size() != 8) return {};
++  std::string out;
++  out.reserve(8);
++  for (const unsigned char c : raw) {
++    if (!std::isxdigit(c)) return {};
++    out += char(std::toupper(c));
++  }
++  return out;
++}
++
++// A PNG's or JPEG's size from its header (PNG IHDR, JPEG SOFn). False for anything else.
++inline bool ImageSize(const std::string& bytes, uint32_t* width, uint32_t* height) {
++  const auto u8 = [&](size_t at) { return uint32_t(static_cast<unsigned char>(bytes[at])); };
++  const auto be16 = [&](size_t at) { return u8(at) << 8 | u8(at + 1); };
++  const auto be32 = [&](size_t at) { return be16(at) << 16 | be16(at + 2); };
++  static const unsigned char kPng[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
++  if (bytes.size() >= 24 && std::memcmp(bytes.data(), kPng, 8) == 0 &&
++      bytes.compare(12, 4, "IHDR") == 0) {
++    *width = be32(16);
++    *height = be32(20);
++    return *width && *height;
++  }
++  if (bytes.size() < 4 || u8(0) != 0xFF || u8(1) != 0xD8) return false;
++  size_t at = 2;
++  while (at + 4 <= bytes.size()) {
++    if (u8(at) != 0xFF) return false;
++    const uint32_t marker = u8(at + 1);
++    if (marker == 0xFF) {  // fill byte
++      ++at;
++      continue;
++    }
++    if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD8)) {  // no length
++      at += 2;
++      continue;
++    }
++    if (marker == 0xD9 || marker == 0xDA) return false;  // end, or scan data before a frame
++    const uint32_t length = be16(at + 2);
++    if (length < 2) return false;
++    const bool frame = marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC;
++    if (frame) {
++      if (at + 9 > bytes.size()) return false;
++      *height = be16(at + 5);
++      *width = be16(at + 7);
++      return *width && *height;
++    }
++    at += 2 + length;
++  }
++  return false;
++}
++
++// Validates kind, filename, Title ID (covers) and length; fills the destination. On failure
++// *http_status and *code say why ("kind", "name", "type", "title", "empty", "size").
++inline bool ResolveTarget(const fs::path& patch_folder, const fs::path& cover_folder, Kind kind,
++                          std::string_view filename, std::string_view title_id, uint64_t content_length,
++                          fs::path* dest, int* http_status, const char** code) {
++  const auto fail = [&](int status, const char* why) {
++    if (http_status) *http_status = status;
++    if (code) *code = why;
++    return false;
++  };
++  if (kind == Kind::kNone) return fail(400, "kind");
++  if (!SafeFilename(filename)) return fail(400, "name");
++  if (content_length == 0) return fail(400, "empty");
++  if (content_length > MaxBytes(kind)) return fail(413, "size");
++  if (kind == Kind::kPatch) {
++    if (!EndsWithCi(filename, ".patch.toml")) return fail(400, "type");
++    if (patch_folder.empty()) return fail(400, "kind");
++    if (dest) *dest = patch_folder / std::string(filename);
++    return true;
++  }
++  if (!EndsWithCi(filename, ".jpg") && !EndsWithCi(filename, ".jpeg") && !EndsWithCi(filename, ".png"))
++    return fail(400, "type");
++  const std::string id = NormalizeTitleId(title_id);
++  if (id.empty()) return fail(400, "title");
++  if (cover_folder.empty()) return fail(400, "kind");
++  if (dest) *dest = cover_folder / (id + ".jpg");  // CoverFile's name; the picture may be a PNG
++  return true;
++}
++
++inline fs::path PartFile(const fs::path& dest) {
++  return dest.parent_path() / ("." + dest.filename().string() + kPartSuffix);
++}
++
++// Removes ".<name>.upload.part" files an interrupted upload left in `folder`; how many.
++inline size_t RemoveStaleParts(const fs::path& folder) {
++  size_t removed = 0;
++  std::error_code ec;
++  std::vector<fs::path> stale;
++  for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
++    const std::string name = it->path().filename().string();
++    std::error_code entry_ec;
++    if (name.size() > 1 && name.front() == '.' && EndsWithCi(name, kPartSuffix) &&
++        it->is_regular_file(entry_ec) && !entry_ec)
++      stale.push_back(it->path());
++  }
++  for (const auto& p : stale) {
++    std::error_code rm;
++    if (fs::remove(p, rm)) ++removed;
++  }
++  return removed;
++}
++
++// Whether `folder` (made if missing) has room for `bytes` and the margin. A drive that does
++// not report its space is taken as having room (the write then fails if it has not).
++inline bool EnoughSpace(const fs::path& folder, uint64_t bytes, uint64_t margin = kSpaceMargin) {
++  std::error_code ec;
++  fs::create_directories(folder, ec);
++  const fs::space_info info = fs::space(folder, ec);
++  if (ec) return true;
++  return uint64_t(info.available) >= bytes + margin;
++}
++
++// Streams exactly `content_length` bytes (`initial`, already read with the request, then
++// read_more(buffer, room) -> bytes, <= 0 at an error) to the hidden part file, checks a cover's
++// picture, then renames it into place. keep_going() is asked before each piece (false when a
++// game starts). On failure the part is removed and *code says why ("folder", "write",
++// "interrupted", "busy", "image").
++template <class ReadMore, class KeepGoing>
++bool StreamToFile(const fs::path& dest, Kind kind, uint64_t content_length, std::string_view initial,
++                  ReadMore&& read_more, KeepGoing&& keep_going, uint64_t* bytes_written, const char** code) {
++  const auto fail = [&](const char* why) {
++    if (code) *code = why;
++    return false;
++  };
++  if (bytes_written) *bytes_written = 0;
++  std::error_code ec;
++  fs::create_directories(dest.parent_path(), ec);
++  if (ec) return fail("folder");
++  RemoveStaleParts(dest.parent_path());
++  const fs::path part = PartFile(dest);
++  const auto cleanup = [&]() {
++    std::error_code ignored;
++    fs::remove(part, ignored);
++  };
++  uint64_t total = 0;
++  const char* why = nullptr;
++  {
++    std::ofstream out(part, std::ios::binary | std::ios::trunc);
++    if (!out) return fail("write");
++    const auto consume = [&](const char* data, size_t n) -> bool {
++      const size_t take = size_t(std::min<uint64_t>(uint64_t(n), content_length - total));
++      out.write(data, std::streamsize(take));
++      if (!out) return false;
++      total += take;
++      return true;
++    };
++    if (!consume(initial.data(), initial.size())) why = "write";
++    std::vector<char> chunk(kChunkBytes);
++    while (!why && total < content_length) {
++      if (!keep_going()) {
++        why = "busy";
++        break;
++      }
++      const size_t want = size_t(std::min<uint64_t>(chunk.size(), content_length - total));
++      const int64_t got = read_more(chunk.data(), want);
++      if (got <= 0) {
++        why = "interrupted";
++        break;
++      }
++      if (!consume(chunk.data(), size_t(got))) why = "write";
++    }
++    out.flush();
++    if (!why && !out) why = "write";
++  }
++  if (!why && total != content_length) why = "interrupted";
++  if (!why && kind == Kind::kCover) {
++    std::ifstream in(part, std::ios::binary);
++    const std::string picture((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
++    uint32_t width = 0, height = 0;
++    if (!ImageSize(picture, &width, &height) || width > kMaxCoverPixels || height > kMaxCoverPixels)
++      why = "image";
++  }
++  if (why) {
++    cleanup();
++    return fail(why);
++  }
++  fs::rename(part, dest, ec);
++  if (ec) {
++    cleanup();
++    return fail("write");
++  }
++  if (bytes_written) *bytes_written = total;
++  return true;
++}
++
++}  // namespace xbox360ps5::web_upload
+diff --git a/platform/ps5/web_settings.cpp b/platform/ps5/web_settings.cpp
+index 327afe7..67ea7bd 100644
+--- a/platform/ps5/web_settings.cpp
++++ b/platform/ps5/web_settings.cpp
+@@ -11,6 +11,8 @@
+ #include "xbox360ps5/motion_input.hpp"
+ #include "xbox360ps5/harmonix_keys.hpp"  // fix 147c
+ #include "xbox360ps5/i18n.hpp"  // fix 147c: the page's texts
++#include "xbox360ps5/user_storage.hpp"  // fix 212: the covers folder
++#include "xbox360ps5/web_upload.hpp"  // fix 212
+ #include <algorithm>
+ #include <arpa/inet.h>
+ #include <atomic>
+@@ -74,6 +76,12 @@ h3{font-size:14px;color:#9aa3b2;margin:16px 0 8px;font-weight:600}
+ #gate{padding:30px 16px;text-align:center}#gate input{width:9em;text-align:center;letter-spacing:.2em;margin:10px}
+ #saved{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);background:#35d07f;color:#06130c;padding:8px 16px;border-radius:20px;font-weight:600;opacity:0;transition:opacity .2s}
+ #saved.on{opacity:1}
++.drop{border:2px dashed #3a4352;border-radius:12px;padding:20px;text-align:center;cursor:pointer;margin:10px 0;color:#9aa3b2}
++.drop.over{border-color:#35d07f;color:#f3f5f8;background:#16241d}
++.bar{height:10px;background:#252c38;border-radius:6px;overflow:hidden;margin:10px 0}
++.bar div{height:100%;background:#35d07f;width:0;transition:width .1s}
++.btn{background:#35d07f;color:#06130c;border-color:#35d07f;font-weight:600;width:100%;margin-top:8px;cursor:pointer}
++.btn:disabled{opacity:.45;cursor:default}
+ </style></head><body>
+ <header><h1>TrinityX360<small id="version"></small></h1><div id="running"></div></header>
+ <main><div id="gate" hidden><div id="gatetext">Code shown on the TV</div><input id="code" maxlength="6" autocapitalize="off" autocomplete="off"><br><button id="enter">OK</button></div>
+@@ -94,11 +102,12 @@ function render(){
+   $('scope').innerHTML='<option value="">'+t.all+'</option>'+games.map(g=>'<option value="'+g.id+'">'+esc(g.name)+' ['+g.id+']</option>').join('');
+   $('scope').value=scope;
+   const cameraPT=(navigator.language||'en').toLowerCase().startsWith('pt');
+-  const names=state.categories.concat([t.logs,t.saves||'Saved data',cameraPT?'Câmera':'Camera']);
++  const names=state.categories.concat([t.logs,t.saves||'Saved data',t.uploadTab||'Upload',cameraPT?'Câmera':'Camera']);
+   $('tabs').innerHTML=names.map((n,i)=>'<button class="'+(i==tab?'on':'')+'" data-tab="'+i+'">'+esc(n)+'</button>').join('');
+   if(tab==state.categories.length){logs();return;}
+   if(tab==state.categories.length+1){saves();return;}
+-  if(tab==state.categories.length+2){
++  if(tab==state.categories.length+2){uploadView();return;}
++  if(tab==state.categories.length+3){
+     $('list').innerHTML='<div class="option"><b>'+(cameraPT?'Câmera do celular':'Phone camera')+'</b><p>'+(cameraPT?'Use a câmera deste celular como sensor Kinect, direto pelo PS5. Na primeira vez, o celular instala o certificado do PS5.':'Use this phone\'s camera as the Kinect sensor, straight from the PS5. The first time, the phone installs the PS5 certificate.')+'</p><p><a id="cameraLink" style="color:#35d07f"></a></p></div>';
+     const link=$('cameraLink');link.textContent=cameraPT?'Usar câmera do celular':'Use phone camera';link.href='/camera?k='+encodeURIComponent(key);return;
+   }
+@@ -130,6 +139,51 @@ async function saves(){
+     (r.skipped?'<p>'+esc(t.savesSkipped||'Left out of the backup (listed in skipped.txt in the archive)')+': '+r.skipped+' · '+size(r.skippedSize||0)+'</p>':'')+
+     (rows?'<h3>'+esc(t.savesZipGame||'Download one game\'s saves (.zip)')+'</h3>'+rows:'')+'</div>';
+ }
++function uploadView(){
++  const t=state.text,games=state.games||[],MB=1048576;
++  const gOpts=games.map(g=>'<option value="'+esc(g.id)+'">'+esc(g.name)+' ['+esc(g.id)+']</option>').join('');
++  $('list').innerHTML='<div class="option"><b>'+esc(t.uploadTitle||'Upload game files')+'</b>'+
++    (state.running?'<p style="color:#f0a67a">'+esc(t.uploadBusy||'Close the running game before uploading files.')+'</p>':'')+
++    '<p><select id="upKind" style="width:100%">'+
++    '<option value="patch">'+esc(t.uploadPatch||'Game patch (.patch.toml)')+'</option>'+
++    '<option value="cover">'+esc(t.uploadCover||'Custom cover (.jpg or .png)')+'</option>'+
++    '</select></p>'+
++    '<div id="upGameRow" hidden><p>'+esc(t.uploadGame||'Choose a game for the cover')+'</p><select id="upGame" style="width:100%">'+gOpts+'</select>'+
++    '<p>'+esc(t.uploadCoverNote||'A cover saved next to the game is shown instead of an uploaded one.')+'</p></div>'+
++    '<div id="upDrop" class="drop">'+esc(t.uploadDrop||'Drop a file here or click to choose')+'</div>'+
++    '<input id="upFile" type="file" hidden><div class="bar" id="upBar" hidden><div></div></div>'+
++    '<button id="upGo" class="btn"'+(state.running?' disabled':'')+'>'+esc(t.uploadGo||'Upload file')+'</button>'+
++    '<p id="upMsg"></p></div>';
++  let chosen=null;
++  const kind=$('upKind'),gRow=$('upGameRow'),drop=$('upDrop'),inp=$('upFile'),go=$('upGo'),msg=$('upMsg'),bar=$('upBar');
++  const why={busy:t.uploadBusy||'Close the running game before uploading files.',size:t.uploadTooLarge||'The file is too large.',
++    space:t.uploadNoSpace||'Not enough free space.',image:t.uploadBadImage||'The cover must be a JPEG or PNG image of at most 4096 x 4096 pixels.',
++    name:t.uploadBadType||'This file type cannot be uploaded here.',type:t.uploadBadType||'This file type cannot be uploaded here.',
++    kind:t.uploadBadType||'This file type cannot be uploaded here.',title:t.uploadGame||'Choose a game for the cover'};
++  const failed=t.uploadFailed||'The upload failed.';
++  const pick=f=>{chosen=f;if(f)drop.textContent=f.name+' ('+(f.size>=MB?(f.size/MB).toFixed(1)+' MB':Math.ceil(f.size/1024)+' KB')+')';};
++  kind.onchange=()=>{gRow.hidden=kind.value!='cover';};
++  drop.onclick=()=>inp.click();
++  inp.onchange=()=>{if(inp.files&&inp.files[0])pick(inp.files[0]);};
++  drop.ondragover=e=>{e.preventDefault();drop.classList.add('over');};
++  drop.ondragleave=()=>drop.classList.remove('over');
++  drop.ondrop=e=>{e.preventDefault();drop.classList.remove('over');if(e.dataTransfer&&e.dataTransfer.files[0])pick(e.dataTransfer.files[0]);};
++  go.onclick=()=>{
++    if(!chosen||state.running)return;
++    const k=kind.value,tid=k=='cover'?($('upGame').value||''):'',n=chosen.name.toLowerCase();
++    // The same checks as the console's, before anything is sent.
++    if(k=='patch'?!n.endsWith('.patch.toml'):!/\.(jpe?g|png)$/.test(n)){msg.textContent=why.type;return;}
++    if(chosen.size>4*MB){msg.textContent=why.size;return;}
++    if(k=='cover'&&!tid){msg.textContent=why.title;return;}
++    const q='/api/upload?kind='+encodeURIComponent(k)+'&name='+encodeURIComponent(chosen.name)+(tid?'&title='+encodeURIComponent(tid):'');
++    const xhr=new XMLHttpRequest();go.disabled=true;bar.hidden=false;bar.firstChild.style.width='0%';msg.textContent=t.uploading||'Uploading...';
++    xhr.open('POST',q,true);xhr.setRequestHeader('X-Key',key);
++    xhr.upload.onprogress=e=>{if(e.lengthComputable)bar.firstChild.style.width=Math.round(e.loaded*100/e.total)+'%';};
++    xhr.onload=()=>{go.disabled=false;let j={};try{j=JSON.parse(xhr.responseText);}catch(e){}if(xhr.status==200){bar.firstChild.style.width='100%';msg.textContent=t.uploadDone||'Uploaded.';}else{msg.textContent=why[j.error]||failed;}};
++    xhr.onerror=()=>{go.disabled=false;msg.textContent=t.uploadNetwork||'Network error';};
++    xhr.send(chosen);
++  };
++}
+ function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+ $('tabs').onclick=e=>{if(e.target.dataset.tab!==undefined){tab=+e.target.dataset.tab;render();}};
+ $('scope').onchange=e=>{scope=e.target.value;render();};
+@@ -357,6 +411,62 @@ void SendSavesZip(int client, const std::string& game) {
+     // Out of memory or a filesystem error: the connection closes and the archive is cut short.
+   }
+ }
++// Fix 212 (issue #32): a game patch or a cover from the page (web_upload.hpp), small files only.
++// Reads what the browser still sends of a small refused upload, so that it sees the answer
++// instead of a reset connection.
++void DrainBody(int client, uint64_t bytes) {
++  char sink[16384];
++  while (bytes > 0) {
++    const ssize_t got = recv(client, sink, size_t(std::min<uint64_t>(sizeof(sink), bytes)), 0);
++    if (got <= 0) return;
++    bytes -= uint64_t(got);
++  }
++}
++void ReceiveUpload(int client, const std::string& request, size_t head_end, const std::string& query) {
++  const std::string length_text = Header(request, "Content-Length");
++  char* length_end = nullptr;
++  const unsigned long long length = length_text.empty() ? 0ull : std::strtoull(length_text.c_str(), &length_end, 10);
++  if (length_text.empty() || !length_end || *length_end != '\0') {
++    Send(client, "411 Length Required", "application/json", "{\"error\":\"size\"}");
++    return;
++  }
++  const uint64_t already = request.size() - (head_end + 4);
++  const uint64_t rest = length > already && length <= web_upload::kDrainBytes ? length - already : 0;
++  const auto refuse = [&](const char* status, const char* code) {
++    DrainBody(client, rest);
++    Send(client, status, "application/json", std::string("{\"error\":\"") + code + "\"}");
++  };
++  if (motion::game_running.load()) return refuse("409 Conflict", "busy");
++  const web_upload::Kind kind = web_upload::ParseKind(Unescaped(Parameter(query, "kind")));
++  const std::string name = Unescaped(Parameter(query, "name"));
++  const std::string title = Unescaped(Parameter(query, "title"));
++  fs::path dest;
++  int status = 400;
++  const char* code = "kind";
++  // Patches where game_patches.cpp reads them (XBOX360PS5_DATA_ROOT, whatever fix 165 chose for
++  // the user's files); covers where covers.cpp's CoverFile looks.
++  if (!web_upload::ResolveTarget(fs::path(XBOX360PS5_DATA_ROOT) / "assets" / "patches",
++                                 user_storage::Root() / "covers", kind, name, title, uint64_t(length),
++                                 &dest, &status, &code))
++    return refuse(status == 413 ? "413 Payload Too Large" : "400 Bad Request", code);
++  if (!web_upload::EnoughSpace(dest.parent_path(), uint64_t(length)))
++    return refuse("507 Insufficient Storage", "space");
++  timeval slow{30, 0};
++  setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &slow, sizeof(slow));
++  const std::string_view initial(request.data() + head_end + 4, size_t(already));
++  uint64_t written = 0;
++  const bool ok = web_upload::StreamToFile(
++      dest, kind, uint64_t(length), initial,
++      [client](char* to, size_t room) -> int64_t { return int64_t(recv(client, to, room, 0)); },
++      [] { return !motion::game_running.load(); }, &written, &code);
++  if (!ok) {
++    Send(client, !std::strcmp(code, "image") ? "415 Unsupported Media Type" : !std::strcmp(code, "busy") ? "409 Conflict"
++                                                                                                          : "500 Internal Server Error",
++         "application/json", std::string("{\"error\":\"") + code + "\"}");
++    return;
++  }
++  Send(client, "200 OK", "application/json", "{\"ok\":true,\"bytes\":" + std::to_string(written) + "}");
++}
+ // Fix 147c: the page that takes the Harmonix music keys (harmonix_keys.hpp). Only keys whose
+ // SHA-256 matches a built-in fingerprint are kept; the texts come translated in __KEYS_BOOT__.
+ const char kKeysPage[] = R"HTML(<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+@@ -441,6 +551,16 @@ void Answer(int client) {
+     Send(client, "403 Forbidden", "application/json", "{\"error\":\"key\"}");
+     return;
+   }
++  if (target == "/api/upload" && method == "POST") {
++    // Fix 212: never take files during the baseline startup's empty-key window (as /camera), and
++    // only with the key in the X-Key header, which a form on another site cannot send.
++    if (key.empty() || Header(request, "X-Key").empty()) {
++      Send(client, "403 Forbidden", "application/json", "{\"error\":\"key\"}");
++      return;
++    }
++    ReceiveUpload(client, request, head_end, query);
++    return;
++  }
+   if (target == "/camera" && method == "GET") {
+     // Never serve pairing data during the baseline startup's empty-key window.
+     if (key.empty()) { Send(client, "403 Forbidden", "application/json", "{\"error\":\"key\"}"); return; }
+diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
+index 043e819..481967a 100644
+--- a/src/canary_game_main.cpp
++++ b/src/canary_game_main.cpp
+@@ -1508,7 +1508,25 @@ std::string WebState(const xbox360ps5::Settings& global, std::vector<std::pair<s
+           ",\"savesSkipped\":" + JsonText(Tr("Left out of the backup (listed in skipped.txt in the archive)")) +
+           ",\"files\":" + JsonText(Tr("Latest files, one by one")) +
+           ",\"none\":" + JsonText(Tr("No option on this page can be set for one game.")) + ",\"live\":" + JsonText(Tr("applies at once")) +
+-          ",\"launch\":" + JsonText(Tr("applies when a game starts")) + ",\"start\":" + JsonText(Tr("applies after the emulator restarts")) + "}}";
++          ",\"launch\":" + JsonText(Tr("applies when a game starts")) + ",\"start\":" + JsonText(Tr("applies after the emulator restarts")) +
++          // Fix 212: the Upload tab (game patches and covers).
++          ",\"uploadTab\":" + JsonText(Tr("Upload")) +
++          ",\"uploadTitle\":" + JsonText(Tr("Upload game files")) +
++          ",\"uploadPatch\":" + JsonText(Tr("Game patch (.patch.toml)")) +
++          ",\"uploadCover\":" + JsonText(Tr("Custom cover (.jpg or .png)")) +
++          ",\"uploadGame\":" + JsonText(Tr("Choose a game for the cover")) +
++          ",\"uploadCoverNote\":" + JsonText(Tr("A cover saved next to the game is shown instead of an uploaded one.")) +
++          ",\"uploadDrop\":" + JsonText(Tr("Drop a file here or click to choose")) +
++          ",\"uploadGo\":" + JsonText(Tr("Upload file")) +
++          ",\"uploading\":" + JsonText(Tr("Uploading...")) +
++          ",\"uploadDone\":" + JsonText(Tr("Uploaded. Refresh the game list in the launcher to see new covers or patches.")) +
++          ",\"uploadBusy\":" + JsonText(Tr("Close the running game before uploading files.")) +
++          ",\"uploadTooLarge\":" + JsonText(Tr("The file is too large.")) +
++          ",\"uploadNoSpace\":" + JsonText(Tr("Not enough free space.")) +
++          ",\"uploadBadImage\":" + JsonText(Tr("The cover must be a JPEG or PNG image of at most 4096 x 4096 pixels.")) +
++          ",\"uploadBadType\":" + JsonText(Tr("This file type cannot be uploaded here.")) +
++          ",\"uploadFailed\":" + JsonText(Tr("The upload failed.")) +
++          ",\"uploadNetwork\":" + JsonText(Tr("Network error")) + "}}";
+   return json;
+ }
+ // The options that are not at their recommended value, for the log of a session.

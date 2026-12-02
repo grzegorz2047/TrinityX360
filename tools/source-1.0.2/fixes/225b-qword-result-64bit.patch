@@ -1,0 +1,50 @@
+Fix 225b: exports declared with a 64-bit result (qword_result_t) return all 64 bits
+(canary 892064b92b).
+
+Ported from xenia-canary/xenia-canary (canary_experimental) 892064b92b, Xenia / Xenia Canary
+authors, BSD-3-Clause. Split out of fix 225 (the same upstream batch, survey 2026-11-29) so that
+a console test can leave it out on its own; it applies with or without fix 225. No issue of
+ours is traced to it yet.
+
+What went wrong: ResultBase::Store (shim_utils.h) stored every export result as its low 32
+bits, sign-extended, also a 64-bit one. KeQueryInterruptTime lost its high half, so it wrapped
+(on the PS5, where the interrupt time is the raw TSC, every second or two) and disagreed with
+the 64-bit value the same title reads from KeTimeStampBundle.
+
+What changes: a result type of 8 bytes stores all 64 bits; 32-bit (and narrower) results are
+sign-extended as before. The tree has four qword_result_t exports (XapiFormatTimeOut is a dword
+one since fix 222):
+- KeQueryInterruptTime returns exactly KeTimeStampBundle's interrupt_time. Every title that
+  calls it sees a different value: the full counter instead of its sign-extended low half. On
+  the PS5 that counter still runs at the raw TSC rate, far faster than the console's 100 ns
+  units; that is a separate issue (canary 79aee12b4e, not in this fix), so only the wrap goes.
+- XamNuiIdentityGetSessionId (Kinect) returns 0xDEADF00DDEADF00D instead of 0xFFFFFFFFDEADF00D.
+- XamNuiHudGetEngagedTrackingID (Kinect) returns the 32-bit tracking id zero-extended instead of
+  sign-extended (the same for ids below 0x80000000).
+- XamNuiSkeletonGetBestSkeletonIndex returns all ones as before.
+
+Console test: a Kinect title (Kinect Sports) to the menus and one Kinect game, and one ordinary
+game for a few minutes (timing, animations); fix 225b is the first to leave out if either
+behaves differently from the build without the pack.
+
+Host check: tools/check-kernel-upstream-small.cpp (its 225b part runs whenever fix 225b is
+applied, with or without fix 225).
+
+diff --git a/.deps/xenia-canary/src/xenia/kernel/util/shim_utils.h b/.deps/xenia-canary/src/xenia/kernel/util/shim_utils.h
+--- a/.deps/xenia-canary/src/xenia/kernel/util/shim_utils.h
++++ b/.deps/xenia-canary/src/xenia/kernel/util/shim_utils.h
+@@ -358,7 +358,13 @@ class ResultBase : public Result {
+  public:
+   ResultBase(T value) : value_(value) {}
+   void Store(PPCContext* ppc_context) {
+-    ppc_context->r[3] = uint64_t(int32_t(value_));
++    // Fix 225b (canary 892064b92b): a qword_result_t export returns all 64 bits; every result
++    // was cut to its low 32 bits, sign-extended (KeQueryInterruptTime's high half was lost).
++    if constexpr (sizeof(T) == sizeof(uint64_t)) {
++      ppc_context->r[3] = uint64_t(value_);
++    } else {
++      ppc_context->r[3] = uint64_t(int32_t(value_));
++    }
+   }
+   ResultBase() = delete;
+   ResultBase& operator=(const ResultBase&) = delete;

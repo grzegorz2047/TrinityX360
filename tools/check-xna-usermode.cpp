@@ -587,7 +587,19 @@ void CheckAssembledTree() {
   ExpectHas(proc_cc, "RecordSweptCode(address, length)", "processor.cc");
   ExpectHas(x64_be, "CreateStackpointState()", "x64_backend.cc");
   ExpectHas(x64_be, "InvalidateDynamicCalls(", "x64_backend.cc");
-  ExpectHas(x64_be, "jae(loopout, T_NEAR)", "x64_backend.cc");
+  // The stack sync helper's search compares guest stacks unsigned. Fix 221 moves that search
+  // into x64_longjmp_guards.h (EmitStackSyncSearch); without fix 221 it is in x64_backend.cc.
+  const char* guards_path =
+      ".deps/xenia-canary/src/xenia/cpu/backend/x64/x64_longjmp_guards.h";
+  if (std::ifstream(guards_path, std::ios::binary)) {
+    const std::string guards = ReadFile(guards_path);
+    ExpectHas(guards, "e.jae(loopout, kNear)", "x64_longjmp_guards.h");
+    ExpectNotHas(guards, "jge(loopout", "x64_longjmp_guards.h");
+    ExpectHas(x64_be, "EmitStackSyncSearch(", "x64_backend.cc");
+    ExpectNotHas(x64_be, "jge(loopout", "x64_backend.cc");
+  } else {
+    ExpectHas(x64_be, "jae(loopout, T_NEAR)", "x64_backend.cc");
+  }
   ExpectHas(x64_em, "ResolveDynamicReturn(", "x64_emitter.cc");
   ExpectHas(x64_em, "e.mov(e.edx, e.ebx);", "x64_emitter.cc");
   ExpectNotHas(x64_em,

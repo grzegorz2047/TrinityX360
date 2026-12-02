@@ -58,8 +58,11 @@ int main() {
   CHECK(check != std::string::npos);
   const std::string body = nui.substr(check, nui.find("\n}", check) - check);
   CHECK(body.find("const bool kinect_initialized = NuiInitialized();") != std::string::npos);
+  // Fix 241: the virtual Kinect's shared rule (VirtualKinectTitle) once that fix is in the tree.
   CHECK(body.find("!kinect_initialized && xbox360ps5::motion::enabled.load() &&\n"
-                  "      KinectRequiredTitle(KernelState::shared());") != std::string::npos);
+                  "      KinectRequiredTitle(KernelState::shared());") != std::string::npos ||
+        body.find("!kinect_initialized && xbox360ps5::motion::enabled.load() &&\n"
+                  "      VirtualKinectTitle(KernelState::shared());") != std::string::npos);
   CHECK(body.find("if (!xbox360ps5::motion::NuiHudAllowed(GetNUIDataPtr() && GetUnknown2(),\n"
                   "                                         kinect_initialized, virtual_kinect)) {\n"
                   "    return X_ERROR_ACCESS_DENIED;") != std::string::npos);

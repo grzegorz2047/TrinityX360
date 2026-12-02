@@ -1,0 +1,254 @@
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc
+index b73c5f9..3585314 100644
+--- a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc
+@@ -40,6 +40,7 @@
+ #include "xbox360ps5/virtual_hands.hpp"
+ #include "xbox360ps5/kinect_hand_view.hpp"
+ #include "xbox360ps5/body_scale.hpp"
++#include "xbox360ps5/motion_place_log.hpp"  // fix 211
+ #include "xbox360ps5/motion_record.hpp"
+ #include "xbox360ps5/motion_emergency.hpp"  // fix 107
+ #include "xbox360ps5/kinect_diag.hpp"  // fix 108
+@@ -1272,8 +1273,10 @@ X_HRESULT SkeletonGetNextFrame(KernelState* kernel_state, uint32_t wait_ms,
+     if (pose.tracked && report.session != logged_session) {
+       logged_session = report.session;
+       logged_jumps = report.jumps;
+-      XELOGW("Virtual Kinect: phone session {:08X}; body averages start, the phone says {:.2f} m",
+-             report.session, xbox360ps5::motion::kBridgeBodyDistance - xbox360ps5::motion::Snapshot().joints[0].z);
++      const auto snap_now = xbox360ps5::motion::Snapshot();
++      XELOGW("Virtual Kinect: phone session {:08X}; body averages start, the phone says {:.2f} m, sideways {:+.2f} m",
++             report.session, xbox360ps5::motion::kBridgeBodyDistance - snap_now.joints[0].z,
++             xbox360ps5::motion::SensorHipX(snap_now));
+     } else if (report.jumps != logged_jumps) {
+       logged_jumps = report.jumps;
+       XELOGW("Virtual Kinect: the phone's distance jumped from {:.2f} to {:.2f} m between two frames "
+@@ -1304,6 +1307,16 @@ X_HRESULT SkeletonGetNextFrame(KernelState* kernel_state, uint32_t wait_ms,
+   // (motion_record.hpp; saved when the guide opens).
+   xbox360ps5::motion::motion_recorder.Add(xbox360ps5::motion::Snapshot(),
+                                           xbox360ps5::motion::SnapshotGameHands(), clock::now());
++  {
++    // Fix 211 (#95): where the player stands, one line every 10 s for every Kinect title
++    // (motion_place_log.hpp); the phone's own pose is read only while the game's frame has a body.
++    static xbox360ps5::motion::SidewaysPlaceTracker place_log;
++    xbox360ps5::motion::Frame phone_pose;
++    if (pose.tracked) phone_pose = xbox360ps5::motion::Snapshot();
++    place_log.Observe(pose, pose.tracked ? &phone_pose : nullptr,
++                      pose.tracked ? xbox360ps5::motion::BodyScaleFactor() : 1.0f);
++    if (const auto line = place_log.TakeLineIfDue()) XELOGW("{}", *line);
++  }
+   const uint32_t tracking_id =
+       source.identity.Update(pose, emergency == xbox360ps5::motion::EmergencyEvent::kOn);  // fix 107
+   if (pose.tracked) {
+diff --git a/include/xbox360ps5/bug_report.hpp b/include/xbox360ps5/bug_report.hpp
+index 461f0d4..bc69cfa 100644
+--- a/include/xbox360ps5/bug_report.hpp
++++ b/include/xbox360ps5/bug_report.hpp
+@@ -163,6 +163,19 @@ inline bool StampOf(const std::string& name, const std::string& prefix, std::str
+   *utc = UtcSeconds(number(9, 4), number(13, 2), number(15, 2), number(18, 2), number(20, 2), number(22, 2));
+   return true;
+ }
++// Fix 211 (#95): "motion-<YYYYMMDD>-<HHMMSS>-UTC.xmr" (SaveMotionRecording in canary_game_main.cpp).
++inline bool MotionStampOf(const std::string& name, int64_t* utc) {
++  static constexpr const char* kPrefix = "motion-";
++  static constexpr size_t kPrefixLen = 7;
++  if (name.rfind(kPrefix, 0) != 0 || name.size() != kPrefixLen + 15 + 8) return false;
++  const std::string rest = name.substr(kPrefixLen);
++  if (rest.compare(8, 1, "-") || rest.compare(15, 8, "-UTC.xmr")) return false;
++  for (size_t n : {0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14})
++    if (!std::isdigit(static_cast<unsigned char>(rest[n]))) return false;
++  const auto number = [&rest](size_t at, size_t count) { return std::atoi(rest.substr(at, count).c_str()); };
++  *utc = UtcSeconds(number(0, 4), number(4, 2), number(6, 2), number(9, 2), number(11, 2), number(13, 2));
++  return true;
++}
+ inline bool SameTitle(const std::string& a, const std::string& b) {
+   if (a.size() != b.size()) return false;
+   for (size_t n = 0; n < a.size(); ++n)
+@@ -220,6 +233,9 @@ inline std::vector<File> Files(const State& state, const std::vector<fs::path>&
+         // A hang's shader dumps (hang-<hash>-vs|ps.ucode and .txt): by when they were written.
+         const int64_t changed = ModifiedAt(it->path());
+         if (changed >= state.started - 1 && changed <= last + 10) found.push_back(it->path());
++      } else if (MotionStampOf(name, &named)) {
++        // Fix 211 (#95): include phone motion recordings saved during the session or as the guide opened.
++        if (named >= state.started - 5 && named <= last + 15) found.push_back(it->path());
+       }
+     }
+     std::sort(found.begin(), found.end());
+diff --git a/include/xbox360ps5/motion_place_log.hpp b/include/xbox360ps5/motion_place_log.hpp
+new file mode 100644
+index 0000000..d11e003
+--- /dev/null
++++ b/include/xbox360ps5/motion_place_log.hpp
+@@ -0,0 +1,136 @@
++// SPDX-License-Identifier: MIT
++// Fix 211 (#95): where the player stands, for bug reports. Kinect Adventures' River Rush "step
++// left/right" left no sideways position in the log, so a report could not tell whether a step
++// reached the game. Every 10 s of skeleton frames (the other Motion lines' period) one line gives:
++//  - the body position the game reads (WriteSkeletonFrame's +0x10, the spine joint 1) and the hip
++//    centre (joint 0), sideways x and depth in sensor space, as SkeletonSpace() makes them;
++//  - the phone's own hips (before body_scale.hpp), x and depth;
++//  - the share of leg joints (knees, ankles, feet) sent as inferred or absent, and the body-scale
++//    factor: what tells the remaining causes apart (feet or depth the game cannot use, as in #77,
++//    against too little room to step).
++// A joint with confidence 0 is absent (the frame writes it zeroed) and is never counted as a place.
++// A window without a body is said only once after a body was seen, not every 10 s.
++#pragma once
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <mutex>
++#include <optional>
++#include <string>
++
++#include "xbox360ps5/body_scale.hpp"
++#include "xbox360ps5/motion_input.hpp"
++#include "xbox360ps5/virtual_skeleton.hpp"
++
++namespace xbox360ps5::motion {
++
++inline constexpr uint32_t kPlaceLogPeriod = 300;  // 10 s at 30 skeleton frames a second
++// The leg joints of the 20-joint skeleton: knees, ankles and feet, left and right.
++inline constexpr uint32_t kPlaceLegJoints[] = {13, 14, 15, 17, 18, 19};
++
++inline bool JointSeen(const Joint& joint) {
++  return joint.confidence > 0.0f && std::isfinite(joint.x) && std::isfinite(joint.z);
++}
++// Sideways x in sensor space (metres; + is the player's right), as SkeletonSpace() gives it.
++inline float SensorX(const Joint& joint) { return -joint.x; }
++// Depth in sensor space, clamped as SkeletonSpace() does.
++inline float SensorZ(const Joint& joint) { return std::clamp(kBodyDistance - joint.z, 0.8f, 4.0f); }
++// The hip centre's sideways x (0 without a body or with the joint absent).
++inline float SensorHipX(const Frame& pose) {
++  return pose.tracked && JointSeen(pose.joints[0]) ? SensorX(pose.joints[0]) : 0.0f;
++}
++// body_scale.hpp's last factor (1 before the first body).
++inline float BodyScaleFactor() {
++  std::lock_guard lock(body_scale_mutex);
++  return body_scale.factor;
++}
++
++// One value's last, lowest and highest in a window.
++struct PlaceRange {
++  float last = 0, low = 0, high = 0;
++  uint32_t count = 0;
++  void Add(float v) {
++    if (!count) low = high = v;
++    low = std::min(low, v);
++    high = std::max(high, v);
++    last = v;
++    ++count;
++  }
++};
++
++class SidewaysPlaceTracker {
++ public:
++  // `game_pose`: the frame the game gets (after body_scale.hpp); `phone`: the phone's own pose,
++  // read only while the game's frame has a body (null otherwise); `scale`: body_scale.hpp's factor.
++  void Observe(const Frame& game_pose, const Frame* phone, float scale) {
++    ++frames_;
++    if (!game_pose.tracked) return;
++    ++tracked_;
++    if (JointSeen(game_pose.joints[1])) {
++      body_x_.Add(SensorX(game_pose.joints[1]));
++      body_z_.Add(SensorZ(game_pose.joints[1]));
++    }
++    if (JointSeen(game_pose.joints[0])) hip_x_.Add(SensorX(game_pose.joints[0]));
++    if (phone && phone->tracked && JointSeen(phone->joints[0])) {
++      phone_x_.Add(SensorX(phone->joints[0]));
++      phone_z_.Add(std::clamp(kBodyDistance - phone->joints[0].z, 0.5f, 4.0f));
++    }
++    for (uint32_t n : kPlaceLegJoints) {
++      const float c = game_pose.joints[n].confidence;
++      ++legs_;
++      if (c == 0.0f) ++legs_absent_;
++      else if (c < 0.5f) ++legs_inferred_;  // WriteSkeletonFrame's kJointInferred
++    }
++    scale_ = scale;
++  }
++
++  // Once kPlaceLogPeriod frames went by: the window's line, or nothing (a window without a body
++  // right after another one, or before any body).
++  std::optional<std::string> TakeLineIfDue() {
++    if (frames_ < kPlaceLogPeriod) return std::nullopt;
++    std::optional<std::string> line;
++    char text[384];
++    if (!tracked_) {
++      if (had_body_) {
++        std::snprintf(text, sizeof(text),
++                      "Virtual Kinect: body place, last 10 s (fix 211): no body in %u frames", frames_);
++        line = text;
++      }
++    } else {
++      int at = std::snprintf(text, sizeof(text), "Virtual Kinect: body place, last 10 s (fix 211): %u of %u frames with a body",
++                             tracked_, frames_);
++      const auto add = [&](const char* format, auto... values) {
++        if (at > 0 && size_t(at) < sizeof(text)) at += std::snprintf(text + at, sizeof(text) - size_t(at), format, values...);
++      };
++      if (body_x_.count)
++        add("; body (as the game reads it) x %+.2f m (%+.2f..%+.2f), depth %.2f m (%.2f..%.2f)",
++            double(body_x_.last), double(body_x_.low), double(body_x_.high), double(body_z_.last),
++            double(body_z_.low), double(body_z_.high));
++      if (hip_x_.count)
++        add("; hips x %+.2f m (%+.2f..%+.2f)", double(hip_x_.last), double(hip_x_.low), double(hip_x_.high));
++      if (phone_x_.count)
++        add("; the phone's hips x %+.2f m (%+.2f..%+.2f), depth %.2f m (%.2f..%.2f)", double(phone_x_.last),
++            double(phone_x_.low), double(phone_x_.high), double(phone_z_.last), double(phone_z_.low),
++            double(phone_z_.high));
++      add("; leg joints inferred %u%%, absent %u%%; body scale %.2f", Percent(legs_inferred_),
++          Percent(legs_absent_), double(scale_));
++      line = text;
++    }
++    const bool had_body = tracked_ > 0;
++    *this = SidewaysPlaceTracker();
++    had_body_ = had_body;
++    return line;
++  }
++
++ private:
++  uint32_t Percent(uint32_t part) const { return legs_ ? uint32_t((uint64_t(part) * 100 + legs_ / 2) / legs_) : 0; }
++
++  uint32_t frames_ = 0, tracked_ = 0;
++  uint32_t legs_ = 0, legs_inferred_ = 0, legs_absent_ = 0;
++  PlaceRange body_x_, body_z_, hip_x_, phone_x_, phone_z_;
++  float scale_ = 1;
++  bool had_body_ = false;
++};
++
++}  // namespace xbox360ps5::motion
+diff --git a/include/xbox360ps5/utility_cache_drive.hpp b/include/xbox360ps5/utility_cache_drive.hpp
+index 923aecf..56a9715 100644
+--- a/include/xbox360ps5/utility_cache_drive.hpp
++++ b/include/xbox360ps5/utility_cache_drive.hpp
+@@ -33,7 +33,12 @@ inline constexpr uint64_t kMinFreeBytes = uint64_t(4) << 30;
+ // 320 KiB made and deleted per 30 s while playing, 1.0.6-work-fix154). "ram" in
+ // utility-cache-drive.txt keeps them in memory for every game, "drive" (or "data"/"console") on a
+ // drive for every game.
+-inline constexpr const char* kInMemoryTitles[] = {"545407F2", "4D5308C9"};
++// Fix 211 (#95): Kinect Sports: Season Two (4D5309D6) too. In Ski it filled fix 172's 128 MiB
++// pool and then made each replay file on the internal storage, where creates took up to 0.95 s
++// and each was followed by a game swap. At 2x fix 150f keeps it on the drive, where it keeps
++// fix 172's watch (kStillWatchedTitles), as before this fix.
++inline constexpr const char* kInMemoryTitles[] = {"545407F2", "4D5308C9", "4D5309D6"};
++inline constexpr const char* kStillWatchedTitles[] = {"4D5309D6"};
+ inline bool CacheInMemory(const std::string& title_id, const std::string& text) {
+   if (text.find("ram") != std::string::npos) return true;
+   if (text.find("drive") != std::string::npos || text.find("data") != std::string::npos ||
+@@ -65,8 +70,16 @@ inline bool ForcedOnDrive(const std::string& text) {
+   return text.find("drive") != std::string::npos || text.find("data") != std::string::npos ||
+          text.find("console") != std::string::npos;
+ }
++inline bool StillWatched(const std::string& title_id) {  // fix 211
++  for (const char* id : kStillWatchedTitles) {
++    if (title_id.size() == 8 && strncasecmp(title_id.c_str(), id, 8) == 0) return true;
++  }
++  return false;
++}
++// The title asks only while its cache: and cache1: are on a drive (at 2x for the titles in the list).
+ inline bool WatchesChurn(const std::string& title_id, const std::string& text) {
+-  return !ForcedInMemory(text) && !ForcedOnDrive(text) && !CacheInMemory(title_id, text);
++  return !ForcedInMemory(text) && !ForcedOnDrive(text) &&
++         (!CacheInMemory(title_id, text) || StillWatched(title_id));
+ }
+ 
+ // For the log: in memory by the title, but on the drive for the scale.

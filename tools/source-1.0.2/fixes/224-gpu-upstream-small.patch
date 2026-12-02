@@ -1,0 +1,178 @@
+Fix 224 (issues #73 and #91, part 2): two small primitive processor fixes ported from upstream.
+
+1. Indexed tessellated triangle strips are drawn (Halo: Reach 4D53085B: the characters' faces
+   were missing in the campaign cinematics; no issue of ours tracks this: our #91, noise at 2x,
+   is a different problem).
+
+   What went wrong: the game draws the faces as indexed, discrete-tessellated triangle strips. The
+   tessellation path turns strips and fans into triangle list host draws, but only auto-indexed
+   strips had a conversion. With an index buffer, Process() takes the converted index buffer path,
+   whose host index count switch had cases for fans, line loops and quad lists only, so an indexed
+   strip hit assert_unhandled_case and the draw was refused: the faces never reached the GPU.
+
+   What changes: indexed strips take the same converted index buffer path as fans. A new
+   TriangleStripToList converter sits next to TriangleFanToList and emits (v0, v1, v2),
+   (v2, v1, v3), (v2, v3, v4), ... like Direct3D, swapping the first two vertices of every other
+   triangle to keep the winding (the same triangles the auto-indexed strip conversion already
+   produced). It works for 16-bit and 32-bit indices, every endian/24-bit index transform, and
+   primitive reset ranges (ConvertSinglePrimitiveRanges gets a kTriangleStrip case; the converter
+   is explicitly instantiated like the fan one). GetTriangleStripListIndexCount, which the tree
+   already had for the auto-indexed path, moves next to the new converter. A strip of N indices
+   gives 3 * (N - 2) host indices, the same worst case as a fan, so the converted buffer bound is
+   unchanged.
+
+   Only indexed draws with tessellation enabled and a triangle strip primitive take the new path,
+   and those were refused before. Every other draw is unchanged.
+
+   Upstream: Xenia Canary 9c30b16e1638a027f79efd5aed068c97ef1cb007 ("[GPU] Convert indexed
+   tessellated triangle strips to lists", goldislead, co-authored by Herman S.), BSD-3-Clause,
+   Copyright Xenia Developers. Ported onto our tree, which already had the auto-indexed strip
+   conversion and GetTriangleStripListIndexCount.
+
+2. Converted index buffer pages are 2 MiB instead of 12 MiB (issue #73, memory; plausibly
+   also #91, Halo: Reach running out of graphics memory at 2x, not confirmed).
+
+   What went wrong: kMinRequiredConvertedIndexBufferSize, the largest converted index allocation
+   one draw can need, was written as sizeof(uint32_t) * (UINT16_MAX - 2) * 3 *
+   +XE_GPU_PRIMITIVE_PROCESSOR_SIMD_SIZE. The stray '*' multiplied the 16-byte SIMD padding in
+   instead of adding it: 12,582,336 bytes instead of 786,412. The Vulkan backend sizes its
+   per-frame converted index pool pages as max(this, the 2 MiB default page), so every game whose
+   draws need converted indices (triangle fans where the host has none, line loops, quad lists,
+   primitive reset index replacement, tessellated strips) allocated its pool in 12 MiB pages.
+
+   What changes: '* +' becomes '+'. The pool falls back to its 2 MiB default page, which still
+   holds the worst case of any single draw (768 KiB) plus the SIMD co-alignment. Frames that
+   convert more than one page's worth of indices get more pages, as the pool already does.
+
+   Upstream: Xenia Edge 4ad875acb557910b42d39749787bc55a4b75d6e7 ("[GPU] Fix converted index
+   buffer pages being sized 16 times too large", Herman S.), BSD-3-Clause, Copyright Xenia
+   Developers and the Xenia Edge authors.
+
+Both parts touch only primitive_processor.h and primitive_processor.cc. Fix 102 changes
+primitive_processor.cc too (index buffer watch arming); this patch is made on top of it.
+
+Host check: tools/check-gpu-upstream-small.cpp.
+
+diff --git a/.deps/xenia-canary/src/xenia/gpu/primitive_processor.h b/.deps/xenia-canary/src/xenia/gpu/primitive_processor.h
+--- a/.deps/xenia-canary/src/xenia/gpu/primitive_processor.h
++++ b/.deps/xenia-canary/src/xenia/gpu/primitive_processor.h
+@@ -194,6 +194,7 @@ class PrimitiveProcessor {
+   //   a triangle, thus the maximum is 3 * (UINT16_MAX - 2), or 0x2FFF7.
+   //   Primitive reset can only slow down the amplification - the 3 vertices
+   //   after a reset add 1 host vertex each, not 3 each.
++  // - Triangle strips to lists (only for tessellation): the same as fans.
+   // - Line loops to strips: adding 1 vertex if there are at least 2 vertices in
+   //   the original primitive, either replacing the primitive reset index with
+   //   this new closing vertex, or in case of the final primitive, just adding a
+@@ -205,8 +206,8 @@ class PrimitiveProcessor {
+   // Also include padding for co-alignment of the source and the destination for
+   // SIMD.
+   static constexpr uint32_t kMinRequiredConvertedIndexBufferSize =
+-      sizeof(uint32_t) * (UINT16_MAX - 2) * 3 *
+-      +XE_GPU_PRIMITIVE_PROCESSOR_SIMD_SIZE;
++      sizeof(uint32_t) * (UINT16_MAX - 2) * 3 +
++      XE_GPU_PRIMITIVE_PROCESSOR_SIMD_SIZE;
+ 
+   PrimitiveProcessor(const RegisterFile& register_file, Memory& memory,
+                      TraceWriter& trace_writer, SharedMemory& shared_memory)
+@@ -548,12 +549,6 @@ class PrimitiveProcessor {
+       uint32_t fan_index_count) {
+     return fan_index_count > 2 ? (fan_index_count - 2) * 3 : 0;
+   }
+-  // Triangle strip to triangle list conversion.
+-  // A strip with N vertices produces (N-2) triangles, each needing 3 indices.
+-  static constexpr uint32_t GetTriangleStripListIndexCount(
+-      uint32_t strip_index_count) {
+-    return strip_index_count > 2 ? (strip_index_count - 2) * 3 : 0;
+-  }
+   template <typename Index, typename IndexTransform>
+   static void TriangleFanToList(Index* dest, const Index* source,
+                                 uint32_t source_index_count,
+@@ -573,6 +568,40 @@ class PrimitiveProcessor {
+     }
+   }
+ 
++  // Triangle strips as triangle lists, only needed for tessellation, where the
++  // host draws patches from lists.
++  // Ordered as (v0, v1, v2), (v2, v1, v3), (v2, v3, v4) in Direct3D - every
++  // other triangle has its first two vertices swapped to keep the winding.
++  // https://docs.microsoft.com/en-us/windows/desktop/direct3d9/triangle-strips
++  static constexpr uint32_t GetTriangleStripListIndexCount(
++      uint32_t strip_index_count) {
++    return strip_index_count > 2 ? (strip_index_count - 2) * 3 : 0;
++  }
++  template <typename Index, typename IndexTransform>
++  static void TriangleStripToList(Index* dest, const Index* source,
++                                  uint32_t source_index_count,
++                                  const IndexTransform& index_transform) {
++    if (source_index_count <= 2) {
++      // To match GetTriangleStripListIndexCount.
++      return;
++    }
++    Index index_previous_2 = index_transform(source[0]);
++    Index index_previous = index_transform(source[1]);
++    for (uint32_t i = 2; i < source_index_count; ++i) {
++      Index index_current = index_transform(source[i]);
++      if (i & 1) {
++        *(dest++) = index_previous;
++        *(dest++) = index_previous_2;
++      } else {
++        *(dest++) = index_previous_2;
++        *(dest++) = index_previous;
++      }
++      *(dest++) = index_current;
++      index_previous_2 = index_previous;
++      index_previous = index_current;
++    }
++  }
++
+   static constexpr uint32_t GetLineLoopStripIndexCount(
+       uint32_t loop_index_count) {
+     // Even if 2 vertices are supplied, two lines are still drawn between them.
+@@ -674,6 +703,14 @@ class PrimitiveProcessor {
+           dest_write_ptr += range_it->host_index_count;
+         }
+         break;
++      case xenos::PrimitiveType::kTriangleStrip:
++        for (PrimitiveRangeIterator range_it = ranges_beginning;
++             range_it != ranges_end; ++range_it) {
++          TriangleStripToList(dest_write_ptr, source + range_it->guest_offset,
++                              range_it->guest_index_count, index_transform);
++          dest_write_ptr += range_it->host_index_count;
++        }
++        break;
+       case xenos::PrimitiveType::kLineLoop:
+         for (PrimitiveRangeIterator range_it = ranges_beginning;
+              range_it != ranges_end; ++range_it) {
+diff --git a/.deps/xenia-canary/src/xenia/gpu/primitive_processor.cc b/.deps/xenia-canary/src/xenia/gpu/primitive_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/primitive_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/primitive_processor.cc
+@@ -316,6 +316,8 @@ bool PrimitiveProcessor::Process(ProcessingResult& result_out) {
+             // - 415607E1 - nets above barrels in the beginning of the first
+             //   mission (turn right after the end of the intro) -
+             //   kTriangleList.
++            // - 4D53085B - faces of the characters in the campaign cinematics -
++            //   indexed kTriangleStrip.
+             host_vertex_shader_type =
+                 Shader::HostVertexShaderType::kTriangleDomainCPIndexed;
+             break;
+@@ -756,6 +758,11 @@ bool PrimitiveProcessor::Process(ProcessingResult& result_out) {
+           case xenos::PrimitiveType::kTriangleFan:
+             host_index_count_getter = GetTriangleFanListIndexCount;
+             break;
++          case xenos::PrimitiveType::kTriangleStrip:
++            // Only reached via the tessellation path above, which forces
++            // host_primitive_type to kTriangleList.
++            host_index_count_getter = GetTriangleStripListIndexCount;
++            break;
+           case xenos::PrimitiveType::kLineLoop:
+             host_index_count_getter = GetLineLoopStripIndexCount;
+             break;
+@@ -1383,6 +1390,7 @@ PrimitiveProcessor::ReplaceResetIndex32To24<xenos::Endian::k16in32>(
+   XE_GPU_PRIMITIVE_PROCESSOR_INSTANTIATE_CONVERSION_NO_PASSTHROUGH(        \
+       ConverterName)
+ XE_GPU_PRIMITIVE_PROCESSOR_INSTANTIATE_CONVERSION(TriangleFanToList)
++XE_GPU_PRIMITIVE_PROCESSOR_INSTANTIATE_CONVERSION(TriangleStripToList)
+ XE_GPU_PRIMITIVE_PROCESSOR_INSTANTIATE_CONVERSION_NO_PASSTHROUGH(
+     LineLoopToStrip)
+ // TODO(Triang3l): SIMD quad conversion maybe - 2 vectors to 3 vectors (though

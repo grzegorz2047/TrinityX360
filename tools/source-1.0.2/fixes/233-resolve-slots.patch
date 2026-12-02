@@ -1,0 +1,640 @@
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -25,10 +25,13 @@
+ #endif
+ 
+ #include <utility>
++#include <chrono>
+ #include <cstdlib>
+ #include <cstdio>
+ #include <cstdint>
+ #include <cstring>
++#include <string>
++#include <string_view>
+ 
+ #include "xenia/apu/audio_system.h"
+ #include "xenia/base/assert.h"
+@@ -403,6 +406,70 @@ DEFINE_bool(readback_steady_by_end, true,
+             "Treat a resolve target whose start moves but whose end stays as steady (its fast "
+             "readback copy is then a frame late instead of waited for), unless the CPU reads it.",
+             "GPU");
++// Xbox360PS5, fix 233 (resolve_slot_count.h): a resolve key's readback slots sized by its passes
++// a frame, so a key resolved four or more times a frame (Halo: Reach's 1FC1C000 and 1FC28000)
++// gets the previous frame's copy of each pass instead of waiting for its own. resolve-slots.txt
++// in the title folder ("auto", or the slots of every key: "4" is fix 35/91's behaviour) switches
++// it while the game runs: read again at most once a second at a resolve, each change logged.
++// Every 30 s (and at a change of the switch, so no window mixes two settings) a line counts the
++// fast-mode resolves that got an earlier copy of their pass (and how many of those were not made
++// yet), those that had none (by reason) and the waits for their own copy (per second and per
++// frame).
++namespace fix233 {
++namespace rs = xe::gpu::vulkan::readback_slots;
++rs::SlotSwitch slots;  // auto until the file says otherwise
++bool logged = false;
++std::chrono::steady_clock::time_point checked{}, window_start{};
++uint64_t window_frame = 0;
++rs::SlotSwitch window_slots;  // the setting the window's resolves ran with
++bool switched = false;        // Refresh saw a change: the window closes at once
++// What a fast-mode resolve got: an earlier copy of its pass; none (the key has as many passes a
++// frame as slots in use: what this fix removes; or the pass had no earlier copy); fix 91k's own
++// copy; or, for a key over kCount slots, its own copy because the earlier one is not made yet
++// (readback_slots::LateTakesOwnCopy).
++enum Reason : uint8_t { kNone, kHit, kShort, kFirst, kOwn, kLateOwn, kReasons };
++// This window: fast-mode resolves (not the automatic copy) by reason; of the hits, those whose
++// copy was not made yet (fix 59 leaves it out, or fix 142i queues it); the waits for the
++// resolve's own copy (count by reason, and time) and the own copies fix 142i queued instead; the
++// automatic copies (readback off) handed over from keys over kCount slots.
++uint64_t resolves = 0, counts[kReasons] = {}, late = 0, auto_grown = 0;
++uint64_t waits[kReasons] = {}, wait_ns = 0, queued = 0;
++// The switch, at most once a second; logged at the first resolve and at each change.
++void Refresh(uint64_t frame, uint64_t reserved) {
++  const auto now = std::chrono::steady_clock::now();
++  if (logged && now - checked < std::chrono::seconds(1)) return;
++  checked = now;
++  rs::SlotSwitch next;
++  const char* from = "the default";
++  int not_understood = 0;
++#if XE_PLATFORM_PS5
++  const char* const path = XBOX360PS5_DATA_ROOT "/resolve-slots.txt";
++  if (FILE* file = std::fopen(path, "rb")) {
++    char text[512] = {};
++    const size_t got = std::fread(text, 1, sizeof(text) - 1, file);
++    std::fclose(file);
++    not_understood = rs::ParseSlotSwitch(std::string_view(text, got), next);
++    from = path;
++  }
++#endif
++  if (logged && next == slots) return;
++  if (next.automatic) {
++    XELOGW("Resolve readback slots (fix 233): auto, a key gets one slot more than its most "
++           "resolves in a frame ({} to {}), extra buffers up to {} MiB ({} KiB reserved); from {} "
++           "({} words not understood) at frame {}",
++           rs::kCount, rs::kMaxCount, rs::kExtraBudget >> 20, reserved >> 10, from,
++           not_understood, frame);
++  } else {
++    XELOGW("Resolve readback slots (fix 233): {} for every key ({}), extra buffers up to {} MiB "
++           "({} KiB reserved); from {} ({} words not understood) at frame {}",
++           next.fixed, next.fixed == rs::kCount ? "as before fix 233" : "a test value",
++           rs::kExtraBudget >> 20, reserved >> 10, from, not_understood, frame);
++  }
++  if (logged) switched = true;
++  slots = next;
++  logged = true;
++}
++}  // namespace fix233
+ 
+ DEFINE_bool(vulkan_depth_bias_force_unorm, true,
+             "Apply the depth bias in constant units on float depth buffers "
+@@ -2207,7 +2274,7 @@ void VulkanCommandProcessor::ShutdownContext() {
+ 
+   // Clean up all readback buffers.
+   for (auto& pair : readback_buffers_) {
+-    for (uint32_t slot = 0; slot < readback_slots::kCount; ++slot) {
++    for (uint32_t slot = 0; slot < readback_slots::kMaxCount; ++slot) {  // fix 233
+       ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device,
+                                              pair.second.buffers[slot]);
+       ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
+@@ -2215,6 +2282,7 @@ void VulkanCommandProcessor::ShutdownContext() {
+     }
+   }
+   readback_buffers_.clear();
++  readback_slot_reserved_ = 0;  // fix 233
+ 
+   ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device,
+                                          memexport_readback_buffer_);
+@@ -6801,6 +6869,80 @@ bool VulkanCommandProcessor::IssueCopy() {
+         readback_memexport_batches_.Reset();
+       }
+     }
++    {
++      // Fix 233: the switch (at most once a second), then the fast-mode resolves of the last
++      // 30 s (or since the window began, at a change of the switch), by what they got, and the
++      // waits.
++      fix233::Refresh(frame_current_, readback_slot_reserved_);
++      const auto now = std::chrono::steady_clock::now();
++      if (fix233::window_start == std::chrono::steady_clock::time_point()) {
++        fix233::window_start = now;
++        fix233::window_frame = frame_current_;
++        fix233::window_slots = fix233::slots;
++        fix233::switched = false;
++      }
++      const double seconds = std::chrono::duration<double>(now - fix233::window_start).count();
++      if (seconds >= 30.0 || fix233::switched) {
++        namespace f = fix233;
++        const double s = std::max(seconds, 0.001);
++        const uint64_t frames = frame_current_ - f::window_frame;
++        uint64_t waits = 0;
++        for (uint64_t w : f::waits) waits += w;
++        const double wait_ms = double(f::wait_ns) / 1e6;
++        const std::string setting =
++            f::window_slots.automatic ? std::string("auto")
++                                      : std::to_string(f::window_slots.fixed) + " slots";
++        XELOGW("Resolve readback slots, last {:.0f} s (fix 233, {}{}): {} fast resolves "
++               "({:.1f}/s); {} got an earlier copy of their pass, {} of them not made yet (left "
++               "out by fix 59 or queued by fix 142i); {} of keys over {} slots took their own copy "
++               "instead, the earlier one not made yet ({:.1f}/s); none for {} with as many passes "
++               "a frame as slots ({:.1f}/s), {} a pass's first ({:.1f}/s); {} own copies (fix "
++               "91k); waits for the resolve's own copy {} ({:.1f}/s, {:.1f} ms/s, {:.2f} ms a "
++               "frame at {:.1f} frames/s): slots short {}, first of a pass {}, own copies {}, "
++               "earlier copy not made {}; {} queued by fix 142i instead; {} automatic copies "
++               "(readback off) from keys over {} slots",
++               seconds, setting, f::switched ? ", closed by a switch" : "", f::resolves,
++               double(f::resolves) / s, f::counts[f::kHit], f::late, f::counts[f::kLateOwn],
++               readback_slots::kCount, double(f::counts[f::kLateOwn]) / s, f::counts[f::kShort],
++               double(f::counts[f::kShort]) / s, f::counts[f::kFirst],
++               double(f::counts[f::kFirst]) / s, f::counts[f::kOwn], waits, double(waits) / s,
++               wait_ms / s, frames ? wait_ms / double(frames) : 0.0, double(frames) / s,
++               f::waits[f::kShort], f::waits[f::kFirst], f::waits[f::kOwn],
++               f::waits[f::kLateOwn], f::queued, f::auto_grown, readback_slots::kCount);
++        // The keys over kCount slots, the most first; the keys a raise did not fit.
++        std::vector<std::pair<uint32_t, uint64_t>> grown;
++        size_t short_of_budget = 0;
++        for (const auto& [key, buffer] : readback_buffers_) {
++          if (buffer.slots_in_use > readback_slots::kCount) {
++            grown.emplace_back(buffer.slots_in_use, key);
++          }
++          short_of_budget += buffer.slots_refused;
++        }
++        std::sort(grown.begin(), grown.end(),
++                  [](const auto& a, const auto& b) { return a.first > b.first; });
++        std::string grown_keys;
++        for (size_t n = 0; n < grown.size() && n < 8; ++n) {
++          char text[80];
++          std::snprintf(text, sizeof(text), "%s%08X/%u %u slots (%u passes)", n ? "; " : "",
++                        uint32_t(grown[n].second >> 32), uint32_t(grown[n].second),
++                        grown[n].first, readback_buffers_[grown[n].second].most_passes);
++          grown_keys += text;
++        }
++        if (grown.size() > 8) grown_keys += "; " + std::to_string(grown.size() - 8) + " more";
++        XELOGW("Resolve readback slots, last {:.0f} s (fix 233): {} keys over {} slots ({}); extra "
++               "buffers {} KiB of {} KiB; {} keys kept fewer slots than they want (the budget)",
++               seconds, grown.size(), readback_slots::kCount,
++               grown_keys.empty() ? "none" : grown_keys, readback_slot_reserved_ >> 10,
++               readback_slots::kExtraBudget >> 10, short_of_budget);
++        f::window_start = now;
++        f::window_frame = frame_current_;
++        f::window_slots = f::slots;
++        f::switched = false;
++        f::resolves = f::late = f::auto_grown = f::wait_ns = f::queued = 0;
++        for (uint64_t& c : f::counts) c = 0;
++        for (uint64_t& w : f::waits) w = 0;
++      }
++    }
+     ReadbackBuffer& rb = readback_buffers_[resolve_key];
+     const uint64_t previous_use_frame = rb.last_used_frame;  // fix 91
+     rb.last_used_frame = frame_current_;
+@@ -6829,6 +6971,7 @@ bool VulkanCommandProcessor::IssueCopy() {
+     // previous frame's copy of the same pass (readback_slots.h), never another pass's.
+     if (rb.pass_frame != frame_current_) {
+       rb.pass_frame = frame_current_;
++      rb.last_passes = rb.pass;  // fix 233: the passes of its previous frame with resolves
+       rb.pass = 0;
+     }
+     const uint32_t pass = ++rb.pass;
+@@ -6843,9 +6986,51 @@ bool VulkanCommandProcessor::IssueCopy() {
+             written_address, readback_length, pass);
+       }
+     }
++    // Fix 233: the key's slots for this frame, decided at its first resolve of the frame: one
++    // more than its most passes a frame (4 to 8, within the budget), or resolve-slots.txt's
++    // number (resolve_slot_count.h).
++    if (pass == 1) {
++      const uint64_t slot_bytes = AlignReadbackBufferSize(readback_length);
++      bool refused = false;
++      const uint64_t reserved_before = readback_slot_reserved_;
++      const uint32_t in_use = readback_slots::SlotsForFrame(
++          fix233::slots, rb.most_passes, slot_bytes, readback_slot_reserved_,
++          readback_slots::kExtraBudget, rb.slot_limit, refused, rb.last_passes,
++          rb.slots_in_use);
++      // The bytes granted now, kept with the key and given back with its buffers.
++      rb.slot_reserved += readback_slot_reserved_ - reserved_before;
++      rb.slots_refused = refused;  // counted in the 30 s line once per key
++      if (refused) {
++        if (!rb.slots_refused_logged) {
++          rb.slots_refused_logged = true;
++          static uint32_t refused_shown = 0;
++          if (refused_shown < 16) {
++            ++refused_shown;
++            XELOGW("Resolve readback slots: the key {:08X} ({} bytes, {} resolves in a frame) "
++                   "keeps {} slots: more do not fit in the {} MiB for extra buffers ({} KiB "
++                   "reserved) (fix 233)",
++                   written_address, readback_length, rb.most_passes, rb.slot_limit,
++                   readback_slots::kExtraBudget >> 20, readback_slot_reserved_ >> 10);
++          }
++        }
++      }
++      if (readback_slots::Lowered(rb.slots_in_use, in_use)) {
++        // No copy is handed out from the emptied slots (one frame of own copies, as at first).
++        readback_slots::Empty(rb.valid_sizes, rb.passes, rb.frames);
++      } else if (in_use > rb.slots_in_use) {
++        static uint32_t grown_shown = 0;
++        if (grown_shown < 32) {
++          ++grown_shown;
++          XELOGW("Resolve readback slots: the key {:08X} ({} bytes) has {} slots now, for {} "
++                 "resolves in a frame (fix 233)",
++                 written_address, readback_length, in_use, rb.most_passes);
++        }
++      }
++      rb.slots_in_use = in_use;
++    }
+     // Every pass's newest copy is kept for its next resolve, done or not.
+     uint32_t write_index = readback_slots::ChooseWrite(
+-        rb.submissions, rb.valid_sizes, rb.passes, readback_slots::kCount,
++        rb.submissions, rb.valid_sizes, rb.passes, rb.slots_in_use,
+         readback_length);
+     uint32_t size = AlignReadbackBufferSize(readback_length);
+ 
+@@ -6946,7 +7131,7 @@ bool VulkanCommandProcessor::IssueCopy() {
+         readback_mode == ReadbackResolveMode::kFast
+             ? readback_slots::ChooseRead(rb.submissions, rb.valid_sizes,
+                                          rb.passes, rb.frames,
+-                                         readback_slots::kCount,
++                                         rb.slots_in_use,
+                                          int(write_index), readback_length,
+                                          pass, frame_current_,
+                                          readback_completed, auto_readback)
+@@ -6990,6 +7175,40 @@ bool VulkanCommandProcessor::IssueCopy() {
+                written_address, readback_length, rb.streak, rb.gap_average, rb.presence * 100.0f);
+       }
+     }
++    // Fix 233: a key this fix gave more than four slots for its four or more passes took its own
++    // copy at every resolve before; now it gets the previous frame's copy of its pass, which the
++    // next pass overwrites (one free slot). When that copy is not made yet (the GPU a frame or
++    // more behind), fix 59 would leave it out and fix 142i would drop it as superseded, so the
++    // resolve takes its own copy, as before fix 233 (resolve_slot_count.h, LateTakesOwnCopy).
++    bool fix233_late_own = false;
++    if (readback_mode == ReadbackResolveMode::kFast && !auto_readback && !read_cache_miss &&
++        newest_copy >= 0 && readback_slots::LateTakesOwnCopy(rb.most_passes, rb.slots_in_use) &&
++        rb.submissions[read_index] > GetCompletedSubmission() &&
++        rb.submissions[read_index] > completion_timeline_.UpdateAndGetCompletedSubmission()) {
++      read_cache_miss = true;
++      fix233_late_own = true;
++    }
++    // Fix 233: what this fast-mode resolve got (counted every 30 s; its wait timed below).
++    fix233::Reason fix233_reason = fix233::kNone;
++    if (readback_mode == ReadbackResolveMode::kFast && !auto_readback) {
++      ++fix233::resolves;
++      if (newest_copy < 0 || rb.buffers[read_index] == VK_NULL_HANDLE) {
++        fix233_reason = readback_slots::MissReason(rb.most_passes, rb.slots_in_use) ==
++                                readback_slots::Miss::kSlotsShort
++                            ? fix233::kShort
++                            : fix233::kFirst;
++      } else if (fix233_late_own) {
++        fix233_reason = fix233::kLateOwn;
++      } else if (read_cache_miss) {
++        fix233_reason = fix233::kOwn;
++      } else {
++        fix233_reason = fix233::kHit;
++      }
++      ++fix233::counts[fix233_reason];
++    } else if (readback_mode == ReadbackResolveMode::kFast && auto_readback && newest_copy >= 0 &&
++               rb.slots_in_use > readback_slots::kCount) {
++      ++fix233::auto_grown;  // the automatic copy hands over a key fix 233 grew
++    }
+ 
+     if (is_scaled) {
+       // Scaled path: downscale on the GPU, then copy the 1x data to the
+@@ -7250,6 +7469,7 @@ bool VulkanCommandProcessor::IssueCopy() {
+         ++fix142i::deferred_wait;
+         memory_->EnablePhysicalMemoryAccessCallbacks(
+             written_address, readback_length, false, true);  // fix 142i
++        if (fix233_reason > fix233::kHit) ++fix233::queued;  // fix 233
+         return true;
+       }
+ #endif
+@@ -7260,7 +7480,15 @@ bool VulkanCommandProcessor::IssueCopy() {
+       xbox360ps5::frame_cost::CauseScope frame_cost_cause(  // fix 49
+           xbox360ps5::frame_cost::kResolve);
+ #endif
+-      if (!AwaitAllQueueOperationsCompletion()) {
++      const auto fix233_wait_start = std::chrono::steady_clock::now();
++      const bool fix233_awaited = AwaitAllQueueOperationsCompletion();
++      if (fix233_reason > fix233::kHit) {  // fix 233: the wait, by reason
++        ++fix233::waits[fix233_reason];
++        fix233::wait_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                        std::chrono::steady_clock::now() - fix233_wait_start)
++                                        .count());
++      }
++      if (!fix233_awaited) {
+         XELOGE(
+             "VulkanCommandProcessor: Failed to complete queue operations for "
+             "resolve readback fallback");
+@@ -7282,6 +7510,7 @@ bool VulkanCommandProcessor::IssueCopy() {
+         // submission was MW2's largest GPU wait on 1.0.4_candidate_20 (fix 58: this line,
+         // 138 ms/s in 55/s); fast mode hands the data over one resolve late anyway, and now
+         // a resolve later still when the GPU is behind. The other modes awaited all work above.
++        if (fix233_reason == fix233::kHit) ++fix233::late;  // fix 233: its copy not made yet
+ #if XE_PLATFORM_PS5
+         if (!auto_readback) xbox360ps5::frame_cost::NoteLateReadback();
+         if (!auto_readback && fix142i::enabled &&
+@@ -8386,7 +8615,7 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+         // Evict only when both producers have completed. Frame age alone is
+         // not a lifetime guarantee when the GPU queue is behind.
+         bool slots_completed = true;
+-        for (uint32_t slot = 0; slot < readback_slots::kCount; ++slot) {
++        for (uint32_t slot = 0; slot < readback_slots::kMaxCount; ++slot) {  // fix 233
+           slots_completed &=
+               it->second.submissions[slot] <= GetCompletedSubmission();
+         }
+@@ -8394,13 +8623,15 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+             it->second.last_used_frame <
+                 frame_current_ - kReadbackBufferEvictionAgeFrames &&
+             slots_completed) {
+-          // Release every slot's buffer and memory (fix 35: kCount slots).
+-          for (uint32_t slot = 0; slot < readback_slots::kCount; ++slot) {
++          // Release every slot's buffer and memory (fix 35: kCount slots; fix 233: up to
++          // kMaxCount, and the key's extra slots give their bytes back to the budget).
++          for (uint32_t slot = 0; slot < readback_slots::kMaxCount; ++slot) {
+             ui::vulkan::util::DestroyAndNullHandle(dfn.vkDestroyBuffer, device,
+                                                    it->second.buffers[slot]);
+             ui::vulkan::util::DestroyAndNullHandle(dfn.vkFreeMemory, device,
+                                                    it->second.memories[slot]);
+           }
++          readback_slot_reserved_ -= std::min(readback_slot_reserved_, it->second.slot_reserved);
+           it = readback_buffers_.erase(it);
+         } else {
+           ++it;
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+@@ -30,6 +30,7 @@
+ #include "xenia/gpu/spirv_shader_translator.h"
+ #include "xenia/gpu/vulkan/deferred_command_buffer.h"
+ #include "xenia/gpu/vulkan/readback_slots.h"
++#include "xenia/gpu/vulkan/resolve_slot_count.h"  // fix 233
+ #include "xenia/gpu/vulkan/async_submit.h"  // fix 134
+ #include "xenia/gpu/vulkan/readback_batching.h"  // fix 133
+ #include "xenia/gpu/vulkan/swap_effects.h"  // fix 141
+@@ -1162,19 +1163,20 @@ class VulkanCommandProcessor final : public CommandProcessor {
+ 
+   // Per-resolve double-buffered readback for delayed sync
+   // Xbox360PS5 (fix 35): up to readback_slots::kCount slots per key, chosen by the
+-  // submission of their last copy (readback_slots.h), not flipped per frame.
++  // submission of their last copy (readback_slots.h), not flipped per frame. Fix 233: arrays of
++  // kMaxCount; a key uses slots_in_use of them (resolve_slot_count.h).
+   struct ReadbackBuffer {
+-    VkBuffer buffers[readback_slots::kCount] = {};
+-    VkDeviceMemory memories[readback_slots::kCount] = {};
+-    uint32_t sizes[readback_slots::kCount] = {};
+-    uint32_t valid_sizes[readback_slots::kCount] = {};
+-    uint64_t submissions[readback_slots::kCount] = {};
+-    bool host_coherent[readback_slots::kCount] = {};
++    VkBuffer buffers[readback_slots::kMaxCount] = {};
++    VkDeviceMemory memories[readback_slots::kMaxCount] = {};
++    uint32_t sizes[readback_slots::kMaxCount] = {};
++    uint32_t valid_sizes[readback_slots::kMaxCount] = {};
++    uint64_t submissions[readback_slots::kMaxCount] = {};
++    bool host_coherent[readback_slots::kMaxCount] = {};
+     uint64_t last_used_frame = 0;
+     // Fix 91: each copy's pass (the n-th resolve of the key in its frame) and frame; the
+     // pass counter of the current frame; the most passes seen in a frame (for the log).
+-    uint32_t passes[readback_slots::kCount] = {};
+-    uint64_t frames[readback_slots::kCount] = {};
++    uint32_t passes[readback_slots::kMaxCount] = {};
++    uint64_t frames[readback_slots::kMaxCount] = {};
+     uint64_t pass_frame = 0;
+     uint32_t pass = 0, most_passes = 1;
+     // Fix 91 (1.0.5-work-fix91f): whether the CPU reads this key's copy (a read watch on its
+@@ -1187,7 +1189,17 @@ class VulkanCommandProcessor final : public CommandProcessor {
+     uint32_t streak = 0;
+     uint32_t own_window = 0;
+     float presence = 0;  // 1.0.5-work-fix91k: readback_slots::Presence
++    // Fix 233: the slots this key may use (raised within readback_slot_reserved_'s budget, never
++    // lowered while it lives), the slots it chooses from this frame, whether its last raise did
++    // not fit in the budget (and whether that was logged), and its passes in its previous frame.
++    uint32_t slot_limit = readback_slots::kCount;
++    uint32_t slots_in_use = readback_slots::kCount;
++    bool slots_refused = false, slots_refused_logged = false;
++    uint32_t last_passes = 0;
++    uint64_t slot_reserved = 0;  // the bytes granted to it, given back with its buffers
+   };
++  // Fix 233: the bytes the keys' slots above kCount reserved (readback_slots::kExtraBudget).
++  uint64_t readback_slot_reserved_ = 0;
+   // Fix 91: the CPU's reads of armed resolve ranges (readback_slots::ReadRing), from the fault
+   // handler through the memory's read callback.
+   readback_slots::ReadRing readback_reads_;
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/resolve_slot_count.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/resolve_slot_count.h
+new file mode 100644
+--- /dev/null
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/resolve_slot_count.h
+@@ -0,0 +1,219 @@
++/**
++ ******************************************************************************
++ * Xbox360PS5: fix 233, resolve readback slots sized by a key's passes.       *
++ ******************************************************************************
++ * Fix 35 gave each resolve key (address and length) four readback slots, and
++ * fix 91 made each resolve take the previous frame's copy of its own pass (the
++ * n-th resolve of the key in its frame). A slot holding some pass's newest copy
++ * is kept for that pass's next resolve; with four slots a key resolved four or
++ * more times a frame has no slot left to write, so ChooseWrite takes the oldest,
++ * which is exactly the copy the resolve was about to read (the same pass, a
++ * frame earlier). ChooseRead then finds no copy, and the fast mode waits for
++ * the GPU to make the resolve's own copy. Every resolve of such a key waits.
++ * Halo: Reach resolves 1FC1C000 and 1FC28000 four times a frame: 127-139 of its
++ * 157-173 resolve waits a second, about 4-5 ms a frame (research/halo-perf; a
++ * host simulation of the real ChooseWrite/ChooseRead showed a key with N or
++ * more passes missing every time with N slots, and fewer passes never).
++ *
++ * Now a key gets one slot more than the most passes it was seen with in a
++ * frame (fix 91's most_passes), at least kCount (4, so a key of up to three
++ * passes keeps exactly fix 35/91's choices) and at most kMaxCount (8),
++ * decided at its first resolve of each frame (so a frame's passes all choose
++ * from the same slots, and a key's first frame raises them once). The
++ * extra slots' buffers come from a budget (kExtraBudget bytes over all keys,
++ * reserved when a key grows, given back when its buffers are destroyed); a key
++ * that does not fit keeps its slots (all or nothing: fewer slots than passes
++ * plus one would not stop the misses) and is counted. A key's slots never
++ * shrink while it lives, but only the slots in use are chosen from. A key whose
++ * previous frame had kMaxCount passes or more is not raised that frame (eight
++ * slots could not stop its misses; its buffers would only take the budget).
++ *
++ * Late copies (review of fix 233): with passes + 1 slots there is one free
++ * slot, so the next pass overwrites the copy a pass was just given. When that
++ * copy is not made yet (the GPU a frame or more behind), fix 59 would leave it
++ * out and fix 142i's queued copy would be dropped as superseded: the guest
++ * would get nothing. Before fix 233 such a key (four slots or fewer than its
++ * passes) got its own copy at every resolve. So a key fix 233 raised takes its
++ * own copy again, as before, when its earlier copy is not made yet
++ * (LateTakesOwnCopy): never less than before fix 233, and without a wait when
++ * the GPU keeps up (Halo: Reach drains the queue at its memexport readbacks).
++ *
++ * resolve-slots.txt in the title folder switches it while the game runs (read
++ * again at most once a second, each change logged): "auto" (the default) or a
++ * number, the slots every key uses ("4" is fix 35/91's behaviour; 4 to 8, more
++ * than 4 within the same budget). "#" starts a comment; the last word
++ * understood decides. Lowering a key's slots in use empties all of its slots
++ * (its next frame waits once, as its first did), so a resolve never gets an
++ * older copy of its pass than the newest, nor one left above the slots in use
++ * after they grow again. With "auto" the slots in use never go down (except
++ * from a larger number in the file). Emptying also drops a fix 142i queued own
++ * copy of the previous frame that the GPU has not made yet: that one resolve's
++ * data does not reach guest memory. It happens only when the file lowers the
++ * slots, a manual test step.
++ ******************************************************************************
++ */
++
++#ifndef XENIA_GPU_VULKAN_RESOLVE_SLOT_COUNT_H_
++#define XENIA_GPU_VULKAN_RESOLVE_SLOT_COUNT_H_
++
++#include <algorithm>
++#include <cstdint>
++#include <string>
++#include <string_view>
++
++#include "xenia/gpu/vulkan/readback_slots.h"
++
++namespace xe {
++namespace gpu {
++namespace vulkan {
++namespace readback_slots {
++
++// The slot arrays' size; kCount (4) stays the default and the least a key uses.
++constexpr uint32_t kMaxCount = 8;
++static_assert(kMaxCount >= kCount && kMaxCount <= 16, "ChooseWrite keeps 16 at most");
++// Host-visible bytes the slots above kCount may take over all keys.
++constexpr uint64_t kExtraBudget = uint64_t(32) << 20;
++
++struct SlotSwitch {
++  bool automatic = true;    // "auto": by the key's passes
++  uint32_t fixed = kCount;  // otherwise every key's slots (kCount..kMaxCount)
++  bool operator==(const SlotSwitch& o) const {
++    return automatic == o.automatic && (automatic || fixed == o.fixed);
++  }
++  bool operator!=(const SlotSwitch& o) const { return !(*this == o); }
++};
++
++// resolve-slots.txt: words separated by blanks, "#" to the end of its line a comment; "auto" or
++// a number (clamped to kCount..kMaxCount). The last word understood decides. Returns the words
++// not understood; `out` keeps its value when there is none.
++inline int ParseSlotSwitch(std::string_view text, SlotSwitch& out) {
++  int not_understood = 0;
++  std::string word;
++  bool comment = false;
++  auto take = [&]() {
++    if (word.empty()) return;
++    std::string lower;
++    for (char c : word) lower += (c >= 'A' && c <= 'Z') ? char(c - 'A' + 'a') : c;
++    if (lower == "auto") {
++      out.automatic = true;
++      out.fixed = kCount;
++    } else if (lower.size() <= 3 &&
++               lower.find_first_not_of("0123456789") == std::string::npos) {
++      out.automatic = false;
++      out.fixed = std::clamp<uint32_t>(uint32_t(std::stoul(lower)), kCount, kMaxCount);
++    } else {
++      ++not_understood;
++    }
++    word.clear();
++  };
++  for (size_t i = 0; i <= text.size(); ++i) {
++    const char c = i < text.size() ? text[i] : '\n';
++    if (c == '\n') {
++      take();
++      comment = false;
++      continue;
++    }
++    if (comment) continue;
++    if (c == '#') {
++      take();
++      comment = true;
++    } else if (c == ' ' || c == '\t' || c == '\r' || c == ',' || c == ';') {
++      take();
++    } else {
++      word += c;
++    }
++  }
++  return not_understood;
++}
++
++// The slots a key with `most_passes` passes a frame wants under the switch. `last_passes`: its
++// passes in its previous frame with resolves (0: none yet); kMaxCount or more there, "auto" keeps
++// the key's slots in use (`in_use`) as they are: more could not stop its misses (The Sims 3's
++// 0BA83000, 11 passes), and its buffers would only take the budget from keys they help.
++inline uint32_t Wanted(const SlotSwitch& s, uint32_t most_passes, uint32_t last_passes = 0,
++                       uint32_t in_use = kCount) {
++  if (!s.automatic) return std::clamp<uint32_t>(s.fixed, kCount, kMaxCount);
++  if (last_passes >= kMaxCount) return std::clamp<uint32_t>(in_use, kCount, kMaxCount);
++  return std::clamp<uint32_t>(most_passes + 1, kCount, kMaxCount);
++}
++
++// Raises a key's slots (`limit`, kCount at first) to `wanted` when the extra buffers
++// (`slot_bytes` each) fit in `budget` with what is `reserved` already; all or nothing.
++// Returns the new limit; `refused` tells whether a raise did not fit.
++inline uint32_t Grant(uint32_t limit, uint32_t wanted, uint64_t slot_bytes, uint64_t& reserved,
++                      uint64_t budget, bool& refused) {
++  refused = false;
++  limit = std::clamp<uint32_t>(limit, kCount, kMaxCount);
++  wanted = std::min<uint32_t>(wanted, kMaxCount);
++  if (wanted <= limit) return limit;
++  const uint64_t extra = uint64_t(wanted - limit) * slot_bytes;
++  if (reserved + extra > budget) {
++    refused = true;
++    return limit;
++  }
++  reserved += extra;
++  return wanted;
++}
++
++// The bytes a key's slots above kCount reserved (given back when its buffers go).
++inline uint64_t Reserved(uint32_t limit, uint64_t slot_bytes) {
++  return limit > kCount ? uint64_t(limit - kCount) * slot_bytes : 0;
++}
++
++// The slots chosen from now.
++inline uint32_t InUse(uint32_t wanted, uint32_t limit) {
++  return std::clamp<uint32_t>(std::min(wanted, limit), kCount, kMaxCount);
++}
++
++// At a key's first resolve in a frame (its pass 1; the slots stay the same through the frame):
++// raises its `limit` to what it wants within the budget, and returns the slots in use. The
++// caller adds what `reserved` grew by to the key's own share (given back with its buffers).
++inline uint32_t SlotsForFrame(const SlotSwitch& s, uint32_t most_passes, uint64_t slot_bytes,
++                              uint64_t& reserved, uint64_t budget, uint32_t& limit,
++                              bool& refused, uint32_t last_passes = 0,
++                              uint32_t in_use = kCount) {
++  const uint32_t wanted = Wanted(s, most_passes, last_passes, in_use);
++  limit = Grant(limit, wanted, slot_bytes, reserved, budget, refused);
++  return InUse(wanted, limit);
++}
++
++// Whether the key's slots must all be emptied before this frame (its slots in use went down).
++inline bool Lowered(uint32_t previous_in_use, uint32_t in_use) { return in_use < previous_in_use; }
++// Empties every slot of a key (arrays of kMaxCount): no copy is handed out from them, and each is
++// free to write. The submissions stay, so a buffer still in flight is never resized under the GPU.
++// Fix 142i's queued copy of an emptied slot is dropped (its valid size no longer covers it): when
++// it was a resolve's own copy not made yet, that resolve's data never reaches guest memory. Only
++// a lower number in resolve-slots.txt (a manual test step) empties slots.
++inline void Empty(uint32_t* valid_sizes, uint32_t* passes, uint64_t* frames) {
++  for (uint32_t i = 0; i < kMaxCount; ++i) {
++    valid_sizes[i] = 0;
++    passes[i] = 0;
++    frames[i] = 0;
++  }
++}
++
++// Why a fast-mode resolve got no copy of its pass from an earlier frame (a wait for its own
++// copy, or fix 142i's queue): the key has as many passes a frame as slots in use (its copy was
++// overwritten: what this fix removes), or its pass has no earlier copy yet.
++enum class Miss : uint8_t { kSlotsShort, kFirstOfPass };
++inline Miss MissReason(uint32_t most_passes, uint32_t in_use) {
++  return most_passes >= in_use ? Miss::kSlotsShort : Miss::kFirstOfPass;
++}
++
++// Whether a fast-mode resolve whose earlier copy of its pass is not made yet takes its own copy
++// instead (waited for, or queued by fix 142i), as before fix 233: only for a key this fix gave
++// more than kCount slots for its kCount or more passes. With four slots such a key had no earlier
++// copy and took its own copy at every resolve; with passes + 1 slots the copy it is given is
++// overwritten by the next pass, so a copy not made yet would never reach guest memory (fix 59
++// leaves it out, fix 142i drops it as superseded). Keys of up to three passes, and every key with
++// "4" in resolve-slots.txt, keep fix 59's behaviour unchanged.
++inline bool LateTakesOwnCopy(uint32_t most_passes, uint32_t in_use) {
++  return in_use > kCount && most_passes >= kCount;
++}
++
++}  // namespace readback_slots
++}  // namespace vulkan
++}  // namespace gpu
++}  // namespace xe
++
++#endif  // XENIA_GPU_VULKAN_RESOLVE_SLOT_COUNT_H_

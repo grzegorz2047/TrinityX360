@@ -1,0 +1,300 @@
+diff --git a/include/xbox360ps5/launcher.hpp b/include/xbox360ps5/launcher.hpp
+--- a/include/xbox360ps5/launcher.hpp
++++ b/include/xbox360ps5/launcher.hpp
+@@ -121,6 +121,11 @@ struct Settings {
+   // Controller.
+   int vibration = 1;
+   int deadzone_left = 0, deadzone_right = 0;  // In steps of 5%.
++  // Fix 208 (issue #42): per-game DualSense aiming & trigger tuning (stick_tuning.hpp).
++  int right_anti_deadzone = 0;    // 0..5 -> 0%..25% in steps of 5%.
++  int right_response_curve = 0;   // 0 Default (1.0), 1 Precise (1.3), 2 Extra precise (1.6).
++  int swap_bumpers_triggers = 0;  // Swap L1/R1 (LB/RB) and L2/R2 (LT/RT).
++  int hair_triggers = 0;          // Reach full L2/R2 trigger at ~20% press.
+   // System.
+   int achievement_toasts = 1;
+   int web_page = 1;             // The settings page for a phone on the same network.
+diff --git a/include/xbox360ps5/option_groups.hpp b/include/xbox360ps5/option_groups.hpp
+--- a/include/xbox360ps5/option_groups.hpp
++++ b/include/xbox360ps5/option_groups.hpp
+@@ -114,6 +114,10 @@ inline constexpr Entry kEntries[] = {
+     {"vibration", Group::other, nullptr, nullptr},
+     {"deadzone_left", Group::other, nullptr, nullptr},
+     {"deadzone_right", Group::other, nullptr, nullptr},
++    {"right_anti_deadzone", Group::other, nullptr, nullptr},    // fix 208
++    {"right_response_curve", Group::other, nullptr, nullptr},   // fix 208
++    {"swap_bumpers_triggers", Group::other, nullptr, nullptr},  // fix 208
++    {"hair_triggers", Group::other, nullptr, nullptr},          // fix 208
+     {"motion_phone", Group::other, nullptr, nullptr},
+     {"motion_panel", Group::other, nullptr, nullptr},
+     {"motion_map", Group::other, nullptr, nullptr},  // fix 194
+@@ -294,6 +298,10 @@ inline constexpr Brief kBriefs[] = {
+     {"vibration", "Sends the game's vibration to the controller."},
+     {"deadzone_left", "Ignores small movements of the left stick."},
+     {"deadzone_right", "Ignores small movements of the right stick."},
++    {"right_anti_deadzone", "Lifts small right-stick tilts past a game's built-in dead zone."},        // fix 208
++    {"right_response_curve", "Softens small right-stick tilts for finer aiming."},                    // fix 208
++    {"swap_bumpers_triggers", "Swaps L1/R1 bumpers with L2/R2 triggers."},                            // fix 208
++    {"hair_triggers", "Triggers reach full L2/R2 press after a short pull."},                           // fix 208
+     {"motion_phone", "A phone as a motion camera (research). It shows diagnostics."},
+     {"motion_panel", "Where the motion panel is drawn over the game."},
+     {"motion_map", "Shows from above where the game sees you, and where to step."},  // fix 194
+diff --git a/include/xbox360ps5/stick_tuning.hpp b/include/xbox360ps5/stick_tuning.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/stick_tuning.hpp
+@@ -0,0 +1,178 @@
++// SPDX-License-Identifier: MIT
++// Fix 208 (tools/source-1.0.2/fixes/208-dualsense-aim-tuning.patch, GitHub issue #42):
++// Per-game DualSense stick & trigger tuning applied live in DualSenseInput::Submit:
++//  1. Scaled radial stick deadzone (0%-25%, left & right stick): smoothly rescales [dz..1]
++//     to [0..1] instead of Xenia's raw zero-clamp (no step jump at the deadzone edge);
++//  2. Right-stick response curve (Default 1.0 / Precise 1.3 / Extra precise 1.6): gentler
++//     micro-aim near center while preserving full turn speed at maximum deflection;
++//  3. Right-stick anti-deadzone (0%-25%): lifts small deflections immediately past an Xbox 360
++//     game's hardcoded deadzone (often 20%-26.5%) while keeping exact zero at rest: with it on,
++//     the stick's own dead zone is at least kAntiDeadzoneRest (4%), so a pad resting a step off
++//     centre (127/129 reads +-256, 0.8%) does not turn the camera;
++//  4. Hair triggers (L2/R2): reaches full trigger press (255) at ~20% physical pull (51/255)
++//     with a small 5% resting noise floor (12/255);
++//  5. L1/R1 <-> L2/R2 swap: exchanges bumpers (LB/RB) and triggers (LT/RT) per game.
++//
++// When all tuning options are at their defaults (0), Transform() is an exact no-op.
++// The dead zones replace Xenia's own (Settings::Apply sets its cvars to 0): Xenia zeroed each axis
++// below the dead zone and left the rest as it was; this one is radial and rescales the range past
++// it to start at 0 (a straight push keeps a small sideways part, a tilt just past the edge is
++// small, not a jump). A diagonal still reaches the corners (32767, 32767): the radius is not
++// clamped at 1, each axis is.
++// Lock-free atomic configuration so Settings::Apply() updates live without blocking input.
++// Header-only and self-contained so tools/check-stick-tuning.cpp exercises it directly.
++#pragma once
++
++#include <algorithm>
++#include <atomic>
++#include <cmath>
++#include <cstdint>
++
++namespace xbox360ps5::stick_tuning {
++
++inline constexpr uint16_t kLeftShoulderMask = 0x0100u;   // X_INPUT_GAMEPAD_LEFT_SHOULDER
++inline constexpr uint16_t kRightShoulderMask = 0x0200u;  // X_INPUT_GAMEPAD_RIGHT_SHOULDER
++inline constexpr uint8_t kSwapTriggerThreshold = 30;     // Standard XInput trigger digital threshold
++inline constexpr uint8_t kHairTriggerFloor = 12;         // ~5% resting noise floor
++inline constexpr uint8_t kHairTriggerFull = 51;          // ~20% press reaches 255
++// The least dead zone under an anti-deadzone (a share of full tilt): rest noise stays 0.
++inline constexpr float kAntiDeadzoneRest = 0.04f;
++
++struct Config {
++  int deadzone_left = 0;         // 0..5 -> 0%..25% in 5% steps
++  int deadzone_right = 0;        // 0..5 -> 0%..25% in 5% steps
++  int right_anti_deadzone = 0;   // 0..5 -> 0%..25% in 5% steps
++  int right_response_curve = 0;  // 0 = 1.0 (Default), 1 = 1.3 (Precise), 2 = 1.6 (Extra precise)
++  bool swap_bumpers_triggers = false;
++  bool hair_triggers = false;
++
++  bool IsDefault() const {
++    return deadzone_left == 0 && deadzone_right == 0 &&
++           right_anti_deadzone == 0 && right_response_curve == 0 &&
++           !swap_bumpers_triggers && !hair_triggers;
++  }
++};
++
++inline Config ClampConfig(Config cfg) {
++  cfg.deadzone_left = std::clamp(cfg.deadzone_left, 0, 5);
++  cfg.deadzone_right = std::clamp(cfg.deadzone_right, 0, 5);
++  cfg.right_anti_deadzone = std::clamp(cfg.right_anti_deadzone, 0, 5);
++  cfg.right_response_curve = std::clamp(cfg.right_response_curve, 0, 2);
++  return cfg;
++}
++
++inline uint32_t Pack(Config cfg) {
++  cfg = ClampConfig(cfg);
++  return static_cast<uint32_t>(cfg.deadzone_left) |
++         (static_cast<uint32_t>(cfg.deadzone_right) << 4) |
++         (static_cast<uint32_t>(cfg.right_anti_deadzone) << 8) |
++         (static_cast<uint32_t>(cfg.right_response_curve) << 12) |
++         (static_cast<uint32_t>(cfg.swap_bumpers_triggers ? 1u : 0u) << 16) |
++         (static_cast<uint32_t>(cfg.hair_triggers ? 1u : 0u) << 17);
++}
++
++inline Config Unpack(uint32_t bits) {
++  Config cfg;
++  cfg.deadzone_left = static_cast<int>(bits & 0xFu);
++  cfg.deadzone_right = static_cast<int>((bits >> 4) & 0xFu);
++  cfg.right_anti_deadzone = static_cast<int>((bits >> 8) & 0xFu);
++  cfg.right_response_curve = static_cast<int>((bits >> 12) & 0xFu);
++  cfg.swap_bumpers_triggers = ((bits >> 16) & 1u) != 0;
++  cfg.hair_triggers = ((bits >> 17) & 1u) != 0;
++  return ClampConfig(cfg);
++}
++
++inline std::atomic<uint32_t>& Slot() {
++  static std::atomic<uint32_t> packed{0};
++  return packed;
++}
++
++inline void Set(const Config& cfg) {
++  Slot().store(Pack(cfg), std::memory_order_relaxed);
++}
++
++inline Config Current() {
++  return Unpack(Slot().load(std::memory_order_relaxed));
++}
++
++inline float CurveExponent(int curve_choice) {
++  if (curve_choice == 1) return 1.3f;
++  if (curve_choice == 2) return 1.6f;
++  return 1.0f;
++}
++
++inline int16_t FloatToAxis(float v) {
++  const float clamped = std::clamp(v, -1.0f, 1.0f);
++  const float scaled = clamped >= 0.0f ? clamped * 32767.0f : clamped * 32768.0f;
++  return static_cast<int16_t>(std::clamp(static_cast<int>(std::lround(scaled)), -32768, 32767));
++}
++
++// Applies radial scaled deadzone, optional power response curve, and optional anti-deadzone
++// to a stick pair (x, y). Exact no-op when deadzone==0, curve==0, and anti_deadzone==0.
++inline void TuneStick(int16_t& x, int16_t& y, float deadzone, float curve_exp, float anti_deadzone) {
++  if (deadzone <= 0.0f && curve_exp == 1.0f && anti_deadzone <= 0.0f) return;
++  if (anti_deadzone > 0.0f) deadzone = std::max(deadzone, kAntiDeadzoneRest);
++  const float fx = x >= 0 ? static_cast<float>(x) / 32767.0f : static_cast<float>(x) / 32768.0f;
++  const float fy = y >= 0 ? static_cast<float>(y) / 32767.0f : static_cast<float>(y) / 32768.0f;
++  const float mag = std::sqrt(fx * fx + fy * fy);
++  if (mag <= deadzone || mag <= 1e-6f) {
++    x = 0;
++    y = 0;
++    return;
++  }
++  // Direction unit vector (preserving exact angle) and the radius rescaled from [dz, 1] to
++  // [0, 1]. Past 1 (a diagonal: the axes' range is a square) it is left as it is and
++  // FloatToAxis clamps each axis, so a full diagonal still gives (32767, 32767).
++  const float ux = fx / mag;
++  const float uy = fy / mag;
++  const float denom = std::max(1.0f - deadzone, 1e-4f);
++  float r = std::max((mag - deadzone) / denom, 0.0f);
++  if (curve_exp != 1.0f && r < 1.0f) {
++    r = std::pow(r, curve_exp);
++  }
++  if (anti_deadzone > 0.0f && r > 0.0f) {
++    r = anti_deadzone + r * (1.0f - anti_deadzone);
++  }
++  x = FloatToAxis(ux * r);
++  y = FloatToAxis(uy * r);
++}
++
++inline uint8_t ApplyHairTrigger(uint8_t value) {
++  if (value < kHairTriggerFloor) return 0;
++  if (value >= kHairTriggerFull) return 255;
++  const int span = static_cast<int>(kHairTriggerFull) - static_cast<int>(kHairTriggerFloor);
++  const int num = (static_cast<int>(value) - static_cast<int>(kHairTriggerFloor)) * 255;
++  return static_cast<uint8_t>(std::clamp(num / span, 0, 255));
++}
++
++// Applies all active tuning options to an XInput gamepad state.
++inline void Transform(uint16_t& buttons, uint8_t& left_trigger, uint8_t& right_trigger,
++                      int16_t& thumb_lx, int16_t& thumb_ly,
++                      int16_t& thumb_rx, int16_t& thumb_ry,
++                      const Config& raw_cfg) {
++  const Config cfg = ClampConfig(raw_cfg);
++  if (cfg.IsDefault()) return;
++
++  TuneStick(thumb_lx, thumb_ly, cfg.deadzone_left * 0.05f, 1.0f, 0.0f);
++  TuneStick(thumb_rx, thumb_ry, cfg.deadzone_right * 0.05f,
++            CurveExponent(cfg.right_response_curve), cfg.right_anti_deadzone * 0.05f);
++
++  if (cfg.hair_triggers) {
++    left_trigger = ApplyHairTrigger(left_trigger);
++    right_trigger = ApplyHairTrigger(right_trigger);
++  }
++
++  if (cfg.swap_bumpers_triggers) {
++    const bool had_lb = (buttons & kLeftShoulderMask) != 0;
++    const bool had_rb = (buttons & kRightShoulderMask) != 0;
++    const uint8_t old_lt = left_trigger;
++    const uint8_t old_rt = right_trigger;
++    buttons = static_cast<uint16_t>(buttons & ~(kLeftShoulderMask | kRightShoulderMask));
++    if (old_lt >= kSwapTriggerThreshold) buttons |= kLeftShoulderMask;
++    if (old_rt >= kSwapTriggerThreshold) buttons |= kRightShoulderMask;
++    left_trigger = had_lb ? 255 : 0;
++    right_trigger = had_rb ? 255 : 0;
++  }
++}
++
++}  // namespace xbox360ps5::stick_tuning
+diff --git a/platform/ps5/dualsense_input.cpp b/platform/ps5/dualsense_input.cpp
+--- a/platform/ps5/dualsense_input.cpp
++++ b/platform/ps5/dualsense_input.cpp
+@@ -2,6 +2,7 @@
+ #include "xbox360ps5/dualsense_input.hpp"
+ #include "xbox360ps5/motion_emergency.hpp"  // fix 107: L3 + R3 held
+ #include "xbox360ps5/emergency_pad_source.hpp"  // fix 196: player 1's pad only
++#include "xbox360ps5/stick_tuning.hpp"  // fix 208: per-game DualSense aiming & trigger tuning
+ #include "xenia/ui/virtual_key.h"
+ #if XBOX360PS5_CANARY
+ #include "xenia/ui/controller_keyboard.h"
+@@ -69,6 +70,19 @@ void DualSenseInput::Submit(const PadSample& sample) {
+     next.left_trigger = sample.l2; next.right_trigger = sample.r2;
+     next.thumb_lx = Axis(sample.lx); next.thumb_ly = Axis(sample.ly, true);
+     next.thumb_rx = Axis(sample.rx); next.thumb_ry = Axis(sample.ry, true);
++    // Fix 208 (issue #42): scaled radial deadzone, right-stick curve/anti-deadzone,
++    // hair triggers and L1/R1 <-> L2/R2 swap (no-op when all options are at default).
++    uint16_t buttons = next.buttons;
++    uint8_t lt = next.left_trigger, rt = next.right_trigger;
++    int16_t lx = next.thumb_lx, ly = next.thumb_ly, rx = next.thumb_rx, ry = next.thumb_ry;
++    stick_tuning::Transform(buttons, lt, rt, lx, ly, rx, ry, stick_tuning::Current());
++    next.buttons = buttons;
++    next.left_trigger = lt;
++    next.right_trigger = rt;
++    next.thumb_lx = lx;
++    next.thumb_ly = ly;
++    next.thumb_rx = rx;
++    next.thumb_ry = ry;
+   }
+   if (connected_ != sample.connected || std::memcmp(&next, &state_.gamepad, sizeof(next)))
+     state_.packet_number = uint32_t(state_.packet_number) + 1;
+diff --git a/src/launcher.cpp b/src/launcher.cpp
+--- a/src/launcher.cpp
++++ b/src/launcher.cpp
+@@ -28,6 +28,7 @@
+ #include "xbox360ps5/bug_report.hpp"  // fix 93
+ #include "xbox360ps5/resolution_scale.hpp"  // fix 117
+ #include "xbox360ps5/auto_scale.hpp"  // fix 163
++#include "xbox360ps5/stick_tuning.hpp"  // fix 208: the DualSense dead zones, curve and triggers
+ #include "xbox360ps5/present_limit.hpp"  // fix 146
+ #include "xbox360ps5/video_mode.hpp"  // fix 140
+ #include "xenia/base/cvar.h"
+@@ -725,6 +726,16 @@ const std::vector<Option>& Options() {
+        "Ignores small stick movements. Raise it if the character walks by itself.", dead},
+       {"deadzone_right", &S::deadzone_right, 3, W::live, 0, true, "Right stick dead zone",
+        "Ignores small stick movements. Raise it if the camera turns by itself.", dead},
++      // Fix 208 (issue #42): per-game DualSense aiming & trigger tuning (stick_tuning.hpp).
++      {"right_anti_deadzone", &S::right_anti_deadzone, 3, W::live, 0, true, "Right stick anti-deadzone",
++       "Lifts small right-stick tilts past a game's built-in dead zone for finer aiming in shooters. Leave off if the camera drifts.", dead},
++      {"right_response_curve", &S::right_response_curve, 3, W::live, 0, true, "Right stick response curve",
++       "Shapes how fast the camera reacts to small right-stick tilts. Precise and Extra precise give finer micro-aim while keeping full turn speed.",
++       {"Standard", "Precise (1.3)", "Extra precise (1.6)"}},
++      {"swap_bumpers_triggers", &S::swap_bumpers_triggers, 3, W::live, 0, true, "Swap L1/R1 and L2/R2",
++       "Exchanges L1/R1 bumpers with L2/R2 triggers for this game.", off_on},
++      {"hair_triggers", &S::hair_triggers, 3, W::live, 0, true, "Hair triggers (L2/R2)",
++       "Triggers reach full L2/R2 press after a short pull for faster shooting. Leave off for racing games that need gradual throttle.", off_on},
+       {"motion_phone", &S::motion_phone, 3, W::live, 0, true, "Camera motion (research)",
+        "Receives joints over the LAN and shows diagnostics. Does not yet provide a Kinect sensor to games. Requires the settings web page.", off_on},
+       {"motion_panel", &S::motion_panel, 3, W::live, 0, true, "Motion panel",
+@@ -1039,8 +1050,15 @@ void Settings::Apply() const {
+   cvars::render_target_path_vulkan = FsiAtStart() ? "fsi" : "";
+   gpu_diag::read_released_pages = released_memory != 0;
+   xe::hid::cvars::vibration = vibration != 0;
+-  xe::hid::cvars::left_stick_deadzone_percentage = deadzone_left * 0.05;
+-  xe::hid::cvars::right_stick_deadzone_percentage = deadzone_right * 0.05;
++  // Fix 208 (issue #42): scaled radial deadzone, right-stick curve/anti-deadzone, hair triggers
++  // and L1/R1 <-> L2/R2 swap run in DualSenseInput::Submit so Xenia's raw zero-clamp does not
++  // double-clamp or erase anti-deadzone. The dead zone settings keep their values but now mean
++  // a radial dead zone with the range past it rescaled (stick_tuning.hpp), not Xenia's per-axis
++  // cut.
++  xe::hid::cvars::left_stick_deadzone_percentage = 0.0;
++  xe::hid::cvars::right_stick_deadzone_percentage = 0.0;
++  stick_tuning::Set({deadzone_left, deadzone_right, right_anti_deadzone, right_response_curve,
++                     swap_bumpers_triggers != 0, hair_triggers != 0});
+   gpu_diag::unwatched_pages = dynamic_buffers != 0;
+   static constexpr uint32_t kWindows[] = {0x4000, 0x10000, 0};
+   gpu_diag::invalidation_window = kWindows[memory_window % 3];

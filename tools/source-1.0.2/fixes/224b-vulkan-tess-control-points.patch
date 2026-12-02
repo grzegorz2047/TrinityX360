@@ -1,0 +1,181 @@
+Fix 224b (follows fix 224 part 1): tessellated triangle and quad lists get 3 and 4 control
+points per patch on Vulkan, as on Direct3D 12 (Halo: Reach 4D53085B: spikes on the characters'
+faces in the campaign cinematics; no issue of ours tracks this).
+
+What went wrong: with discrete or continuous tessellation, VulkanPipelineCache always made
+patches of 1 control point and chose the *_1cp hull shader (only adaptive tessellation got 3 or
+4). That is right for patch-indexed draws (kTrianglePatch / kQuadPatch: the vertex shader gets
+the patch index), but not for host triangle and quad lists, whose domain shader is
+kTriangleDomainCPIndexed / kQuadDomainCPIndexed: the SPIR-V translator's domain shader reads
+three (or four) control point indices, xe_in_control_point_index[0..2] (or [0..3]), into r1.
+With layout(vertices = 1) out in the hull shader, [1] and [2] lie past the patch and are
+undefined, and every guest index became a patch of its own: 3 * N patches for N triangles, each
+with one real corner and two undefined ones. On RADV those reads mostly land on neighbouring
+patches' control points, so most triangles look almost right and the edges of each batch turn
+into long spikes.
+
+Fix 224 part 1 made this visible: Halo: Reach draws its characters' faces as indexed, discrete-
+tessellated triangle strips, which were refused before; they are now converted to triangle
+lists and reach this path as kTriangleDomainCPIndexed. Direct3D 12 handles the same draws with
+3 and 4 control point patch lists and the *_triangle_3cp / *_quad_4cp hull shaders
+(d3d12_command_processor.cc's patch list topology, d3d12/pipeline_cache.cc's hull shader
+choice), which is likely where upstream tested 9c30b16e16. Xenia Canary's current master,
+Xenia Edge and XeniOS have the same Vulkan code and the same bug.
+
+What changes: a new header, xenia/gpu/vulkan/tessellation_control_points.h (no Vulkan
+dependency, so a host check can include it), with GetTessellationPatchControlPointCount(adaptive,
+quad_patch, host_vertex_shader_type): 3 for kTriangleDomainCPIndexed, 4 for
+kQuadDomainCPIndexed, otherwise 3/4 in adaptive mode and 1 for discrete and continuous. The
+three places in vulkan_pipeline_cache.cc that decided this now use it, with the domain type
+taken from the pipeline description's vertex_shader_modification (already part of the
+pipeline's key and hash, so the stored pipeline layout and its version stay the same):
+- ConfigurePipeline: the hull shader is the 3cp / 4cp one when the count is above 1;
+- InitializeShaderStorage: the same for pipelines rebuilt from the shader storage (.vk.bin);
+- EnsurePipelineCreated: VkPipelineTessellationStateCreateInfo::patchControlPoints is the
+  count (the asynchronous path's placeholder and final pipeline go through it too).
+The 3cp and 4cp hull shader modules were already built and created, just never chosen.
+
+Affected draws: only discrete- and continuous-tessellated triangle and quad lists on Vulkan
+(which includes tessellated strips and fans, converted to lists). Besides Halo: Reach, the
+primitive processor names 415607E1 (nets above barrels in the first mission), 4D5307F2 (the
+tree building and the waterfall at the start) and 58410823 (the retro screen and beams in the
+main menu, a quad list). They had the same bug and should draw better. Patch-indexed and
+adaptive tessellation and every untessellated draw are unchanged.
+
+Host check: tools/check-vulkan-tess-control-points.cpp.
+
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/tessellation_control_points.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/tessellation_control_points.h
+new file mode 100644
+index 0000000..f6f4ede
+--- /dev/null
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/tessellation_control_points.h
+@@ -0,0 +1,49 @@
++/**
++ ******************************************************************************
++ * Xenia : Xbox 360 Emulator Research Project                                 *
++ ******************************************************************************
++ * Released under the BSD license - see LICENSE in the root for more details. *
++ ******************************************************************************
++ */
++
++#ifndef XENIA_GPU_VULKAN_TESSELLATION_CONTROL_POINTS_H_
++#define XENIA_GPU_VULKAN_TESSELLATION_CONTROL_POINTS_H_
++
++#include <cstdint>
++
++#include "xenia/gpu/shader.h"
++
++namespace xe {
++namespace gpu {
++namespace vulkan {
++
++// Control points per host patch of a tessellated Vulkan draw, the same as the
++// Direct3D 12 backend (d3d12_command_processor.cc's patch list topology,
++// d3d12/pipeline_cache.cc's hull shader choice):
++// - control-point-indexed domains (host triangle and quad lists, discrete or
++//   continuous): 3 or 4, every corner's index reaches the domain shader, which
++//   reads xe_in_control_point_index[0..2] (or [0..3]) into r1;
++// - patch-indexed domains: 1 (the patch index), except in adaptive mode, where
++//   every corner carries its own edge factor: 3 or 4.
++// The hull shader is the *_3cp / *_4cp one whenever this is more than 1. With 1
++// for a control-point-indexed draw, the domain shader read past the patch
++// (undefined corners: spikes on Halo: Reach's tessellated faces) and every
++// guest triangle became three patches.
++constexpr uint32_t GetTessellationPatchControlPointCount(
++    bool adaptive, bool quad_patch,
++    Shader::HostVertexShaderType host_vertex_shader_type) {
++  switch (host_vertex_shader_type) {
++    case Shader::HostVertexShaderType::kTriangleDomainCPIndexed:
++      return 3;
++    case Shader::HostVertexShaderType::kQuadDomainCPIndexed:
++      return 4;
++    default:
++      return adaptive ? (quad_patch ? 4 : 3) : 1;
++  }
++}
++
++}  // namespace vulkan
++}  // namespace gpu
++}  // namespace xe
++
++#endif  // XENIA_GPU_VULKAN_TESSELLATION_CONTROL_POINTS_H_
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc
+index 8e209d1..798cf6e 100644
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc
+@@ -39,6 +39,7 @@
+ #include "xenia/gpu/spirv_builder.h"
+ #include "xenia/gpu/spirv_compatibility.h"
+ #include "xenia/gpu/spirv_shader_translator.h"
++#include "xenia/gpu/vulkan/tessellation_control_points.h"
+ #include "xenia/gpu/vulkan/vulkan_command_processor.h"
+ #include "xenia/gpu/vulkan/vulkan_shader.h"
+ #include "xenia/gpu/xenos.h"
+@@ -805,8 +806,16 @@ bool VulkanPipelineCache::ConfigurePipeline(
+   if (description.tessellation_mode != PipelineTessellationMode::kNone) {
+     tessellation_vertex_shader =
+         GetTessellationVertexShader(description.tessellation_mode);
++    // The *_3cp / *_4cp hull shader for control-point-indexed draws too (host
++    // triangle and quad lists), as Direct3D 12 does, not only adaptive ones.
+     bool use_control_point_count =
+-        (description.tessellation_mode == PipelineTessellationMode::kAdaptive);
++        GetTessellationPatchControlPointCount(
++            description.tessellation_mode == PipelineTessellationMode::kAdaptive,
++            description.tessellation_patch ==
++                PipelineTessellationPatchType::kQuad,
++            SpirvShaderTranslator::Modification(
++                description.vertex_shader_modification)
++                .vertex.host_vertex_shader_type) > 1;
+     tessellation_control_shader = GetTessellationControlShader(
+         description.tessellation_mode, description.tessellation_patch,
+         use_control_point_count);
+@@ -3356,20 +3365,18 @@ bool VulkanPipelineCache::EnsurePipelineCreated(
+   tessellation_state.sType =
+       VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO;
+   if (is_tessellated) {
+-    // Determine patch control point count based on mode and patch type.
+-    // For adaptive mode, we use the actual patch corner count (3 for triangles,
+-    // 4 for quads) since each control point has its own edge factor.
+-    // For discrete/continuous modes, we use 1 control point (the Xenos vertex
+-    // shader receives the patch index and computes all corners internally).
+-    if (description.tessellation_mode == PipelineTessellationMode::kAdaptive) {
+-      tessellation_state.patchControlPoints =
+-          (description.tessellation_patch ==
+-           PipelineTessellationPatchType::kTriangle)
+-              ? 3
+-              : 4;
+-    } else {
+-      tessellation_state.patchControlPoints = 1;
+-    }
++    // 3 or 4 control points for control-point-indexed draws (the domain shader
++    // reads every corner's index) and for adaptive ones (every corner has its
++    // edge factor), 1 (the patch index) for patch-indexed discrete and
++    // continuous draws - the same as Direct3D 12's patch list topology.
++    tessellation_state.patchControlPoints =
++        GetTessellationPatchControlPointCount(
++            description.tessellation_mode == PipelineTessellationMode::kAdaptive,
++            description.tessellation_patch ==
++                PipelineTessellationPatchType::kQuad,
++            SpirvShaderTranslator::Modification(
++                description.vertex_shader_modification)
++                .vertex.host_vertex_shader_type);
+   }
+ 
+   VkGraphicsPipelineCreateInfo pipeline_create_info;
+@@ -3824,8 +3831,14 @@ void VulkanPipelineCache::InitializeShaderStorage(
+         tessellation_vertex_shader =
+             GetTessellationVertexShader(pipeline_description.tessellation_mode);
+         bool use_control_point_count =
+-            (pipeline_description.tessellation_mode ==
+-             PipelineTessellationMode::kAdaptive);
++            GetTessellationPatchControlPointCount(
++                pipeline_description.tessellation_mode ==
++                    PipelineTessellationMode::kAdaptive,
++                pipeline_description.tessellation_patch ==
++                    PipelineTessellationPatchType::kQuad,
++                SpirvShaderTranslator::Modification(
++                    pipeline_description.vertex_shader_modification)
++                    .vertex.host_vertex_shader_type) > 1;
+         tessellation_control_shader = GetTessellationControlShader(
+             pipeline_description.tessellation_mode,
+             pipeline_description.tessellation_patch, use_control_point_count);

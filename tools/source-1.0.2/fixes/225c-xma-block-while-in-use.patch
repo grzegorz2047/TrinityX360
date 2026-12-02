@@ -1,0 +1,72 @@
+Fix 225c: XMABlockWhileInUse waits for the decoding in flight instead of polling buffers
+that may never change (canary 057f66e57d).
+
+Ported from xenia-canary/xenia-canary (canary_experimental) 057f66e57d, Xenia / Xenia Canary
+authors, BSD-3-Clause. Split out of fix 225 (the same upstream batch, survey 2026-11-29) so that
+a console test can leave it out on its own; it applies with or without fix 225. No issue of
+ours is traced to it yet (upstream: canary issue #1367, 4D5307D2 hung).
+
+What went wrong: XMABlockWhileInUse slept 1 ms at a time until both input buffers of the
+context were marked invalid (or it had no work buffer). A disabled context's buffers are never
+invalidated, so a title waiting on one hung there.
+
+What changes: it waits on the context's lock, for the decoding in flight, as XMADisableContext
+already does (XmaDecoder::BlockOnContext(context, false)). BlockOnContext returns at once for an
+address that is not one of the decoder's contexts, instead of asserting and indexing
+contexts_[-1] (our guard, not upstream's; it replaces the assert there).
+
+Regular games: every title that calls XMABlockWhileInUse now returns from it as soon as the
+decoder is not working on the context, instead of when the buffers are consumed. Audio timing
+can change in such titles (an XMA-heavy title is the test). Titles that never call it are
+unchanged.
+
+Not taken: canary 6d00e01529 (spin lock refusal); it needs this fix first (it exposed the
+Kameo hang that this fixes).
+
+Host check: tools/check-kernel-upstream-small.cpp (its 225c part runs whenever fix 225c is
+applied, with or without fix 225).
+
+diff --git a/.deps/xenia-canary/src/xenia/apu/xma_decoder.cc b/.deps/xenia-canary/src/xenia/apu/xma_decoder.cc
+--- a/.deps/xenia-canary/src/xenia/apu/xma_decoder.cc
++++ b/.deps/xenia-canary/src/xenia/apu/xma_decoder.cc
+@@ -303,7 +303,12 @@ void XmaDecoder::ReleaseContext(uint32_t guest_ptr) {
+ 
+ bool XmaDecoder::BlockOnContext(uint32_t guest_ptr, bool poll) {
+   auto context_id = GetContextId(guest_ptr);
+-  assert_true(context_id >= 0);
++  if (context_id < 0) {
++    // Fix 225c: not one of our contexts (XMABlockWhileInUse now comes here too), so nothing of
++    // ours decodes it; contexts_[-1] would be read otherwise. This replaces the assert, which
++    // logged an assertion failure (with asserts on) for an address the guest may pass.
++    return true;
++  }
+ 
+   XmaContext& context = *contexts_[context_id];
+   return context.Block(poll);
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_audio_xma.cc b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_audio_xma.cc
+--- a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_audio_xma.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_audio_xma.cc
+@@ -376,17 +376,13 @@ dword_result_t XMADisableContext_entry(lpvoid_t context_ptr, dword_t wait) {
+ DECLARE_XBOXKRNL_EXPORT2(XMADisableContext, kAudio, kImplemented,
+                          kHighFrequency);
+ 
++// Fix 225c (canary 057f66e57d): wait only for the decoding in flight, on the context's lock, as
++// XMADisableContext does. The loop waited until both input buffers were invalidated, which
++// never happens to a disabled context's buffers, so the title hung here (4D5307D2, canary
++// issue #1367).
+ dword_result_t XMABlockWhileInUse_entry(lpvoid_t context_ptr) {
+-  do {
+-    XMA_CONTEXT_DATA context(context_ptr);
+-    if (!context.input_buffer_0_valid && !context.input_buffer_1_valid) {
+-      break;
+-    }
+-    if (!context.work_buffer_ptr) {
+-      break;
+-    }
+-    xe::threading::Sleep(std::chrono::milliseconds(1));
+-  } while (true);
++  kernel_state()->emulator()->audio_system()->xma_decoder()->BlockOnContext(
++      context_ptr, false);
+   return 0;
+ }
+ DECLARE_XBOXKRNL_EXPORT2(XMABlockWhileInUse, kAudio, kImplemented,
