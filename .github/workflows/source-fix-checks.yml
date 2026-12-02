@@ -289,6 +289,7 @@ on:
       - 'tools/check-memexport-cpu.cpp'
       - 'tools/check-god-multidisc.cpp'
       - 'tools/check-circle-exit.cpp'
+      - 'tools/check-power-guard.cpp'
       - 'assets/patches/**'
       - 'tools/check-nui-device-status.cpp'
       - 'tools/check-kernel-timer.cpp'
