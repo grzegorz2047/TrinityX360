@@ -1,0 +1,179 @@
+diff --git a/include/xbox360ps5/memexport_batch.hpp b/include/xbox360ps5/memexport_batch.hpp
+--- a/include/xbox360ps5/memexport_batch.hpp
++++ b/include/xbox360ps5/memexport_batch.hpp
+@@ -94,11 +94,14 @@ struct Settings {
+   bool ring_part = true;         // close at the end of each ring part
+   bool zpd = false;              // close at occlusion report writes
+   uint32_t verify = 0;           // every N-th period compared with today's merges (0: off)
++  bool kick_idle = false;        // fix 243: a due kick waits until the GPU ran every earlier
++                                 // submission (it never ends a submission behind busy work)
+   uint32_t not_understood = 0;   // words the parser did not know
+   bool operator==(const Settings& o) const {
+     return on == o.on && kick == o.kick && kick_us == o.kick_us && max_kib == o.max_kib &&
+            max_exports == o.max_exports && max_age_ms == o.max_age_ms &&
+-           ring_part == o.ring_part && zpd == o.zpd && verify == o.verify;
++           ring_part == o.ring_part && zpd == o.zpd && verify == o.verify &&
++           kick_idle == o.kick_idle;
+   }
+   bool operator!=(const Settings& o) const { return !(*this == o); }
+ };
+@@ -173,6 +176,8 @@ inline Settings Parse(const char* text, size_t size) {
+       onoff(s.zpd);
+     } else if (w == "verify") {
+       number(0, 1000000, s.verify);
++    } else if (w == "kick-idle") {  // fix 243
++      onoff(s.kick_idle);
+     } else {
+       ++s.not_understood;
+     }
+@@ -204,11 +209,12 @@ inline std::string Describe(const Settings& s, const char* from, double at_s, bo
+       text, sizeof(text),
+       "Memexport batching (fix 235): %s; closes at CP memory writes, scratch registers, "
+       "interrupts,%s swaps, idle and guest waits (ZPD reports: %s); kick every %u exports or "
+-      "%u us; at most %u KiB and %u exports a period%s; %s; %u words not understood; from %s "
++      "%u us%s; at most %u KiB and %u exports a period%s; %s; %u words not understood; from %s "
+       "at +%.1f s",
+       latched ? "on but latched off for this run" : "on", s.ring_part ? " ring parts," : "",
+-      s.zpd ? "yes" : "no", s.kick, s.kick_us, s.max_kib, s.max_exports, age, verify,
+-      s.not_understood, from, at_s);
++      s.zpd ? "yes" : "no", s.kick, s.kick_us,
++      s.kick_idle ? ", only once the GPU ran the earlier submissions (fix 243)" : "",
++      s.max_kib, s.max_exports, age, verify, s.not_understood, from, at_s);
+   return text;
+ }
+ 
+@@ -528,6 +534,64 @@ inline bool KickDue(const Settings& s, bool batch_non_empty, uint32_t exports_in
+   return s.kick_us && exports_in_submission && ns_since_submission_end >= uint64_t(s.kick_us) * 1000;
+ }
+ 
++// Fix 243 ("kick-idle on"): a kick that is due ends the submission only once the GPU has run
++// every earlier one. Halo: Reach on 1.0.8-work-halo-233-236 with the kick: about 400
++// submissions a second at about 0.62 ms of vkQueueSubmit each (fix 130's "queue submit"
++// 245-250 ms/s), against about 0.02-0.04 ms each when nothing ran on the GPU (every
++// submission followed by its wait, or "kick 0"): ending a submission behind running work
++// costs the GPU thread about 12 ms a frame. The gate asks the completion timeline at most
++// once every kKickIdlePollNs while a kick waits, so the draws in between stay cheap.
++#define XBOX360PS5_FIX243_KICK_IDLE 1
++inline constexpr uint64_t kKickIdlePollNs = 100000;
++struct KickGate {
++  uint64_t next_poll_ns = 0;  // no poll before this
++  uint64_t deferred = 0;      // polls that found the GPU still running an earlier submission
++  uint64_t polls = 0;         // completion polls
++  uint64_t kicks = 0;         // kicks the gate let through
++  uint64_t kicked_waiting_ns = 0;  // time from the first deferral to the kick, summed
++  uint64_t waiting_since_ns = 0;   // 0: no kick waiting
++};
++enum class KickStep : uint32_t { kNone = 0, kKick, kPoll, kWait };
++// What the draw prologue does when the kick is due (kick_due) and the submission can end:
++// without "kick-idle", kick; with it, wait without asking until the next poll time, else
++// ask the completion timeline (kPoll; then KickPolled with the answer).
++inline KickStep KickGateStep(const Settings& s, const KickGate& g, bool kick_due, uint64_t now_ns) {
++  if (!kick_due) return KickStep::kNone;
++  if (!s.kick_idle) return KickStep::kKick;
++  return now_ns >= g.next_poll_ns ? KickStep::kPoll : KickStep::kWait;
++}
++// After the poll: completed is the newest submission the GPU finished, current the open one
++// (every submission before it was ended). True: kick now.
++inline bool KickPolled(KickGate& g, uint64_t completed, uint64_t current, uint64_t now_ns) {
++  ++g.polls;
++  g.next_poll_ns = now_ns + kKickIdlePollNs;
++  if (completed + 1 >= current) {
++    ++g.kicks;
++    if (g.waiting_since_ns) g.kicked_waiting_ns += now_ns - g.waiting_since_ns;
++    g.waiting_since_ns = 0;
++    return true;
++  }
++  ++g.deferred;
++  if (!g.waiting_since_ns) g.waiting_since_ns = now_ns;
++  return false;
++}
++// A submission that ended for any other reason (a close, a swap, a chunk) starts the gate over.
++inline void KickGateReset(KickGate& g) {
++  g.waiting_since_ns = 0;
++  g.next_poll_ns = 0;
++}
++inline std::string KickGateLine(const KickGate& g, bool on, double window_s) {
++  char text[320];
++  std::snprintf(text, sizeof(text),
++                "Memexport kick gate, last %.0f s (fix 243, %s): %llu kicks after the GPU ran "
++                "the earlier submissions, %llu polls found it still running; a waiting kick "
++                "waited %.2f ms on average",
++                window_s, on ? "on" : "off", (unsigned long long)g.kicks,
++                (unsigned long long)g.deferred,
++                g.kicks ? double(g.kicked_waiting_ns) / 1e6 / double(g.kicks) : 0.0);
++  return text;
++}
++
+ // Whether the pre-flight caps are due (count, size checked at Add; age here).
+ inline bool AgeDue(const Settings& s, uint64_t first_ns, uint64_t now_ns) {
+   return s.max_age_ms && first_ns && now_ns - first_ns >= uint64_t(s.max_age_ms) * 1000000;
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -8525,12 +8525,28 @@ void VulkanCommandProcessor::MemexportBatchBeforeDraw(
+     return;
+   }
+   const uint64_t now = xbox360ps5::frame_cost::NowNs();
+-  if (mb::KickDue(mb_settings_, true, mb_exports_in_submission_,
+-                  now - mb_submission_end_ns_) &&
+-      CanEndSubmissionImmediately()) {
+-    ++mb_stats_.kicks;
+-    EndSubmission(false);
++  const bool kick_due = mb::KickDue(mb_settings_, true, mb_exports_in_submission_,
++                                    now - mb_submission_end_ns_) &&
++                        CanEndSubmissionImmediately();
++  // Fix 243: with "kick-idle on" the kick waits until the GPU ran the earlier submissions
++  // (asking at most every 100 us); ending a submission behind running work blocks this thread
++  // in vkQueueSubmit.
++  switch (mb::KickGateStep(mb_settings_, mb_kick_gate_, kick_due, now)) {
++    case mb::KickStep::kNone:
++    case mb::KickStep::kWait:
++      return;
++    case mb::KickStep::kPoll:
++      if (!mb::KickPolled(mb_kick_gate_,
++                          completion_timeline_.UpdateAndGetCompletedSubmission(),
++                          GetCurrentSubmission(), now)) {
++        return;
++      }
++      break;
++    case mb::KickStep::kKick:
++      break;
+   }
++  ++mb_stats_.kicks;
++  EndSubmission(false);
+ }
+ 
+ // The switch file, at most once a second (logged at each change), and the line every 30 s.
+@@ -8581,6 +8597,13 @@ void VulkanCommandProcessor::MemexportBatchRefresh() {
+                                        ? mb_latch_.reason
+                                        : "no"));
+     }
++    // Fix 243: the kick gate's line, while it is on or did anything.
++    if (mb_settings_.kick_idle || mb_kick_gate_.polls) {
++      XELOGW("{}", mb::KickGateLine(mb_kick_gate_,
++                                    mb_settings_.on && mb_settings_.kick_idle, window));
++    }
++    mb_kick_gate_.polls = mb_kick_gate_.deferred = mb_kick_gate_.kicks = 0;
++    mb_kick_gate_.kicked_waiting_ns = 0;
+     mb_stats_ = mb::Stats();
+     mb_summary_ = now;
+   }
+@@ -9635,6 +9658,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+   if (submission_open_) {
+     mb_exports_in_submission_ = 0;
+     mb_submission_end_ns_ = xbox360ps5::frame_cost::NowNs();
++    xbox360ps5::memexport_batch::KickGateReset(mb_kick_gate_);  // fix 243
+   }
+ #endif
+ #if XE_PLATFORM_PS5
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+@@ -1282,6 +1282,7 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   bool mb_closing_ = false;
+   uint32_t mb_exports_in_submission_ = 0;
+   uint64_t mb_submission_end_ns_ = 0;
++  xbox360ps5::memexport_batch::KickGate mb_kick_gate_;  // fix 243: "kick-idle on"
+   // verify N: the period's guest bytes when they became pending, per-export after copies.
+   VkBuffer mb_verify_buffer_ = VK_NULL_HANDLE;
+   VkDeviceMemory mb_verify_memory_ = VK_NULL_HANDLE;
