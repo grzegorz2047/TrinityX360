@@ -13,7 +13,8 @@
 //  (d) the assembled tree: the overlay with its four texts, made with the game's guide, the notice
 //      shown as the game loop ends (menu after the guide's Close, closing otherwise) and by the
 //      title switch's restart hook before its checkpoint, the network wait, the sessions' removal
-//      and every checkpoint of that way out drawn through;
+//      and every checkpoint of that way out drawn through (with fix 240 the exit's notice and
+//      checkpoint are in close_title, which the guide's quit calls);
 //  (e) the four texts are in every language file of the argument's folder, translated.
 // Built against the assembled 1.0.2 tree and run from its root (run-fix-checks.sh), with
 // tools/source-1.0.2/english/lang as its argument.
@@ -137,9 +138,21 @@ void CheckTree() {
          "(d) the network change's wait is drawn through");
   Expect(Has(way_out, "std::chrono::steady_clock::now() < limit) paint_notice();") && !Has(way_out, "usleep(20000)"),
          "(d) the sessions' removal is drawn through");
+  // Fix 240 moves the guide's Exit emulator into close_title (shared with Circle twice in the
+  // library), which the quit calls: its notice and checkpoint are checked there.
+  const std::string close_title = Between(main, "const auto close_title = [&](const char* why) {", "\n      };");
+  const bool shared = Has(way_out, "if (quit) {") && Has(way_out, "close_title(\"exit emulator\");");
+  if (shared) {
+    const size_t shown = close_title.find("leaving::Show(leaving::Kind::closing);");
+    const size_t checkpoint = close_title.find("CheckpointExitCache(exit_cache);");
+    const size_t painting = checkpoint == std::string::npos ? std::string::npos : close_title.rfind("WhilePainting(", checkpoint);
+    Expect(shown != std::string::npos && painting != std::string::npos && shown < painting && checkpoint - painting < 160 &&
+               !Has(way_out, "sceSystemServiceLoadExec(\"exit\""),
+           "(d) close_title (fix 240): the closing notice, then the exit's checkpoint drawn through");
+  }
   // Fix 93h puts the end's checkpoint in a block (its step said first) and the exit's in a lambda
   // with the flush: either form.
-  Expect(Has(way_out, "leaving::Show(leaving::Kind::closing);") &&
+  Expect((shared || Has(way_out, "leaving::Show(leaving::Kind::closing);")) &&
              (Has(way_out, "if (!restart) leaving::WhilePainting([&exit_cache] { CheckpointExitCache(exit_cache); }, paint_notice);") ||
               Has(way_out, "leaving::WhilePainting([&exit_cache] { CheckpointExitCache(exit_cache); }, paint_notice);  // fix 93b")),
          "(d) the exit's and the end's checkpoints are drawn through");
