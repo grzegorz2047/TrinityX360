@@ -85,9 +85,16 @@ void CheckTree() {
   Expect(InOrder(way_out, {"leaving::ShowStep(leaving::Step::bug_logs);", "leaving::PaintUntil(recent_calls->done"}),
          "(b) the bug report's logs");
   Expect(InOrder(way_out, {"leaving::ShowStep(leaving::Step::online);", "DeleteAllSessionsByMac()"}), "(b) online play");
-  Expect(InOrder(way_out, {"leaving::Show(leaving::Kind::closing);", "leaving::ShowStep(leaving::Step::shaders);",
-                           "CheckpointExitCache(exit_cache);", "leaving::ShowStep(leaving::Step::writing);",
-                           "FlushWritesBeforeRestart(\"exit emulator\");", "sceSystemServiceLoadExec(\"exit\", nullptr);"}),
+  // Fix 240: the way out moved into close_title (shared with Circle twice in the library), which the
+  // guide's quit calls with "exit emulator"; without fix 240 the steps are in the quit branch itself.
+  const std::string close_title = Between(main, "const auto close_title = [&](const char* why) {", "\n      };");
+  const bool shared = InOrder(way_out, {"if (quit) {", "close_title(\"exit emulator\");"});
+  Expect(shared ? InOrder(close_title, {"leaving::Show(leaving::Kind::closing);", "leaving::ShowStep(leaving::Step::shaders);",
+                                        "CheckpointExitCache(exit_cache);", "leaving::ShowStep(leaving::Step::writing);",
+                                        "FlushWritesBeforeRestart(why);", "sceSystemServiceLoadExec(\"exit\", nullptr);"})
+                : InOrder(way_out, {"leaving::Show(leaving::Kind::closing);", "leaving::ShowStep(leaving::Step::shaders);",
+                                    "CheckpointExitCache(exit_cache);", "leaving::ShowStep(leaving::Step::writing);",
+                                    "FlushWritesBeforeRestart(\"exit emulator\");", "sceSystemServiceLoadExec(\"exit\", nullptr);"}),
          "(b) Exit emulator: the shaders saved, then the drive written to, then the title ends");
   Expect(InOrder(way_out, {"if (!restart) {", "leaving::ShowStep(leaving::Step::shaders);", "CheckpointExitCache(exit_cache)"}),
          "(b) the end's checkpoint says so");

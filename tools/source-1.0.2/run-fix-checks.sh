@@ -284,6 +284,7 @@ checks=(
   check-resolve-slots.cpp          # fix 233
   check-memexport-cpu.cpp          # fix 234
   check-god-multidisc.cpp          # fix 239
+  check-circle-exit.cpp            # fix 240
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -331,6 +332,7 @@ declare -A arguments=(
   [check-play-stats.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-favorites.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-fps-resolution.cpp]="$repo/tools/source-1.0.2/english/lang"
+  [check-circle-exit.cpp]="$repo/tools/source-1.0.2/english/lang"
 )
 # The fix each of these checks belongs to: when a test build leaves that fix out
 # (assemble.py --skip-fix, SOURCES.json fixes_skipped) its check is not run.
@@ -544,6 +546,7 @@ declare -A fix_of=(
   [check-resolve-slots.cpp]=233
   [check-memexport-cpu.cpp]=234
   [check-god-multidisc.cpp]=239
+  [check-circle-exit.cpp]=240
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
 # line in build/fix-checks/<check>.includes for compile-one.sh.

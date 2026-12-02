@@ -1,0 +1,307 @@
+diff --git a/include/xbox360ps5/circle_exit.hpp b/include/xbox360ps5/circle_exit.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/circle_exit.hpp
+@@ -0,0 +1,69 @@
++// SPDX-License-Identifier: MIT
++// Fix 240: Circle twice on the library's main screen closes the app (as TrinityXSX's library does).
++// The first Circle on the main screen, with nothing open over it (no game sheet, settings, menu,
++// dialog, search keyboard, group or Kinect-era library, and no game running behind the library),
++// shows "Press Circle again to exit TrinityX360"; a second Circle within kWindowSeconds closes the
++// app. After that the hint is gone and the next Circle starts over. Any other key or button cancels
++// the pending exit. A Circle that closes something (a sheet, a dialog) keeps that meaning and never
++// counts, also when it lands on the main screen: the launcher asks whether the main screen was
++// shown before it handles the key. Holding Circle is one press: a press counts as the second only
++// after the first was let go (the pad reports Circle's state every frame through Pad).
++// Pure logic with the time given in seconds, so a host check drives it with fake times and keys.
++#ifndef XBOX360PS5_CIRCLE_EXIT_HPP_
++#define XBOX360PS5_CIRCLE_EXIT_HPP_
++
++namespace xbox360ps5::circle_exit {
++
++inline constexpr double kWindowSeconds = 3.0;
++
++enum class Result {
++  ignored,    // nothing pending changed (the key keeps its own meaning)
++  armed,      // the first Circle: show the hint, the key does nothing else
++  confirmed,  // the second Circle: close the app
++  cancelled,  // a pending exit was dropped (another key, or Circle with something open)
++};
++
++struct State {
++  bool armed = false;
++  double armed_at = 0.0;          // when the first Circle came, in seconds
++  bool awaiting_release = false;  // the first Circle is still held
++};
++
++// True while the hint shows: armed less than kWindowSeconds ago (a clock that went back drops it).
++inline bool Pending(const State& state, double now) {
++  return state.armed && now >= state.armed_at && now - state.armed_at < kWindowSeconds;
++}
++
++inline Result Drop(State& state) {
++  const bool was = state.armed;
++  state.armed = false;
++  state.awaiting_release = false;
++  return was ? Result::cancelled : Result::ignored;
++}
++
++// Every frame, from the pad: whether Circle is down, and whether any other button was pressed this
++// frame (one the launcher has no key for counts too).
++inline Result Pad(State& state, bool circle_down, bool other_pressed) {
++  if (!circle_down) state.awaiting_release = false;
++  if (other_pressed && state.armed) return Drop(state);
++  return Result::ignored;
++}
++
++// A key the launcher is given. main_screen: the main screen was shown, with nothing open over it,
++// before this key was handled.
++inline Result Press(State& state, bool circle, double now, bool main_screen) {
++  if (!circle || !main_screen) return Drop(state);
++  if (Pending(state, now)) {
++    if (state.awaiting_release) return Result::ignored;  // the first press, still held (a repeat)
++    state.armed = false;
++    return Result::confirmed;
++  }
++  state.armed = true;
++  state.armed_at = now;
++  state.awaiting_release = true;
++  return Result::armed;
++}
++
++}  // namespace xbox360ps5::circle_exit
++
++#endif  // XBOX360PS5_CIRCLE_EXIT_HPP_
+diff --git a/include/xbox360ps5/launcher.hpp b/include/xbox360ps5/launcher.hpp
+--- a/include/xbox360ps5/launcher.hpp
++++ b/include/xbox360ps5/launcher.hpp
+@@ -5,6 +5,7 @@
+ #pragma once
+ #include "third_party/imgui/imgui.h"
+ #include "xbox360ps5/covers.hpp"
++#include "xbox360ps5/circle_exit.hpp"  // fix 240
+ #include "xbox360ps5/cover_cache.hpp"  // fix 231
+ #include "xbox360ps5/dlc_install.hpp"
+ #include "xbox360ps5/game_paths.hpp"
+@@ -269,6 +270,12 @@ class Launcher {
+   bool TakeLaunch(GameEntry& game);
+   // True once when the user asked for the title to restart.
+   bool TakeRestart() { const bool value = restart_; restart_ = false; return value; }
++  // Fix 240: true once when Circle was pressed twice on the main screen (circle_exit.hpp): the app
++  // closes.
++  bool TakeExit() { const bool value = exit_; exit_ = false; return value; }
++  // Fix 240: every frame of the library before a game runs: whether Circle is down, and whether
++  // another button was pressed (it cancels a pending exit).
++  void ExitPad(bool circle_down, bool other_pressed);
+   void SetLoading(const std::string& name) { loading_ = name; }
+   void SetMessage(const std::string& text) { message_ = text; }
+   void SetProfiles(ProfileHooks hooks) { profile_hooks_ = std::move(hooks); RefreshProfiles(); }
+@@ -380,6 +387,10 @@ class Launcher {
+   std::string patch_summary_;
+   bool pad_connected_ = false, restart_ = false, settings_changed_ = false, launch_pending_ = false;
+   bool restart_needed_ = false;  // A changed setting is only read when the title starts.
++  // Fix 240: the main screen with nothing open over it and no game behind the library.
++  bool MainScreen() const;
++  circle_exit::State circle_exit_;  // Circle twice there closes the app.
++  bool exit_ = false;
+   Settings started_;
+   std::string web_url_, web_plain_, web_key_;
+   QrCode web_qr_;
+diff --git a/port/kinect_shelf.inc b/port/kinect_shelf.inc
+--- a/port/kinect_shelf.inc
++++ b/port/kinect_shelf.inc
+@@ -64,5 +64,6 @@
+     if (!message_.empty()) c.Chip(message_, 216, 884, kText);
+     float x = 216;
+     x = KinectLegend(c, 'x', Tr("Select"), x, 957);
+-    KinectLegend(c, 's', Tr("Settings"), x, 957);
++    x = KinectLegend(c, 's', Tr("Settings"), x, 957);
++    if (g_running_path.empty()) KinectLegend(c, 'o', Tr("Exit"), x, 957);  // fix 240: Circle twice closes the app
+     return;
+diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
+--- a/src/canary_game_main.cpp
++++ b/src/canary_game_main.cpp
+@@ -3892,6 +3892,29 @@ int main(int argc, char** argv) {
+               << xbox360ps5::forward::OnceText(game.string(), settings_title, forwarded, exit_after_game);
+         }
+       };
++      // Fix 240: the way out of the guide's "Exit emulator", shared with Circle twice on the
++      // library's main screen: the closing notice, the shaders saved, the drive written to, then
++      // the system ends the title.
++      const auto close_title = [&](const char* why) {
++        namespace leaving = xbox360ps5::leaving_notice;
++        const auto paint_notice = [&context, &window] { context.Tick(); window.Paint(); };
++        leaving::Show(leaving::Kind::closing);  // fix 93b
++        // Fix 93h: as the return to the menu does: the shaders saved, then the drive written to.
++        leaving::ShowStep(leaving::Step::shaders);
++        leaving::WhilePainting(
++            [&exit_cache, why] {
++              CheckpointExitCache(exit_cache);
++              leaving::ShowStep(leaving::Step::writing);
++              FlushWritesBeforeRestart(why);
++            },
++            paint_notice);
++        XELOGW("Menu: closing the title");
++        xe::FlushLog();
++        xbox360ps5::DrainNetLog();
++        sceSystemServiceLoadExec("exit", nullptr);
++        for (;;) usleep(100000);
++      };
++      bool exit_from_library = false;  // fix 240
+       while (!launched && !restart && !context.HasQuitFromUIThread()) {
+         xbox360ps5::LauncherDialog* dialog = nullptr;
+         if (game.empty()) {
+@@ -3907,6 +3930,7 @@ int main(int argc, char** argv) {
+           auto repeat_at = std::chrono::steady_clock::now();
+           while (!launcher.TakeLaunch(chosen) && !context.HasQuitFromUIThread()) {
+             if (launcher.TakeRestart()) { restart = true; break; }
++            if (launcher.TakeExit()) { exit_from_library = true; break; }  // fix 240
+             if (started.renderer == int(xbox360ps5::Renderer::kOpenGL)) {
+               // The library always draws: black for 300 pictures means the driver shows nothing.
+               const int picture = glvk::PictureState();
+@@ -3940,6 +3964,9 @@ int main(int argc, char** argv) {
+               repeat_at = now + std::chrono::milliseconds(110);
+             }
+             held = buttons;
++            // Fix 240: Circle let go (a held Circle is one press), any other button (also one
++            // without a launcher key) cancels a pending exit.
++            launcher.ExitPad((buttons & 0x2000) != 0, (pressed & ~0x2000u) != 0);
+             using xbox360ps5::Key;
+             const std::pair<uint32_t, Key> keys[] = {{0x10, Key::up}, {0x40, Key::down}, {0x80, Key::left},
+               {0x20, Key::right}, {0x4000, Key::cross}, {0x2000, Key::circle}, {0x1000, Key::triangle},
+@@ -3965,7 +3992,7 @@ int main(int argc, char** argv) {
+             context.Tick(); window.Paint();
+             end_boot_notice("first launcher frame");  // fix 93c
+           }
+-          if (restart || context.HasQuitFromUIThread()) { dialog->Dismiss(); break; }
++          if (restart || exit_from_library || context.HasQuitFromUIThread()) { dialog->Dismiss(); break; }
+           game = chosen.path;
+           // Show the loading screen before the launch blocks this thread.
+           for (int frame = 0; frame < 3; ++frame) { context.Tick(); window.Paint(); }
+@@ -4236,6 +4263,12 @@ int main(int argc, char** argv) {
+         launcher.SetMessage(text);
+         game.clear();
+       }
++      if (exit_from_library) {
++        // Fix 240: Circle twice on the library's main screen. No game ran: no play time, bug report
++        // or game sound to stop. The notice is drawn over the library's last frame.
++        new LeavingNoticeOverlay(&drawer);
++        close_title("exit from the library");
++      }
+       if (launched) {
+         // The game's frame rate: shown when asked for, and in the log every 30 seconds.
+         if (xbox360ps5::gpu_diag::enabled) {
+@@ -5107,22 +5140,9 @@ int main(int argc, char** argv) {
+           XELOGW("Network: sessions removed and ports closed{}", done->load() ? "" : " (timed out)");
+         }
+         if (quit) {
+-          // "Exit emulator": the system ends the title.
+-          leaving::Show(leaving::Kind::closing);  // fix 93b
+-          // Fix 93h: as the return to the menu does: the shaders saved, then the drive written to.
+-          leaving::ShowStep(leaving::Step::shaders);
+-          leaving::WhilePainting(
+-              [&exit_cache] {
+-                CheckpointExitCache(exit_cache);
+-                leaving::ShowStep(leaving::Step::writing);
+-                FlushWritesBeforeRestart("exit emulator");
+-              },
+-              paint_notice);
+-          XELOGW("Menu: closing the title");
+-          xe::FlushLog();
+-          xbox360ps5::DrainNetLog();
+-          sceSystemServiceLoadExec("exit", nullptr);
+-          for (;;) usleep(100000);
++          // "Exit emulator": the system ends the title (fix 240: the way out Circle twice on the
++          // library's main screen takes too).
++          close_title("exit emulator");
+         }
+         // Every launcher/settings/guide restart passes here before LoadExec.
+         // Normal quit is also saved before TerminateTitle tears down storage.
+diff --git a/src/launcher.cpp b/src/launcher.cpp
+--- a/src/launcher.cpp
++++ b/src/launcher.cpp
+@@ -2495,9 +2495,49 @@ void Launcher::CloseSettings() {
+   mode_ = Mode::shelf;
+ }
+ 
++// Fix 240: the library's main screen: the shelf (or the Kinect-era home) with no sheet, menu,
++// dialog, search keyboard, group or Kinect-era library open, and no game running behind it (in
++// the library over a game Circle goes back to the game). Circle twice there closes the app.
++static double CircleExitNow() {
++  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++bool Launcher::MainScreen() const {
++  return mode_ == Mode::shelf && loading_.empty() && g_running_path.empty() && g_group.empty() &&
++         !home_library_open && !home_profiles_open && !g_report_open && !g_kinect_open &&
++         !g_install_notice_open && !g_dlc_remove_open && !g_confirm_open && !g_search_open;
++}
++void Launcher::ExitPad(bool circle_down, bool other_pressed) {
++  circle_exit::Pad(circle_exit_, circle_down, other_pressed);
++}
++
+ void Launcher::Press(Key key) {
+   // Interaction can finish the entrance immediately; never delay a pad action.
+   intro_ = 1.0f;
++  // Fix 240: asked before the key is handled, so a Circle that closes something never counts.
++  const bool main_screen = MainScreen();
++  switch (circle_exit::Press(circle_exit_, key == Key::circle, CircleExitNow(), main_screen)) {
++    case circle_exit::Result::armed:
++      message_.clear();  // the hint takes its line
++      return;
++    case circle_exit::Result::confirmed:
++      // Not while a DLC or an update copies in the background: closing would cut the copy short
++      // (a game started from the library waits for it the same way).
++      if ((dlc_hooks_.status && dlc_hooks_.status().busy) || dlc2::copier().Busy()) {
++        message_ = Tr("Wait until DLC installation finishes.");
++        return;
++      }
++      if (tu::copier().Busy()) {
++        message_ = Tr("Wait for the update to finish installing.");
++        return;
++      }
++      XELOGW("LAUNCHER exit: Circle pressed twice on the main screen (fix 240)");
++      exit_ = true;
++      return;
++    default:
++      // Circle has no other meaning there (the first press, held, does nothing more).
++      if (key == Key::circle && main_screen) return;
++      break;
++  }
+   if (g_report_open) {
+     // Fix 93: the bug report's files; Circle or Cross closes it.
+     if (key == Key::circle || key == Key::cross) {
+@@ -4038,6 +4078,13 @@ void Launcher::Draw(ImGuiIO& io) {
+     // Fix 93: said while it waits for the next game.
+     c.Chip(Tr("Logs for a bug report: on for the next game"), NxeUi() ? 560.0f : 96.0f, NxeUi() ? 108.0f : 112.0f, kWarning);
+   }
++  // Fix 240: after the first Circle on the main screen, until the second one or 3 s, on the
++  // shelf's message line.
++  if (circle_exit::Pending(circle_exit_, CircleExitNow()) && MainScreen()) {
++    char exit_hint[192];
++    std::snprintf(exit_hint, sizeof(exit_hint), Tr("Press Circle again to exit %s"), XBOX360PS5_PRODUCT_NAME);
++    c.Chip(exit_hint, NxeUi() ? 216.0f : 96.0f, NxeUi() ? 884.0f : 908.0f, kWarning);
++  }
+   draw_version();
+   ImGui::End();
+ }
+@@ -4565,8 +4612,10 @@ void Launcher::DrawShelf(Canvas& c) {
+   const float controls = enter(0.15f, 0.40f);
+   c.alpha = controls;
+   c.offset_y = 10.0f * (1.0f - controls);
+-  if (!message_.empty()) c.Text(message_, 96, 916, 24, kWarning, 1.0f, 0, 1700);
+-  else if(Selected() && Lower(Selected()->name).find("garden warfare")!=std::string::npos)
++  // Fix 240: while the exit hint (Draw) shows, it has this line to itself.
++  const bool exit_hint = circle_exit::Pending(circle_exit_, CircleExitNow()) && MainScreen();
++  if (!exit_hint && !message_.empty()) c.Text(message_, 96, 916, 24, kWarning, 1.0f, 0, 1700);
++  else if(!exit_hint && Selected() && Lower(Selected()->name).find("garden warfare")!=std::string::npos)
+     c.Text(Tr("This game requires online services. Xbox Live/EA authentication is unavailable."),96,916,24,kWarning,1,0,1700);
+   // The settings page's address and key, on the bottom line beside the version.
+   if (!web_plain_.empty())
+@@ -4582,6 +4631,7 @@ void Launcher::DrawShelf(Canvas& c) {
+   if (!games_.empty()) x = c.Hint('v', Tr("Search"), x, 990);
+   x = c.Hint('m', Tr("Reload list"), x, 990);
+   if (NxeUi() || !g_group.empty()) x = c.Hint('o', Tr("Back"), x, 990);  // fix 112: out of the group
++  else if (g_running_path.empty()) x = c.Hint('o', Tr("Exit"), x, 990);  // fix 240: Circle twice closes the app
+   c.Text(Tr("L1 / R1   Filter"), 1824, 992, 20, kMuted, 1.0f, 2);
+   c.alpha = 1.0f;
+   c.offset_y = 0.0f;

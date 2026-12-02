@@ -495,6 +495,10 @@ Integer scaling and scanlines work with the Vulkan renderer only. = Escala intei
 # Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
 Render = Renderização
 Output = Saída
+
+# Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
+Press Circle again to exit %s = Pressione Círculo novamente para sair do %s
+Exit = Sair
 [added pt]
 Console storage = Armazenamento da consola
 Internal storage = Armazenamento interno
@@ -801,6 +805,10 @@ Integer scaling and scanlines work with the Vulkan renderer only. = Escala intei
 # Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
 Render = Renderização
 Output = Saída
+
+# Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
+Press Circle again to exit %s = Prima Círculo novamente para sair do %s
+Exit = Sair
 [added es]
 Console storage = Almacenamiento de la consola
 Internal storage = Almacenamiento interno
@@ -1107,6 +1115,10 @@ Integer scaling and scanlines work with the Vulkan renderer only. = El escalado 
 # Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
 Render = Renderizado
 Output = Salida
+
+# Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
+Press Circle again to exit %s = Pulsa Círculo otra vez para salir de %s
+Exit = Salir
 [added es-419]
 Console storage = Almacenamiento de la consola
 Internal storage = Almacenamiento interno
@@ -1413,6 +1425,10 @@ Integer scaling and scanlines work with the Vulkan renderer only. = El escalado 
 # Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
 Render = Renderizado
 Output = Salida
+
+# Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
+Press Circle again to exit %s = Presiona Círculo otra vez para salir de %s
+Exit = Salir
 [added de]
 Console storage = Konsolenspeicher
 Internal storage = Interner Speicher
@@ -1719,6 +1735,10 @@ Integer scaling and scanlines work with the Vulkan renderer only. = Ganzzahlige 
 # Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
 Render = Rendering
 Output = Ausgabe
+
+# Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
+Press Circle again to exit %s = Drücke erneut Kreis, um %s zu beenden
+Exit = Beenden
 [added fr]
 Console storage = Stockage de la console
 Internal storage = Stockage interne
@@ -2025,6 +2045,10 @@ Integer scaling and scanlines work with the Vulkan renderer only. = La mise à l
 # Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
 Render = Rendu
 Output = Sortie
+
+# Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
+Press Circle again to exit %s = Appuyez à nouveau sur Rond pour quitter %s
+Exit = Quitter
 [added it]
 Console storage = Memoria della console
 Internal storage = Memoria interna
@@ -2331,6 +2355,10 @@ Integer scaling and scanlines work with the Vulkan renderer only. = La scalatura
 # Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
 Render = Rendering
 Output = Uscita
+
+# Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
+Press Circle again to exit %s = Premi di nuovo Cerchio per uscire da %s
+Exit = Esci
 [added ja]
 Console storage = 本体ストレージ
 Internal storage = 内部ストレージ
@@ -2637,6 +2665,10 @@ Integer scaling and scanlines work with the Vulkan renderer only. = 整数スケ
 # Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
 Render = 描画
 Output = 出力
+
+# Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
+Press Circle again to exit %s = もう一度○ボタンを押すと%sを終了します
+Exit = 終了
 [added ko]
 Console storage = 본체 저장 공간
 Internal storage = 내부 저장 공간
@@ -2943,6 +2975,10 @@ Integer scaling and scanlines work with the Vulkan renderer only. = 정수 스�
 # Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
 Render = 렌더링
 Output = 출력
+
+# Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
+Press Circle again to exit %s = ○ 버튼을 한 번 더 누르면 %s이(가) 종료됩니다
+Exit = 종료
 [added nl]
 Console storage = Consoleopslag
 Internal storage = Interne opslag
@@ -3249,6 +3285,10 @@ Integer scaling and scanlines work with the Vulkan renderer only. = Gehele schal
 # Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
 Render = Rendering
 Output = Uitvoer
+
+# Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
+Press Circle again to exit %s = Druk nogmaals op Rondje om %s af te sluiten
+Exit = Afsluiten
 [added pl]
 Console storage = Pamięć konsoli
 Internal storage = Pamięć wewnętrzna
@@ -3555,6 +3595,10 @@ Integer scaling and scanlines work with the Vulkan renderer only. = Skalowanie c
 # Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
 Render = Renderowanie
 Output = Wyjście
+
+# Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
+Press Circle again to exit %s = Naciśnij kółko jeszcze raz, aby zamknąć %s
+Exit = Zamknij
 [added ru]
 Console storage = Память консоли
 Internal storage = Внутренняя память
@@ -3861,6 +3905,10 @@ Integer scaling and scanlines work with the Vulkan renderer only. = Целочи
 # Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
 Render = Отрисовка
 Output = Вывод
+
+# Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
+Press Circle again to exit %s = Нажмите Круг ещё раз, чтобы закрыть %s
+Exit = Выход
 [added tr]
 Console storage = Konsol depolama alanı
 Internal storage = Dahili depolama
@@ -4167,6 +4215,10 @@ Integer scaling and scanlines work with the Vulkan renderer only. = Tam sayı ö
 # Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
 Render = Görüntü işleme
 Output = Çıkış
+
+# Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
+Press Circle again to exit %s = %s uygulamasından çıkmak için Daire'ye tekrar basın
+Exit = Çıkış
 [added zh-Hans]
 Console storage = 主机存储空间
 Internal storage = 内部存储空间
@@ -4473,6 +4525,10 @@ Integer scaling and scanlines work with the Vulkan renderer only. = 整数缩放
 # Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
 Render = 渲染
 Output = 输出
+
+# Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
+Press Circle again to exit %s = 再次按圆圈键退出 %s
+Exit = 退出
 [added zh-Hant]
 Console storage = 主機儲存空間
 Internal storage = 內部儲存空間
@@ -4778,3 +4834,7 @@ Favorites could not be read, so nothing was changed. = 無法讀取收藏，因�
 # Fix 232: the FPS overlay's resolution line ("Render 1280x720 x2 -> 2560x1440 | Output 3840x2160@59.94").
 Render = 渲染
 Output = 輸出
+
+# Fix 240: Circle twice on the library's main screen closes the app (the hint after the first press, %s is the app's name; the legend's word).
+Press Circle again to exit %s = 再次按圓圈鍵退出 %s
+Exit = 退出
