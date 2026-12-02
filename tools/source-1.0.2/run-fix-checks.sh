@@ -279,6 +279,7 @@ checks=(
   check-fps-resolution.cpp         # fix 232
   check-null-device-cluster.cpp    # fix 226d
   check-display-request.cpp        # fix 227
+  check-web-boot-log.cpp           # fix 228
   check-xex-load-headers.cpp       # fix 230
   check-cover-cache.cpp            # fixes 231, 231b
   check-resolve-slots.cpp          # fix 233
@@ -337,6 +338,7 @@ declare -A arguments=(
   [check-circle-exit.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-kinect-optional.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-power-guard.cpp]="$repo/tools/source-1.0.2/english/lang"
+  [check-web-boot-log.cpp]="$repo/tools/source-1.0.2/english/lang"
 )
 # The fix each of these checks belongs to: when a test build leaves that fix out
 # (assemble.py --skip-fix, SOURCES.json fixes_skipped) its check is not run.
@@ -545,6 +547,7 @@ declare -A fix_of=(
   [check-fps-resolution.cpp]=232
   [check-null-device-cluster.cpp]=226d
   [check-display-request.cpp]=227
+  [check-web-boot-log.cpp]=228
   [check-xex-load-headers.cpp]="230"
   [check-cover-cache.cpp]="231 231b"
   [check-resolve-slots.cpp]=233

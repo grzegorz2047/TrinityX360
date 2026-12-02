@@ -86,6 +86,7 @@ Back\sbutton = Botão\sBack
 Background\sshaders = Shaders\sem\ssegundo\splano
 Basic = Simples
 Body\stype = Tipo\sde\scorpo
+Boot\slog\s(boot.log) = Registo\sde\sarranque\s(boot.log)
 Bug\sreport\sfiles\s(.zip) = Ficheiros\sdo\srelatório\sde\serro\s(.zip)
 CAS\s(sharpening) = CAS\s(nitidez)
 Camera\smotion\s(research) = Movimento\spor\scâmara\s(pesquisa)

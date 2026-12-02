@@ -86,6 +86,7 @@ Back\sbutton = BACK\s按鈕
 Background\sshaders = 背景著色器
 Basic = 基本
 Body\stype = 體型
+Boot\slog\s(boot.log) = 啟動日誌\s(boot.log)
 Bug\sreport\sfiles\s(.zip) = 錯誤回報檔案\s(.zip)
 CAS\s(sharpening) = CAS（銳化）
 Camera\smotion\s(research) = 相機動作（研究）

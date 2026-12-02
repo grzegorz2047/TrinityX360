@@ -1,0 +1,235 @@
+diff --git a/include/xbox360ps5/web_boot_log.hpp b/include/xbox360ps5/web_boot_log.hpp
+new file mode 100644
+index 0000000..584b17a
+--- /dev/null
++++ b/include/xbox360ps5/web_boot_log.hpp
+@@ -0,0 +1,140 @@
++// SPDX-License-Identifier: MIT
++// Fix 228: the web settings page (platform/ps5/web_settings.cpp, port 8360) shows boot.log, the
++// file the bug report (fix 93) takes its boot log from, without FTP: boot.log is in the app's
++// internal storage (/download0/xbox360ps5/boot.log, which FTP cannot reach) unless the app runs
++// from a folder install, where it is /app0/logs/boot.log.
++// - One fixed route, GET /boot.log: it takes no path and no file name, so nothing but these two
++//   files can be read through it (`IsRoute`).
++// - Behind the page's key like the logs (web_key::Accept: X-Key, else ?k=), and never in the
++//   startup's empty-key window (`Allowed`).
++// - The file is the bug report's: the first of `Candidates` that exists, in the same order as
++//   canary_game_main.cpp gives report::Files.
++// - Streamed in kChunkBytes pieces, never read whole. A file over kTailBytes (the bug report's
++//   kBootLogTail: 4 MiB; fix 204 trims it at start once it is over 4 MiB, but it grows while the
++//   app runs) is sent from its newest kTailBytes, from the start of a whole line, after one line
++//   that says how much was left out. Only the bytes the file had when the request came are sent
++//   (the app keeps appending to it), so Content-Length is exact.
++// - Missing file: 404 with a short text. The first request of a process logs one line.
++// Header only, no Xenia headers: tools/check-web-boot-log.cpp builds and runs it directly.
++#pragma once
++
++#include <algorithm>
++#include <atomic>
++#include <cstdint>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <string>
++#include <system_error>
++#include <vector>
++
++namespace xbox360ps5::web_boot_log {
++namespace fs = std::filesystem;
++
++inline constexpr const char* kRoute = "/boot.log";
++inline constexpr uintmax_t kTailBytes = 4u << 20;
++inline constexpr size_t kChunkBytes = 64u << 10;
++inline constexpr const char* kMissingText = "boot.log not found\n";
++inline constexpr const char* kContentType = "text/plain; charset=utf-8";
++
++// The route: exactly "/boot.log" (the query, cut off before, holds only the key), GET only.
++inline bool IsRoute(const std::string& method, const std::string& target) {
++  return method == "GET" && target == kRoute;
++}
++// accepted: what web_key::Accept said; own_key: the title's key (empty while the server starts).
++inline bool Allowed(bool accepted, const std::string& own_key) { return accepted && !own_key.empty(); }
++// Where boot.log is, in the bug report's order (canary_game_main.cpp: InstallCrashReport writes
++// /app0/logs/boot.log when that folder can be made, else <internal storage>/boot.log).
++inline std::vector<fs::path> Candidates(const fs::path& internal_storage) {
++  return {fs::path("/app0/logs/boot.log"), internal_storage / "boot.log"};
++}
++// The first candidate that is a regular file, or empty.
++inline fs::path Find(const std::vector<fs::path>& candidates) {
++  for (const auto& path : candidates) {
++    std::error_code error;
++    if (fs::is_regular_file(path, error)) return path;
++  }
++  return {};
++}
++// The line put first when the older part of the file is left out.
++inline std::string CutBanner(uintmax_t left_out, uintmax_t size) {
++  return "[... older boot.log entries not shown (fix 228): the first " + std::to_string((left_out + 1023) >> 10) +
++         " KiB of " + std::to_string((size + 1023) >> 10) + " KiB; the bug report keeps the same newest part ...]\n";
++}
++inline std::string Head(uintmax_t length) {
++  return std::string("HTTP/1.1 200 OK\r\nContent-Type: ") + kContentType + "\r\nContent-Length: " + std::to_string(length) +
++         "\r\nContent-Disposition: inline; filename=\"boot.log\"\r\nCache-Control: no-store\r\n"
++         "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n";
++}
++
++struct Result {
++  bool opened = false;    // the file could be opened (else: answer 404)
++  bool complete = false;  // every byte promised in Content-Length was sent
++  bool cut = false;       // the older part was left out
++  uintmax_t size = 0;     // the file's size when the request came
++  uintmax_t sent = 0;     // bytes of the file sent (the banner not counted)
++  uintmax_t pieces = 0;   // send calls after the head
++};
++// Streams `file` through send(const std::string&) -> bool: the head, then (when cut) the banner,
++// then the file's bytes in pieces of at most `chunk` bytes. Nothing is sent when the file cannot
++// be opened. Memory: one piece.
++template <typename SendFn>
++Result Stream(const fs::path& file, uintmax_t tail, size_t chunk, SendFn&& send) {
++  Result result;
++  if (chunk == 0) chunk = kChunkBytes;
++  std::ifstream in(file, std::ios::binary);
++  if (!in) return result;
++  std::error_code error;
++  const uintmax_t size = fs::file_size(file, error);
++  if (error) return result;
++  result.opened = true;
++  result.size = size;
++  uintmax_t start = size > tail ? size - tail : 0;
++  result.cut = start > 0;
++  std::vector<char> buffer(chunk);
++  size_t first_got = 0, skip = 0;
++  if (start) {
++    in.seekg(std::streamoff(start));
++    in.read(buffer.data(), std::streamsize(std::min<uintmax_t>(chunk, size - start)));
++    first_got = size_t(in.gcount());
++    // From the start of a whole line, when one starts in the first piece.
++    if (const void* newline = std::memchr(buffer.data(), '\n', first_got))
++      skip = size_t(static_cast<const char*>(newline) - buffer.data()) + 1;
++  }
++  const std::string banner = result.cut ? CutBanner(start + skip, size) : std::string();
++  const uintmax_t body = size - start - skip;
++  if (!send(Head(banner.size() + body))) return result;
++  if (!banner.empty()) {
++    if (!send(banner)) return result;
++    ++result.pieces;
++  }
++  uintmax_t left = body;
++  if (first_got > skip) {
++    if (!send(std::string(buffer.data() + skip, first_got - skip))) return result;
++    ++result.pieces;
++    result.sent += first_got - skip;
++    left -= first_got - skip;
++  }
++  while (left > 0) {
++    in.read(buffer.data(), std::streamsize(std::min<uintmax_t>(chunk, left)));
++    const size_t got = size_t(in.gcount());
++    if (got == 0) break;  // the file became shorter: the connection closes short
++    if (!send(std::string(buffer.data(), got))) return result;
++    ++result.pieces;
++    result.sent += got;
++    left -= got;
++  }
++  result.complete = left == 0;
++  return result;
++}
++// The log line of the first request (one per process: `First`).
++inline std::string Line(const fs::path& file, const Result& result) {
++  if (file.empty() || !result.opened)
++    return "Web settings: boot.log asked for (fix 228): not found, answered 404";
++  return "Web settings: boot.log served (fix 228): " + file.string() + ", " + std::to_string(result.sent >> 10) + " of " +
++         std::to_string(result.size >> 10) + " KiB" + (result.cut ? " (the newest part)" : "") +
++         (result.complete ? "" : ", cut short");
++}
++// True once per process (or per latch), for the first request only.
++inline bool First(std::atomic<bool>& latch) { return !latch.exchange(true); }
++}  // namespace xbox360ps5::web_boot_log
+diff --git a/platform/ps5/web_settings.cpp b/platform/ps5/web_settings.cpp
+index 67ea7bd..cdc8bf0 100644
+--- a/platform/ps5/web_settings.cpp
++++ b/platform/ps5/web_settings.cpp
+@@ -5,6 +5,8 @@
+ #include "xbox360ps5/log_zip.hpp"  // fix 93
+ #include "xbox360ps5/saves_zip.hpp"  // fix 205: download saves as .zip
+ #include "xbox360ps5/bug_report.hpp"  // fix 93: the newest bug report archive
++#include "xbox360ps5/web_boot_log.hpp"  // fix 228: boot.log on the page
++#include "xenia/base/logging.h"  // fix 228: its line in the game log
+ #include "phone_camera.hpp"
+ #include "phone_camera_console.hpp"
+ #include "phone_camera_tls.hpp"
+@@ -124,7 +126,8 @@ async function logs(){
+   const t=state.text,r=await api('/api/logs'),size=b=>b>=1048576?(b/1048576).toFixed(1)+' MB':Math.ceil(b/1024)+' KB';
+   const zip=(game,cls,name,count,bytes)=>'<a class="'+cls+'" href="/logs.zip?k='+key+'&game='+game+'" download>'+esc(name)+'<span>'+count+' · '+size(bytes)+'</span></a>';
+   const report=r.report?'<a class="all" href="/bug-report.zip?k='+key+'" download>'+esc(t.report||'Bug report (.zip)')+'<span>'+size(r.report.size)+'</span></a>':'';
+-  $('list').innerHTML='<div class="zip">'+report+zip('all','all',t.zipAll,r.count,r.size)+'<h3>'+esc(t.zipGame)+'</h3>'+
++  const boot=r.bootLog?'<a href="/boot.log?k='+key+'" target="_blank" rel="noopener">'+esc(t.bootLog||'Boot log (boot.log)')+'<span>'+size(r.bootLog.size)+'</span></a>':'';
++  $('list').innerHTML='<div class="zip">'+report+boot+zip('all','all',t.zipAll,r.count,r.size)+'<h3>'+esc(t.zipGame)+'</h3>'+
+     r.games.map(g=>zip(g.id,'',g.name,g.count,g.size)).join('')+'</div><h3>'+esc(t.files)+'</h3><div class="logs">'+
+     r.files.map(l=>'<a href="/logs/'+encodeURIComponent(l.name)+'?k='+key+'" download>'+esc(l.name)+'<span>'+size(l.size)+'</span></a>').join('')+'</div>';
+ }
+@@ -365,6 +368,25 @@ void SendBugReport(int client) {
+   const std::string disposition = "Content-Disposition: attachment; filename=\"" + report.filename().string() + "\"\r\n";
+   Send(client, "200 OK", "application/zip", data, disposition.c_str());
+ }
++// Fix 228: boot.log, the bug report's boot log (web_boot_log.hpp), streamed in pieces from its
++// newest 4 MiB; one line in the log for the first request of the process.
++std::atomic<bool> boot_log_logged{false};
++void SendBootLog(int client) {
++  namespace bl = web_boot_log;
++  const fs::path file = bl::Find(bl::Candidates(user_storage::kInternalRoot));
++  bl::Result result;
++  if (!file.empty()) {
++    timeval limit{30, 0};
++    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof(limit));
++    try {
++      result = bl::Stream(file, bl::kTailBytes, bl::kChunkBytes, [client](const std::string& piece) { return SendAll(client, piece); });
++    } catch (...) {
++      // Out of memory or a filesystem error: the connection closes.
++    }
++  }
++  if (!result.opened) Send(client, "404 Not Found", "text/plain; charset=utf-8", bl::kMissingText);
++  if (bl::First(boot_log_logged)) XELOGW("{}", bl::Line(file, result));
++}
+ // Fix 205 (issue #31): streams a ZIP backup of all saves or one game's saves (saves_zip.hpp)
+ // from every save device, each in its own folder of the archive. The page server has one
+ // thread, so a backup is refused while a game runs (the Kinect tracker's /api/motion requests
+@@ -561,6 +583,15 @@ void Answer(int client) {
+     ReceiveUpload(client, request, head_end, query);
+     return;
+   }
++  if (web_boot_log::IsRoute(method, target)) {
++    // Fix 228: behind the key as the logs are, and never in the startup's empty-key window.
++    if (!web_boot_log::Allowed(true, key)) {
++      Send(client, "403 Forbidden", "application/json", "{\"error\":\"key\"}");
++      return;
++    }
++    SendBootLog(client);
++    return;
++  }
+   if (target == "/camera" && method == "GET") {
+     // Never serve pairing data during the baseline startup's empty-key window.
+     if (key.empty()) { Send(client, "403 Forbidden", "application/json", "{\"error\":\"key\"}"); return; }
+@@ -677,6 +708,11 @@ void Answer(int client) {
+     const uintmax_t report_size = report.empty() ? 0 : fs::file_size(report, report_error);
+     if (!report.empty() && !report_error)
+       json += ",\"report\":{\"name\":" + JsonText(report.filename().string()) + ",\"size\":" + std::to_string(report_size) + "}";
++    // Fix 228: boot.log, when there is one (its link on the page).
++    const fs::path boot_log = web_boot_log::Find(web_boot_log::Candidates(user_storage::kInternalRoot));
++    std::error_code boot_error;
++    const uintmax_t boot_size = boot_log.empty() ? 0 : fs::file_size(boot_log, boot_error);
++    if (!boot_log.empty() && !boot_error) json += ",\"bootLog\":{\"size\":" + std::to_string(boot_size) + "}";
+     Send(client, "200 OK", "application/json; charset=utf-8", json + "}");
+   } else if (target == "/logs.zip" && method == "GET") {
+     const std::string game = Parameter(query, "game");
+diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
+index a2747d2..d40b6ab 100644
+--- a/src/canary_game_main.cpp
++++ b/src/canary_game_main.cpp
+@@ -1512,6 +1512,7 @@ std::string WebState(const xbox360ps5::Settings& global, std::vector<std::pair<s
+           ",\"logs\":" + JsonText(Tr("Logs")) + ",\"saved\":" + JsonText(Tr("Saved")) +
+           ",\"zipAll\":" + JsonText(Tr("Download every log (.zip)")) +
+           ",\"report\":" + JsonText(Tr("Bug report files (.zip)")) +  // fix 93
++          ",\"bootLog\":" + JsonText(Tr("Boot log (boot.log)")) +  // fix 228
+           ",\"zipGame\":" + JsonText(Tr("Download one game's logs (.zip)")) +
+           ",\"saves\":" + JsonText(Tr("Saved data")) +
+           ",\"noSaves\":" + JsonText(Tr("No game data found.")) +
