@@ -292,6 +292,7 @@ on:
       - 'tools/check-circle-exit.cpp'
       - 'tools/check-kinect-optional.cpp'
       - 'tools/check-power-guard.cpp'
+      - 'tools/check-memexport-batch.cpp'
       - 'assets/patches/**'
       - 'tools/check-nui-device-status.cpp'
       - 'tools/check-kernel-timer.cpp'
