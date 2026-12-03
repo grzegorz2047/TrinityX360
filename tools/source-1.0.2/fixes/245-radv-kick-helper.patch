@@ -1,0 +1,227 @@
+diff --git a/include/xbox360ps5/radv_kick_helper.hpp b/include/xbox360ps5/radv_kick_helper.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/radv_kick_helper.hpp
+@@ -0,0 +1,96 @@
++// SPDX-License-Identifier: MIT
++// Fix 245 of the source rebuild (tools/source-1.0.2/fixes/245-radv-kick-helper.patch): the PS5
++// RADV winsys's kick thread is made by a helper thread off the GPU command thread's core.
++//
++// PS5_Mesa 7b59ef27 (radv_ps5_platform.c, radv_ps5_submit) starts every submission's execution
++// with sceAgcSuspendPoint on a thread of its own ("without a suspend point after it the console
++// starts a submission up to a refresh late"). That thread is made (call_once, thrd_create) by the
++// first thread that submits, and a thread on the console starts with the CPUs of the thread that
++// made it (platform/ps5/thread_place.cpp). If the GPU command thread submits first, the kick
++// thread shares CPU 2 with it and runs only when the GPU command thread sleeps: Halo: Reach on
++// 1.0.9-work-fix244 (F1, the heavy spot) has the GPU busy 22.1 ms a frame and the GPU thread
++// waiting 20.7 ms, so the GPU runs almost only while the thread waits.
++//
++// With "on" in radv-kick-helper.txt (title folder; read once, when the Vulkan device is made;
++// absent or "off": nothing changes), a helper thread placed like every other thread of the title
++// (PlaceCallingThread(false): off the GPU command thread's core) makes one empty submission right
++// after the device exists, so the kick thread is made with the helper's CPUs.
++// No Xenia headers: tools/check-radv-kick-helper.cpp drives it.
++#pragma once
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <string>
++
++namespace xbox360ps5 {
++namespace radv_kick {
++
++// Absent file: off on this test image (tests stay out of defaults until proven).
++inline constexpr bool kDefaultOn = false;
++
++struct Settings {
++  bool on = kDefaultOn;
++  uint32_t not_understood = 0;
++};
++
++// Words separated by blanks (CRLF too); "#" starts a comment. "on"/"1", "off"/"0"; the last wins.
++inline Settings Parse(const char* text, size_t size) {
++  Settings s;
++  std::string word;
++  bool comment = false;
++  auto take = [&]() {
++    if (word.empty()) return;
++    if (word == "on" || word == "1") {
++      s.on = true;
++    } else if (word == "off" || word == "0") {
++      s.on = false;
++    } else {
++      ++s.not_understood;
++    }
++    word.clear();
++  };
++  for (size_t i = 0; i <= size; ++i) {
++    const char c = i < size ? text[i] : '\n';
++    if (c == '\n') comment = false;
++    if (c == '#') comment = true;
++    if (comment || c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\0') {
++      take();
++      word.clear();
++    } else {
++      word += c;
++    }
++  }
++  return s;
++}
++
++// The line at device creation. `creator`: the creating thread as DescribeThread puts it.
++inline std::string StartLine(const Settings& s, const char* from, const char* creator) {
++  char text[400];
++  std::snprintf(text, sizeof(text),
++                "RADV kick thread (fix 245): %s (from %s; %u words not understood); the Vulkan "
++                "device was made on a thread with %s",
++                s.on ? "on, a helper thread off the GPU core submits first"
++                     : "off, the first thread that submits makes it",
++                from, s.not_understood, creator);
++  return text;
++}
++
++// The line after the helper's submission. `helper`: the helper as DescribeThread puts it.
++inline std::string HelperLine(bool submitted, const char* helper, const char* failed_step) {
++  char text[400];
++  if (submitted) {
++    std::snprintf(text, sizeof(text),
++                  "RADV kick thread (fix 245): the helper submitted first from %s; the driver's "
++                  "kick thread starts with those CPUs (unless the driver had submitted before)",
++                  helper);
++  } else {
++    std::snprintf(text, sizeof(text),
++                  "RADV kick thread (fix 245): the helper's submission failed at %s; the first "
++                  "thread that submits makes the kick thread, as before",
++                  failed_step);
++  }
++  return text;
++}
++
++}  // namespace radv_kick
++}  // namespace xbox360ps5
+diff --git a/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_provider.cc b/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_provider.cc
+--- a/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_provider.cc
++++ b/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_provider.cc
+@@ -16,6 +16,20 @@
+ #include "xenia/ui/vulkan/vulkan_immediate_drawer.h"
+ #include "xenia/ui/vulkan/vulkan_presenter.h"
+ 
++#if XE_PLATFORM_PS5
++#include <cstdio>
++#include <string>
++#include <thread>
++
++#include "xbox360ps5/app_identity.hpp"     // fix 245: XBOX360PS5_DATA_ROOT
++#include "xbox360ps5/radv_kick_helper.hpp"  // fix 245
++// platform/ps5/thread_place.cpp.
++namespace xbox360ps5 {
++void PlaceCallingThread(bool gpu);
++void DescribeThread(char* out, size_t size);
++}  // namespace xbox360ps5
++#endif
++
+ DEFINE_bool(
+     vulkan_validation, false,
+     "Enable the Vulkan validation layer (VK_LAYER_KHRONOS_validation). "
+@@ -32,6 +46,89 @@ namespace xe {
+ namespace ui {
+ namespace vulkan {
+ 
++#if XE_PLATFORM_PS5
++namespace {
++// Fix 245: with radv-kick-helper.txt "on", one empty submission from a helper thread placed off
++// the GPU command thread's core, before anything else submits, so the PS5 RADV winsys makes its
++// kick thread (sceAgcSuspendPoint) with the helper's CPUs instead of the GPU thread's one CPU.
++void MakeRadvKickThreadOffGpuCore(VulkanDevice* const device) {
++  namespace rk = xbox360ps5::radv_kick;
++  const char* const path = XBOX360PS5_DATA_ROOT "/radv-kick-helper.txt";
++  rk::Settings settings;
++  const char* from = "the default (no file)";
++  if (FILE* file = std::fopen(path, "rb")) {
++    char text[256] = {};
++    const size_t got = std::fread(text, 1, sizeof(text) - 1, file);
++    std::fclose(file);
++    settings = rk::Parse(text, got);
++    from = path;
++  }
++  char creator[96];
++  xbox360ps5::DescribeThread(creator, sizeof(creator));
++  XELOGW("{}", rk::StartLine(settings, from, creator));
++  if (!settings.on) {
++    return;
++  }
++  bool submitted = false;
++  const char* failed_step = "the helper thread";
++  char helper[96] = "?";
++  std::thread([&]() {
++    xbox360ps5::PlaceCallingThread(false);
++    xbox360ps5::DescribeThread(helper, sizeof(helper));
++    const VulkanDevice::Functions& dfn = device->functions();
++    const VkDevice vk_device = device->device();
++    const uint32_t family = device->queue_family_graphics_compute();
++    VkCommandPoolCreateInfo pool_info = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
++    pool_info.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
++    pool_info.queueFamilyIndex = family;
++    VkCommandPool pool = VK_NULL_HANDLE;
++    if (dfn.vkCreateCommandPool(vk_device, &pool_info, nullptr, &pool) != VK_SUCCESS) {
++      failed_step = "vkCreateCommandPool";
++      return;
++    }
++    VkCommandBufferAllocateInfo allocate_info = {
++        VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
++    allocate_info.commandPool = pool;
++    allocate_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++    allocate_info.commandBufferCount = 1;
++    VkCommandBuffer command_buffer = VK_NULL_HANDLE;
++    VkFence fence = VK_NULL_HANDLE;
++    VkFenceCreateInfo fence_info = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
++    VkCommandBufferBeginInfo begin_info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
++    begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++    if (dfn.vkAllocateCommandBuffers(vk_device, &allocate_info, &command_buffer) != VK_SUCCESS) {
++      failed_step = "vkAllocateCommandBuffers";
++    } else if (dfn.vkBeginCommandBuffer(command_buffer, &begin_info) != VK_SUCCESS ||
++               dfn.vkEndCommandBuffer(command_buffer) != VK_SUCCESS) {
++      failed_step = "recording the empty command buffer";
++    } else if (dfn.vkCreateFence(vk_device, &fence_info, nullptr, &fence) != VK_SUCCESS) {
++      failed_step = "vkCreateFence";
++    } else {
++      VkSubmitInfo submit_info = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
++      submit_info.commandBufferCount = 1;
++      submit_info.pCommandBuffers = &command_buffer;
++      VkResult result;
++      {
++        const VulkanDevice::Queue::Acquisition queue = device->AcquireQueue(family, 0);
++        result = dfn.vkQueueSubmit(queue.queue(), 1, &submit_info, fence);
++      }
++      if (result != VK_SUCCESS) {
++        failed_step = "vkQueueSubmit";
++      } else if (dfn.vkWaitForFences(vk_device, 1, &fence, VK_TRUE, UINT64_C(5000000000)) !=
++                 VK_SUCCESS) {
++        failed_step = "vkWaitForFences (5 s)";
++      } else {
++        submitted = true;
++      }
++    }
++    if (fence != VK_NULL_HANDLE) dfn.vkDestroyFence(vk_device, fence, nullptr);
++    dfn.vkDestroyCommandPool(vk_device, pool, nullptr);
++  }).join();
++  XELOGW("{}", rk::HelperLine(submitted, helper, failed_step));
++}
++}  // namespace
++#endif
++
+ std::unique_ptr<VulkanProvider> VulkanProvider::Create(
+     const bool with_gpu_emulation, const bool with_presentation) {
+   std::unique_ptr<VulkanProvider> provider(new VulkanProvider());
+@@ -93,6 +190,11 @@ std::unique_ptr<VulkanProvider> VulkanProvider::Create(
+     }
+   }
+ 
++#if XE_PLATFORM_PS5
++  // Fix 245: before anything else submits (radv-kick-helper.txt "on").
++  MakeRadvKickThreadOffGpuCore(provider->vulkan_device_.get());
++#endif
++
+   if (with_presentation) {
+     provider->ui_samplers_ = UISamplers::Create(provider->vulkan_device_.get());
+     if (!provider->ui_samplers_) {

@@ -295,6 +295,8 @@ on:
       - 'tools/check-memexport-batch.cpp'
       - 'tools/check-memexport-kick-idle.cpp'
       - 'tools/check-fence-wait.cpp'
+      - 'tools/check-radv-kick-helper.cpp'
+      - 'tools/check-halo-preset.cpp'
       - 'tools/check-smb-protocol.cpp'
       - 'tools/check-net-share-store.cpp'
       - 'tools/check-net-read-ahead.cpp'
