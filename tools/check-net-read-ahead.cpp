@@ -552,6 +552,38 @@ static void LostAnswerIsAskedAgain() {
 }
 #endif
 
+#ifdef XBOX360PS5_NETFS_DEMAND_PIN
+// Fix 254c (console test of 1.0.9-work-fix254b, GTA IV): a read across two blocks, the first in the
+// pool, the second not, with the pool full. Making room for the second must not evict the first:
+// it did, the read's pin then made an empty "waiting" block no request was ever sent for, and the
+// read waited until its time ran out ("1 of 2 blocks still waiting, oldest asked 0.0 s ago").
+static void ReadAcrossBlocksWithAFullPool() {
+  net_fs::Config config;
+  config.budget = 2 * config.block;  // room for two blocks only
+  config.read_timeout = std::chrono::milliseconds(1500);
+  Rig rig(config);
+  rig.link->files["gta.iso"] = {16ull << 20, 7};
+  auto file = rig.fs->Open("/smb/nas/gta.iso");
+  CHECK(file != nullptr);
+  if (!file) return;
+  const uint64_t block = config.block;
+  std::vector<uint8_t> small(4096), across(13518);
+  size_t got = 0;
+  // Block 1, then block 0: block 1 is the oldest in the full pool.
+  CHECK(file->Read(1 * block + 100, small.data(), small.size(), &got) && Verify("gta.iso", 1 * block + 100, small, got));
+  CHECK(file->Read(0 * block + 100, small.data(), small.size(), &got) && Verify("gta.iso", 100, small, got));
+  // From the end of block 1 into block 2 (as GTA IV's 13518-byte read at 3746551808 did).
+  const uint64_t at = 2 * block - 5000;
+  const auto started = Clock::now();
+  const bool ok = file->Read(at, across.data(), across.size(), &got) && got == across.size() && Verify("gta.iso", at, across, got);
+  const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
+  std::printf("  read across blocks with a full pool: %s in %lld ms\n", ok ? "ok" : "FAILED", static_cast<long long>(took));
+  CHECK(ok);
+  CHECK(took < 1000);  // no wait for a block nobody asked for
+  CHECK(!rig.Logged("still waiting"));
+}
+#endif
+
 static void LateAnswersAfterTeardown() {
   auto link = std::make_shared<FakeLink>();
   link->latency = std::chrono::milliseconds(50);
@@ -586,6 +618,12 @@ int main() {
   LostAnswerIsAskedAgain();
 #else
   std::printf("  skip the lost-answer case (fix 254b left out of this build)
+");
+#endif
+#ifdef XBOX360PS5_NETFS_DEMAND_PIN
+  ReadAcrossBlocksWithAFullPool();
+#else
+  std::printf("  skip the full-pool read across blocks (fix 254c left out of this build)
 ");
 #endif
   LateAnswersAfterTeardown();

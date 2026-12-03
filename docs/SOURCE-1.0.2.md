@@ -447,6 +447,7 @@ also listed here.
 | 252 (`252-smb-library`) | the library scans `/smb` roots; Settings > Game folders tests and forgets shares; the settings page's Network tab adds, changes, removes and tests them (passwords never sent back). |
 | 254 (`254-smb-copies-last`) | the same game on a local drive and on a network share: the local copy is the tile (a share ranks last), and the place shown is "Network share: <name>" instead of "Internal storage". |
 | 254b (`254b-smb-stall-recovery`) | a share that stops answering mid-game (seen with Windows over Wi-Fi) no longer stalls every read for good: unanswered blocks are asked for again, the helper drops and remakes a stuck session (smaller reads, fewer at once), and the log says what it waits for. |
+| 254c (`254c-smb-demand-pin`) | a game read across two blocks with the pool full no longer waits for a block nobody asked for (seen in GTA IV from a share). |
 
 ## Comparison with the official executable
 
