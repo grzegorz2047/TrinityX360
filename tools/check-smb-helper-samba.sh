@@ -98,7 +98,9 @@ cat > "$work/smb.conf" <<EOF
 EOF
 echo "check-smb-helper-samba: starting Samba on 127.0.0.1:4445"
 printf '%s\n%s\n' "$password" "$password" | timeout 60 sudo smbpasswd -c "$work/smb.conf" -s -a "$user" >/dev/null
-sudo setsid smbd --foreground --configfile="$work/smb.conf" > "$work/log/stdout.log" 2>&1 < /dev/null &
+# setsid gives smbd a session and process group of its own; --no-process-group keeps it from
+# making another (it fails, "Failed to create session", when it already leads one).
+sudo setsid smbd --foreground --no-process-group --configfile="$work/smb.conf" > "$work/log/stdout.log" 2>&1 < /dev/null &
 for _ in $(seq 1 100); do
   if (exec 3<>/dev/tcp/127.0.0.1/4445) 2>/dev/null; then break; fi
   sleep 0.1
