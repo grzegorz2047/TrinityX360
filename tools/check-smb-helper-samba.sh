@@ -28,11 +28,16 @@ if [[ ! -f $tree/include/xbox360ps5/net_fs_link.hpp ]]; then
 fi
 
 work=$(mktemp -d)
-smbd_pid=
 cleanup() {
-  if [[ -n $smbd_pid ]]; then sudo kill "$smbd_pid" 2>/dev/null || true; fi
-  sudo pkill -f "smbd.*$work/smb.conf" 2>/dev/null || true
-  pkill -f "$work/bin/smb-helper-linux" 2>/dev/null || true
+  # smbd runs in a session of its own (setsid below): stopping it, or smbd stopping its process
+  # group, never reaches this script or run-fix-checks.sh (it once ended the CI step with 143).
+  # It is stopped by its pid file, never by pkill -f (which also matches the sudo running it).
+  for pidfile in "$work"/run/*.pid; do
+    [[ -f $pidfile ]] && sudo kill "$(sudo cat "$pidfile")" 2>/dev/null || true
+  done
+  sleep 1
+  # A helper the check left running (its process name, which no other process has).
+  pkill -x smb-helper-linu 2>/dev/null || true
   sudo rm -rf "$work"
 }
 trap cleanup EXIT
@@ -93,8 +98,7 @@ cat > "$work/smb.conf" <<EOF
 EOF
 echo "check-smb-helper-samba: starting Samba on 127.0.0.1:4445"
 printf '%s\n%s\n' "$password" "$password" | timeout 60 sudo smbpasswd -c "$work/smb.conf" -s -a "$user" >/dev/null
-sudo smbd --foreground --no-process-group --configfile="$work/smb.conf" > "$work/log/stdout.log" 2>&1 &
-smbd_pid=$!
+sudo setsid smbd --foreground --configfile="$work/smb.conf" > "$work/log/stdout.log" 2>&1 < /dev/null &
 for _ in $(seq 1 100); do
   if (exec 3<>/dev/tcp/127.0.0.1/4445) 2>/dev/null; then break; fi
   sleep 0.1

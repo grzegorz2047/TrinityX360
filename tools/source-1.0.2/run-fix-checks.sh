@@ -997,7 +997,9 @@ fi
 echo "=== check-smb-helper-samba.sh"
 if [[ " $skipped_fixes " == *" 250 "* ]]; then
   echo "skip check-smb-helper-samba.sh (fix 250 left out of this build)"
-elif bash "$repo/tools/check-smb-helper-samba.sh" "$tree"; then
+# Its own session (setsid --wait): nothing Samba does to its process group reaches this script.
+elif { command -v setsid >/dev/null && setsid --wait bash "$repo/tools/check-smb-helper-samba.sh" "$tree"; } ||
+     { ! command -v setsid >/dev/null && bash "$repo/tools/check-smb-helper-samba.sh" "$tree"; }; then
   echo "pass check-smb-helper-samba.sh"
 else
   echo "FAIL check-smb-helper-samba.sh"
