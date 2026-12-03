@@ -32,12 +32,14 @@ smbd_pid=
 cleanup() {
   if [[ -n $smbd_pid ]]; then sudo kill "$smbd_pid" 2>/dev/null || true; fi
   sudo pkill -f "smbd.*$work/smb.conf" 2>/dev/null || true
+  pkill -f "$work/bin/smb-helper-linux" 2>/dev/null || true
   sudo rm -rf "$work"
 }
 trap cleanup EXIT
 
 # The helper, built as the console's is (same sources, same pinned libsmb2), for Linux.
-bash "$repo/tools/source-1.0.2/smb-helper/build-smb-helper.sh" --linux "$work/bin"
+echo "check-smb-helper-samba: building the helper for Linux"
+timeout 600 bash "$repo/tools/source-1.0.2/smb-helper/build-smb-helper.sh" --linux "$work/bin"
 
 # The share: deterministic contents the check compares against.
 share="$work/share"
@@ -89,7 +91,8 @@ cat > "$work/smb.conf" <<EOF
   browseable = yes
   valid users = $user
 EOF
-printf '%s\n%s\n' "$password" "$password" | sudo smbpasswd -c "$work/smb.conf" -s -a "$user" >/dev/null
+echo "check-smb-helper-samba: starting Samba on 127.0.0.1:4445"
+printf '%s\n%s\n' "$password" "$password" | timeout 60 sudo smbpasswd -c "$work/smb.conf" -s -a "$user" >/dev/null
 sudo smbd --foreground --no-process-group --configfile="$work/smb.conf" > "$work/log/stdout.log" 2>&1 &
 smbd_pid=$!
 for _ in $(seq 1 100); do
@@ -106,7 +109,8 @@ cxx=${CXX:-c++}
 "$cxx" -std=c++20 -O1 -g -pthread -Wall -I"$tree/include" "$repo/tools/check-smb-helper-samba.cpp" \
   -o "$work/bin/check-smb-helper-samba"
 status=0
-"$work/bin/check-smb-helper-samba" "$work/bin/smb-helper-linux" 127.0.0.1:4445 games "$user" "$password" "$share" ||
+echo "check-smb-helper-samba: running the check"
+timeout 360 "$work/bin/check-smb-helper-samba" "$work/bin/smb-helper-linux" 127.0.0.1:4445 games "$user" "$password" "$share" ||
   status=$?
 if [[ $status != 0 ]]; then
   echo "--- smbd log" >&2

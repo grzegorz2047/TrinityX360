@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -71,6 +72,14 @@ int main(int argc, char** argv) {
   }
   const std::string helper = argv[1], server = argv[2], share_name = argv[3], user = argv[4], password = argv[5],
                     root = argv[6];
+  std::setvbuf(stdout, nullptr, _IOLBF, 0);  // every line reaches the CI log at once
+  // Never hang the CI job: a stuck link or helper ends the check with a reason after 5 minutes.
+  std::signal(SIGALRM, [](int) {
+    static const char text[] = "FAIL check-smb-helper-samba: still running after 300 s (stuck)\n";
+    (void)!::write(1, text, sizeof(text) - 1);
+    ::_exit(1);
+  });
+  ::alarm(300);
   std::printf("check-smb-helper-samba (fixes 250-251)\n");
 
   std::vector<std::string> log;
@@ -88,8 +97,12 @@ int main(int argc, char** argv) {
   options.start_helper = false;  // this check starts and kills it itself
   options.client_build = "check-smb-helper-samba";
   options.log = sink;
+  options.call_timeout = std::chrono::milliseconds(8000);
+  options.mount_timeout = std::chrono::milliseconds(15000);
   auto link = std::make_shared<net_fs::HelperLink>(options);
-  net_fs::NetFs fs(link);
+  net_fs::Config config;
+  config.read_timeout = std::chrono::milliseconds(8000);
+  net_fs::NetFs fs(link, config);
   fs.SetLog(sink);
 
   net_share::Share good;
@@ -183,8 +196,10 @@ int main(int argc, char** argv) {
       std::vector<uint8_t> small(5000);
       size_t got = 0;
       if (!file->Read(offset, small.data(), small.size(), &got) || got != small.size() ||
-          std::memcmp(small.data(), expected.data() + offset, got) != 0)
+          std::memcmp(small.data(), expected.data() + offset, got) != 0) {
         random_same = false;
+        break;
+      }
     }
     CHECK(random_same);
     // The end of the file: a short read, then nothing.
