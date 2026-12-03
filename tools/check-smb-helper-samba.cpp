@@ -234,10 +234,12 @@ int main(int argc, char** argv) {
       const auto want = Slurp(root + "/stall.bin");
       std::vector<uint8_t> part(256 * 1024);
       size_t got = 0;
-      CHECK(std::system("sudo pkill -STOP -x smbd") == 0);
+      // Every smbd process: the one serving this session is a child whose name is not just "smbd".
+      (void)!std::system("pgrep -a smbd | sed 's/^/  smbd process: /'");
+      CHECK(std::system("sudo pkill -STOP smbd") == 0);
       std::thread thaw([] {
         std::this_thread::sleep_for(std::chrono::seconds(6));
-        (void)!std::system("sudo pkill -CONT -x smbd");
+        (void)!std::system("sudo pkill -CONT smbd");
       });
       const auto started = std::chrono::steady_clock::now();
       const bool ok = stall->Read(4ull << 20, part.data(), part.size(), &got) && got == part.size() &&

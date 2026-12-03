@@ -32,7 +32,7 @@ cleanup() {
   # smbd runs in a session of its own (setsid below): stopping it, or smbd stopping its process
   # group, never reaches this script or run-fix-checks.sh (it once ended the CI step with 143).
   # It is stopped by its pid file, never by pkill -f (which also matches the sudo running it).
-  sudo pkill -CONT -x smbd 2>/dev/null || true  # fix 254b's check freezes it for a while
+  sudo pkill -CONT smbd 2>/dev/null || true  # fix 254b's check freezes it for a while
   for pidfile in "$work"/run/*.pid; do
     [[ -f $pidfile ]] && sudo kill "$(sudo cat "$pidfile")" 2>/dev/null || true
   done
