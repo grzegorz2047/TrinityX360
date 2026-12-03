@@ -399,6 +399,7 @@ Navigate = Naviguer
 Network = Réseau
 Network\serror = Erreur\sréseau
 Network\soff.\sThe\semulator\swill\srestart. = Réseau\sdésactivé.\sL'émulateur\sva\sredémarrer.
+Network\sshare:\s%s = Partage\sréseau\s:\s%s
 Network\sshare:\spress\sX\sto\stest\sthe\sconnection = Partage\sréseau\s:\sappuyez\ssur\sX\spour\stester\sla\sconnexion
 New = Nouveau
 New\sgame\sfound:\s = Nouveau\sjeu\strouvé\s:\s

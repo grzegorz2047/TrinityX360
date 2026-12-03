@@ -399,6 +399,7 @@ Navigate = Naviga
 Network = Rete
 Network\serror = Errore\sdi\srete
 Network\soff.\sThe\semulator\swill\srestart. = Rete\sdisattivata.\sL'emulatore\ssi\sriavvierà.
+Network\sshare:\s%s = Condivisione\sdi\srete:\s%s
 Network\sshare:\spress\sX\sto\stest\sthe\sconnection = Condivisione\sdi\srete:\spremi\sX\sper\sprovare\sla\sconnessione
 New = Nuovo
 New\sgame\sfound:\s = Nuovo\sgioco\strovato:\s

@@ -399,6 +399,7 @@ Navigate = Mover
 Network = Rede
 Network\serror = Erro\sde\srede
 Network\soff.\sThe\semulator\swill\srestart. = Rede\sdesligada.\sO\semulador\svai\sreiniciar.
+Network\sshare:\s%s = Partilha\sde\srede:\s%s
 Network\sshare:\spress\sX\sto\stest\sthe\sconnection = Partilha\sde\srede:\sprima\sX\spara\stestar\sa\sligação
 New = Novo
 New\sgame\sfound:\s = Novo\sjogo\sencontrado:\s

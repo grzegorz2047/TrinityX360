@@ -387,6 +387,7 @@ Navigate = Mover
 Network = Red
 Network\serror = Error\sde\sred
 Network\soff.\sThe\semulator\swill\srestart. = Red\sdesactivada.\sEl\semulador\sse\sreiniciará.
+Network\sshare:\s%s = Recurso\scompartido\sde\sred:\s%s
 Network\sshare:\spress\sX\sto\stest\sthe\sconnection = Recurso\scompartido\sde\sred:\spulsa\sX\spara\sprobar\sla\sconexión
 New = Nuevo
 New\sgame\sfound:\s = Nuevo\sjuego\sencontrado:\s

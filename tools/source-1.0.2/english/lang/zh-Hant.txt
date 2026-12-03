@@ -399,6 +399,7 @@ Navigate = 導航
 Network = 網路
 Network\serror = 網路錯誤
 Network\soff.\sThe\semulator\swill\srestart. = 網路已關閉。模擬器將重新啟動。
+Network\sshare:\s%s = 網路共用：%s
 Network\sshare:\spress\sX\sto\stest\sthe\sconnection = 網路共用：按\sX\s測試連線
 New = 新版
 New\sgame\sfound:\s = 發現新遊戲：\s

@@ -399,6 +399,7 @@ Navigate = 移動
 Network = ネットワーク
 Network\serror = ネットワークエラー
 Network\soff.\sThe\semulator\swill\srestart. = ネットワークをオフにしました。エミュレーターが再起動します。
+Network\sshare:\s%s = ネットワーク共有：%s
 Network\sshare:\spress\sX\sto\stest\sthe\sconnection = ネットワーク共有：Xで接続をテスト
 New = 新しい
 New\sgame\sfound:\s = 新しいゲームが見つかりました：\s

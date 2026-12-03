@@ -399,6 +399,7 @@ Navigate = 이동
 Network = 네트워크
 Network\serror = 네트워크\s오류
 Network\soff.\sThe\semulator\swill\srestart. = 네트워크\s꺼짐.\s에뮬레이터가\s다시\s시작됩니다.
+Network\sshare:\s%s = 네트워크\s공유:\s%s
 Network\sshare:\spress\sX\sto\stest\sthe\sconnection = 네트워크\s공유:\sX를\s눌러\s연결\s테스트
 New = 새\s버전
 New\sgame\sfound:\s = 새\s게임을\s찾았습니다:\s

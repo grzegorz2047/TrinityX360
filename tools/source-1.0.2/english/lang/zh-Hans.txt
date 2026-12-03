@@ -399,6 +399,7 @@ Navigate = 导航
 Network = 网络
 Network\serror = 网络错误
 Network\soff.\sThe\semulator\swill\srestart. = 网络已关闭。模拟器将重新启动。
+Network\sshare:\s%s = 网络共享：%s
 Network\sshare:\spress\sX\sto\stest\sthe\sconnection = 网络共享：按\sX\s测试连接
 New = 新版
 New\sgame\sfound:\s = 发现新游戏：\s

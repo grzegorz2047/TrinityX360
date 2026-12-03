@@ -399,6 +399,7 @@ Navigate = Gezin
 Network = Ağ
 Network\serror = Ağ\shatası
 Network\soff.\sThe\semulator\swill\srestart. = Ağ\skapalı.\sEmülatör\syeniden\sbaşlayacak.
+Network\sshare:\s%s = Ağ\spaylaşımı:\s%s
 Network\sshare:\spress\sX\sto\stest\sthe\sconnection = Ağ\spaylaşımı:\sbağlantıyı\stest\setmek\siçin\sX'e\sbasın
 New = Yeni
 New\sgame\sfound:\s = Yeni\soyun\sbulundu:\s

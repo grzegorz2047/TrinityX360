@@ -399,6 +399,7 @@ Navigate = Navigeren
 Network = Netwerk
 Network\serror = Netwerkfout
 Network\soff.\sThe\semulator\swill\srestart. = Netwerk\suit.\sDe\semulator\sstart\sopnieuw.
+Network\sshare:\s%s = Netwerkshare:\s%s
 Network\sshare:\spress\sX\sto\stest\sthe\sconnection = Netwerkshare:\sdruk\sop\sX\som\sde\sverbinding\ste\stesten
 New = Nieuw
 New\sgame\sfound:\s = Nieuwe\sgame\sgevonden:\s

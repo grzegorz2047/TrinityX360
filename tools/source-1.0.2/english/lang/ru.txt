@@ -399,6 +399,7 @@ Navigate = Перемещение
 Network = Сеть
 Network\serror = Ошибка\sсети
 Network\soff.\sThe\semulator\swill\srestart. = Сеть\sвыключена.\sЭмулятор\sперезапустится.
+Network\sshare:\s%s = Сетевая\sпапка:\s%s
 Network\sshare:\spress\sX\sto\stest\sthe\sconnection = Сетевая\sпапка:\sнажмите\sX,\sчтобы\sпроверить\sподключение
 New = Новый
 New\sgame\sfound:\s = Найдена\sновая\sигра:\s

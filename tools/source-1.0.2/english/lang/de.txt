@@ -399,6 +399,7 @@ Navigate = Navigieren
 Network = Netzwerk
 Network\serror = Netzwerkfehler
 Network\soff.\sThe\semulator\swill\srestart. = Netzwerk\saus.\sDer\sEmulator\sstartet\sneu.
+Network\sshare:\s%s = Netzwerkfreigabe:\s%s
 Network\sshare:\spress\sX\sto\stest\sthe\sconnection = Netzwerkfreigabe:\sDrücke\sX,\sum\sdie\sVerbindung\szu\stesten
 New = Neu
 New\sgame\sfound:\s = Neues\sSpiel\sgefunden:\s

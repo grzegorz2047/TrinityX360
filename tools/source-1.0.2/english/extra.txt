@@ -554,6 +554,8 @@ Saved. The library is refreshed. = Salvo. A biblioteca é atualizada.
 Not working? The share must allow SMB 2 or 3 (SMB 1 is not supported). Windows refuses guests: enter a user and password. Use the server's IP address. The payload loader (elfldr) must be running. = Não funciona? O compartilhamento precisa aceitar SMB 2 ou 3 (SMB 1 não é suportado). O Windows recusa convidados: digite usuário e senha. Use o endereço IP do servidor. O carregador de payloads (elfldr) precisa estar em execução.
 Network share: press X to test the connection = Compartilhamento de rede: aperte X para testar a conexão
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = Jogos em um NAS ou PC (compartilhamento de rede SMB): adicione o compartilhamento na página de configurações, aba Rede
+# Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
+Network share: %s = Compartilhamento de rede: %s
 [added pt]
 Console storage = Armazenamento da consola
 Internal storage = Armazenamento interno
@@ -919,6 +921,8 @@ Saved. The library is refreshed. = Guardado. A biblioteca é atualizada.
 Not working? The share must allow SMB 2 or 3 (SMB 1 is not supported). Windows refuses guests: enter a user and password. Use the server's IP address. The payload loader (elfldr) must be running. = Não funciona? A partilha tem de aceitar SMB 2 ou 3 (o SMB 1 não é suportado). O Windows recusa convidados: introduza utilizador e palavra-passe. Use o endereço IP do servidor. O carregador de payloads (elfldr) tem de estar em execução.
 Network share: press X to test the connection = Partilha de rede: prima X para testar a ligação
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = Jogos num NAS ou PC (partilha de rede SMB): adicione a partilha na página de definições, separador Rede
+# Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
+Network share: %s = Partilha de rede: %s
 [added es]
 Console storage = Almacenamiento de la consola
 Internal storage = Almacenamiento interno
@@ -1284,6 +1288,8 @@ Saved. The library is refreshed. = Guardado. La biblioteca se actualiza.
 Not working? The share must allow SMB 2 or 3 (SMB 1 is not supported). Windows refuses guests: enter a user and password. Use the server's IP address. The payload loader (elfldr) must be running. = ¿No funciona? El recurso debe admitir SMB 2 o 3 (SMB 1 no es compatible). Windows rechaza a los invitados: escribe un usuario y una contraseña. Usa la dirección IP del servidor. El cargador de payloads (elfldr) debe estar en marcha.
 Network share: press X to test the connection = Recurso compartido de red: pulsa X para probar la conexión
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = Juegos en un NAS o un PC (recurso compartido de red SMB): añade el recurso en la página de ajustes, pestaña Red
+# Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
+Network share: %s = Recurso compartido de red: %s
 [added es-419]
 Console storage = Almacenamiento de la consola
 Internal storage = Almacenamiento interno
@@ -1649,6 +1655,8 @@ Saved. The library is refreshed. = Guardado. La biblioteca se actualiza.
 Not working? The share must allow SMB 2 or 3 (SMB 1 is not supported). Windows refuses guests: enter a user and password. Use the server's IP address. The payload loader (elfldr) must be running. = ¿No funciona? La carpeta compartida debe admitir SMB 2 o 3 (SMB 1 no es compatible). Windows rechaza a los invitados: escribe un usuario y una contraseña. Usa la dirección IP del servidor. El cargador de payloads (elfldr) debe estar en ejecución.
 Network share: press X to test the connection = Carpeta compartida de red: presiona X para probar la conexión
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = Juegos en un NAS o una PC (carpeta compartida de red SMB): agrega la carpeta compartida en la página de configuración, pestaña Red
+# Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
+Network share: %s = Carpeta compartida de red: %s
 [added de]
 Console storage = Konsolenspeicher
 Internal storage = Interner Speicher
@@ -2014,6 +2022,8 @@ Saved. The library is refreshed. = Gespeichert. Die Bibliothek wird aktualisiert
 Not working? The share must allow SMB 2 or 3 (SMB 1 is not supported). Windows refuses guests: enter a user and password. Use the server's IP address. The payload loader (elfldr) must be running. = Funktioniert nicht? Die Freigabe muss SMB 2 oder 3 erlauben (SMB 1 wird nicht unterstützt). Windows lässt keine Gäste zu: Gib Benutzer und Passwort ein. Verwende die IP-Adresse des Servers. Der Payload-Loader (elfldr) muss laufen.
 Network share: press X to test the connection = Netzwerkfreigabe: Drücke X, um die Verbindung zu testen
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = Spiele auf einem NAS oder PC (SMB-Netzwerkfreigabe): Füge die Freigabe auf der Einstellungsseite hinzu, Registerkarte Netzwerk
+# Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
+Network share: %s = Netzwerkfreigabe: %s
 [added fr]
 Console storage = Stockage de la console
 Internal storage = Stockage interne
@@ -2379,6 +2389,8 @@ Saved. The library is refreshed. = Enregistré. La bibliothèque est actualisée
 Not working? The share must allow SMB 2 or 3 (SMB 1 is not supported). Windows refuses guests: enter a user and password. Use the server's IP address. The payload loader (elfldr) must be running. = Ça ne marche pas ? Le partage doit accepter SMB 2 ou 3 (SMB 1 n'est pas pris en charge). Windows refuse les invités : saisissez un utilisateur et un mot de passe. Utilisez l'adresse IP du serveur. Le chargeur de payloads (elfldr) doit être lancé.
 Network share: press X to test the connection = Partage réseau : appuyez sur X pour tester la connexion
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = Jeux sur un NAS ou un PC (partage réseau SMB) : ajoutez le partage sur la page des paramètres, onglet Réseau
+# Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
+Network share: %s = Partage réseau : %s
 [added it]
 Console storage = Memoria della console
 Internal storage = Memoria interna
@@ -2744,6 +2756,8 @@ Saved. The library is refreshed. = Salvato. La libreria viene aggiornata.
 Not working? The share must allow SMB 2 or 3 (SMB 1 is not supported). Windows refuses guests: enter a user and password. Use the server's IP address. The payload loader (elfldr) must be running. = Non funziona? La condivisione deve accettare SMB 2 o 3 (SMB 1 non è supportato). Windows rifiuta gli ospiti: inserisci utente e password. Usa l'indirizzo IP del server. Il caricatore di payload (elfldr) deve essere in esecuzione.
 Network share: press X to test the connection = Condivisione di rete: premi X per provare la connessione
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = Giochi su un NAS o un PC (condivisione di rete SMB): aggiungi la condivisione nella pagina delle impostazioni, scheda Rete
+# Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
+Network share: %s = Condivisione di rete: %s
 [added ja]
 Console storage = 本体ストレージ
 Internal storage = 内部ストレージ
@@ -3109,6 +3123,8 @@ Saved. The library is refreshed. = 保存しました。ライブラリを更新
 Not working? The share must allow SMB 2 or 3 (SMB 1 is not supported). Windows refuses guests: enter a user and password. Use the server's IP address. The payload loader (elfldr) must be running. = うまくいかない場合：共有はSMB 2または3に対応している必要があります（SMB 1は非対応）。Windowsはゲストを拒否します：ユーザーとパスワードを入力してください。サーバーのIPアドレスを使ってください。ペイロードローダー（elfldr）が動いている必要があります。
 Network share: press X to test the connection = ネットワーク共有：Xで接続をテスト
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = NASやPCのゲーム（SMBネットワーク共有）：設定ページの「ネットワーク」タブで共有を追加してください
+# Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
+Network share: %s = ネットワーク共有：%s
 [added ko]
 Console storage = 본체 저장 공간
 Internal storage = 내부 저장 공간
@@ -3474,6 +3490,8 @@ Saved. The library is refreshed. = 저장했습니다. 라이브러리를 새로
 Not working? The share must allow SMB 2 or 3 (SMB 1 is not supported). Windows refuses guests: enter a user and password. Use the server's IP address. The payload loader (elfldr) must be running. = 작동하지 않나요? 공유는 SMB 2 또는 3을 허용해야 합니다(SMB 1은 지원되지 않음). Windows는 게스트를 거부합니다: 사용자와 비밀번호를 입력하세요. 서버의 IP 주소를 사용하세요. 페이로드 로더(elfldr)가 실행 중이어야 합니다.
 Network share: press X to test the connection = 네트워크 공유: X를 눌러 연결 테스트
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = NAS나 PC의 게임(SMB 네트워크 공유): 설정 페이지의 네트워크 탭에서 공유를 추가하세요
+# Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
+Network share: %s = 네트워크 공유: %s
 [added nl]
 Console storage = Consoleopslag
 Internal storage = Interne opslag
@@ -3839,6 +3857,8 @@ Saved. The library is refreshed. = Opgeslagen. De bibliotheek wordt vernieuwd.
 Not working? The share must allow SMB 2 or 3 (SMB 1 is not supported). Windows refuses guests: enter a user and password. Use the server's IP address. The payload loader (elfldr) must be running. = Werkt het niet? De share moet SMB 2 of 3 toestaan (SMB 1 wordt niet ondersteund). Windows weigert gasten: voer een gebruiker en wachtwoord in. Gebruik het IP-adres van de server. De payload-loader (elfldr) moet draaien.
 Network share: press X to test the connection = Netwerkshare: druk op X om de verbinding te testen
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = Games op een NAS of pc (SMB-netwerkshare): voeg de share toe op de instellingenpagina, tabblad Netwerk
+# Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
+Network share: %s = Netwerkshare: %s
 [added pl]
 Console storage = Pamięć konsoli
 Internal storage = Pamięć wewnętrzna
@@ -4204,6 +4224,8 @@ Saved. The library is refreshed. = Zapisano. Biblioteka zostanie odświeżona.
 Not working? The share must allow SMB 2 or 3 (SMB 1 is not supported). Windows refuses guests: enter a user and password. Use the server's IP address. The payload loader (elfldr) must be running. = Nie działa? Udział musi obsługiwać SMB 2 lub 3 (SMB 1 nie jest obsługiwany). Windows nie wpuszcza gości: podaj użytkownika i hasło. Używaj adresu IP serwera. Program ładujący payloady (elfldr) musi być uruchomiony.
 Network share: press X to test the connection = Udział sieciowy: naciśnij X, aby sprawdzić połączenie
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = Gry na serwerze NAS lub komputerze (udział sieciowy SMB): dodaj udział na stronie ustawień, karta Sieć
+# Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
+Network share: %s = Udział sieciowy: %s
 [added ru]
 Console storage = Память консоли
 Internal storage = Внутренняя память
@@ -4569,6 +4591,8 @@ Saved. The library is refreshed. = Сохранено. Библиотека об
 Not working? The share must allow SMB 2 or 3 (SMB 1 is not supported). Windows refuses guests: enter a user and password. Use the server's IP address. The payload loader (elfldr) must be running. = Не работает? Общая папка должна поддерживать SMB 2 или 3 (SMB 1 не поддерживается). Windows не пускает гостей: введите пользователя и пароль. Используйте IP-адрес сервера. Загрузчик пейлоадов (elfldr) должен быть запущен.
 Network share: press X to test the connection = Сетевая папка: нажмите X, чтобы проверить подключение
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = Игры на NAS или ПК (сетевая папка SMB): добавьте общую папку на странице настроек, вкладка «Сеть»
+# Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
+Network share: %s = Сетевая папка: %s
 [added tr]
 Console storage = Konsol depolama alanı
 Internal storage = Dahili depolama
@@ -4934,6 +4958,8 @@ Saved. The library is refreshed. = Kaydedildi. Kütüphane yenileniyor.
 Not working? The share must allow SMB 2 or 3 (SMB 1 is not supported). Windows refuses guests: enter a user and password. Use the server's IP address. The payload loader (elfldr) must be running. = Çalışmıyor mu? Paylaşım SMB 2 veya 3'e izin vermelidir (SMB 1 desteklenmez). Windows misafirleri kabul etmez: kullanıcı ve parola girin. Sunucunun IP adresini kullanın. Payload yükleyicisi (elfldr) çalışıyor olmalıdır.
 Network share: press X to test the connection = Ağ paylaşımı: bağlantıyı test etmek için X'e basın
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = Bir NAS'taki veya PC'deki oyunlar (SMB ağ paylaşımı): paylaşımı ayarlar sayfasında, Ağ sekmesinde ekleyin
+# Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
+Network share: %s = Ağ paylaşımı: %s
 [added zh-Hans]
 Console storage = 主机存储空间
 Internal storage = 内部存储空间
@@ -5299,6 +5325,8 @@ Saved. The library is refreshed. = 已保存。游戏库将刷新。
 Not working? The share must allow SMB 2 or 3 (SMB 1 is not supported). Windows refuses guests: enter a user and password. Use the server's IP address. The payload loader (elfldr) must be running. = 无法使用？共享必须允许 SMB 2 或 3（不支持 SMB 1）。Windows 拒绝来宾访问：请输入用户名和密码。请使用服务器的 IP 地址。载荷加载器（elfldr）必须在运行。
 Network share: press X to test the connection = 网络共享：按 X 测试连接
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = NAS 或电脑上的游戏（SMB 网络共享）：请在设置页面的“网络”选项卡中添加共享
+# Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
+Network share: %s = 网络共享：%s
 [added zh-Hant]
 Console storage = 主機儲存空間
 Internal storage = 內部儲存空間
@@ -5663,3 +5691,5 @@ Saved. The library is refreshed. = 已儲存。遊戲庫將重新整理。
 Not working? The share must allow SMB 2 or 3 (SMB 1 is not supported). Windows refuses guests: enter a user and password. Use the server's IP address. The payload loader (elfldr) must be running. = 無法使用？共用必須允許 SMB 2 或 3（不支援 SMB 1）。Windows 拒絕訪客：請輸入使用者名稱和密碼。請使用伺服器的 IP 位址。載荷載入器（elfldr）必須在執行。
 Network share: press X to test the connection = 網路共用：按 X 測試連線
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = NAS 或電腦上的遊戲（SMB 網路共用）：請在設定頁面的「網路」分頁中新增共用
+# Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
+Network share: %s = 網路共用：%s

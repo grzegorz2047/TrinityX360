@@ -399,6 +399,7 @@ Navigate = Nawiguj
 Network = Sieć
 Network\serror = Błąd\ssieci
 Network\soff.\sThe\semulator\swill\srestart. = Sieć\swyłączona.\sEmulator\suruchomi\ssię\sponownie.
+Network\sshare:\s%s = Udział\ssieciowy:\s%s
 Network\sshare:\spress\sX\sto\stest\sthe\sconnection = Udział\ssieciowy:\snaciśnij\sX,\saby\ssprawdzić\społączenie
 New = Nowy
 New\sgame\sfound:\s = Znaleziono\snową\sgrę:\s

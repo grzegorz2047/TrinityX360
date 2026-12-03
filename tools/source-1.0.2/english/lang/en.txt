@@ -401,6 +401,7 @@ Navigate = Navigate
 Network = Network
 Network\serror = Network\serror
 Network\soff.\sThe\semulator\swill\srestart. = Network\soff.\sThe\semulator\swill\srestart.
+Network\sshare:\s%s = Network\sshare:\s%s
 Network\sshare:\spress\sX\sto\stest\sthe\sconnection = Network\sshare:\spress\sX\sto\stest\sthe\sconnection
 New = New
 New\sgame\sfound:\s = New\sgame\sfound:\s
