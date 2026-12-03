@@ -235,3 +235,49 @@ index 5ed4329..31afe06 100644
      bool sent;
      {
        std::lock_guard<std::mutex> lock(send_mutex_);
+diff --git a/include/xbox360ps5/smb_protocol.h b/include/xbox360ps5/smb_protocol.h
+index 797aad0..2f8cce8 100644
+--- a/include/xbox360ps5/smb_protocol.h
++++ b/include/xbox360ps5/smb_protocol.h
+@@ -20,6 +20,8 @@
+  *                                                          count x (str name, u8 kind, u64 size, u64 mtime)
+  *   OPEN     u32 share, str path                        -> u32 handle, u64 size, u64 mtime
+  *   READ     u32 handle, u64 offset, u32 length         -> u32 count, count bytes
++ *            header flag TXSM_FLAG_URGENT (fix 254e): the guest waits for this read; the helper sends
++ *            it before queued reads without the flag (read-ahead). A helper from before ignores it.
+  *   CLOSE    u32 handle                                 -> (status only)
+  *   PING     (empty)                                    -> (status only)
+  *   SHUTDOWN (empty)                                    -> (status only), then the helper exits
+@@ -42,6 +44,7 @@
+ #define TXSM_MAX_PAYLOAD (TXSM_MAX_READ + 64u)
+ #define TXSM_MAX_STRING 1024u
+ #define TXSM_MAX_LIST 8192u
++#define TXSM_FLAG_URGENT 0x0001u /* READ only (fix 254e) */
+ 
+ enum txsm_type {
+   TXSM_HELLO = 1,
+@@ -193,16 +196,21 @@ static inline const uint8_t* txsm_get_bytes(txsm_cursor* c, size_t n) {
+   return p;
+ }
+ 
+-static inline void txsm_header_write(uint8_t out[TXSM_HEADER_SIZE], uint16_t type, uint32_t id,
+-                                     uint32_t length) {
++static inline void txsm_header_write_flags(uint8_t out[TXSM_HEADER_SIZE], uint16_t type, uint16_t flags,
++                                           uint32_t id, uint32_t length) {
+   txsm_cursor c = txsm_cursor_make(out, TXSM_HEADER_SIZE);
+   txsm_put_u32(&c, TXSM_MAGIC);
+   txsm_put_u16(&c, type);
+-  txsm_put_u16(&c, 0);
++  txsm_put_u16(&c, flags);
+   txsm_put_u32(&c, id);
+   txsm_put_u32(&c, length);
+ }
+ 
++static inline void txsm_header_write(uint8_t out[TXSM_HEADER_SIZE], uint16_t type, uint32_t id,
++                                     uint32_t length) {
++  txsm_header_write_flags(out, type, 0, id, length);
++}
++
+ /* 1 = a valid header, 0 = not one (wrong magic, or a payload larger than TXSM_MAX_PAYLOAD). */
+ static inline int txsm_header_read(const uint8_t in[TXSM_HEADER_SIZE], txsm_header* h) {
+   txsm_cursor c = txsm_cursor_make((void*)in, TXSM_HEADER_SIZE);
