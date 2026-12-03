@@ -1,0 +1,49 @@
+{
+  "component": "smb-helper.elf (network-share helper for issue #89, fix 251)",
+  "purpose": "Read Xbox 360 games from an SMB share (a NAS or a PC). libsmb2 is LGPL-2.1-or-later, so it is never linked into the MIT eboot.bin: it runs in this separate helper, which the eboot streams to the local payload loader (elfldr, 127.0.0.1:9021) when a network share is first used. The eboot talks to it over 127.0.0.1:9369 with TrinityX360's own framed protocol (smb_protocol.h, MIT).",
+  "parts": {
+    "smb-helper.elf": "helper_main.c (MIT, TrinityX360) + libsmb2 lib/ at the pin below (LGPL-2.1-or-later) + the payload SDK crt; bundled at /app0/smb-helper.elf. NOT linked into eboot.bin.",
+    "include/xbox360ps5/smb_protocol.h": "the protocol header, MIT, TrinityX360's own; compiled into both programs. Nothing in it comes from libsmb2.",
+    "include/xbox360ps5/net_fs*.hpp, net_path_io.hpp, net_share_store.hpp": "the eboot's side (NetFs, read-ahead, the link to the helper, the share store), MIT, TrinityX360's own; they never include a libsmb2 header."
+  },
+  "upstream": {
+    "libsmb2": {
+      "name": "libsmb2 (SMB2/3 userspace client library)",
+      "repo": "https://github.com/sahlberg/libsmb2",
+      "commit": "306b5ddd8d6048d9d77e1ae194b12abe617f156e",
+      "commit_date": "2026-12-01",
+      "note": "master at the pin; the newest tag (v6.0.0, 2024-12-11) is two years older. Built from lib/sources.cmake's SMB2_CORE_SOURCES with our config.h (config-ps5/, config-linux/); libdcerpc is not built."
+    }
+  },
+  "license": {
+    "spdx": "LGPL-2.1-or-later",
+    "note": "libsmb2's COPYING: the lib directory and the non-DCE/RPC headers under include/ are LGPL-2.1-or-later. The DCE/RPC library (libdcerpc/, BSD-2) is not built into the helper.",
+    "per_file_spdx_at_pin": {
+      "lib/*.c, lib/*.h, include/smb2/*.h (most files)": "LGPL-2.1-or-later (file headers name the GNU Lesser General Public License 2.1 or later)",
+      "lib/md5.c, lib/md5.h": "public domain (Colin Plumb, 1993)",
+      "lib/aes_reference.c, lib/aes_reference.h": "public domain (tiny-AES128-C)",
+      "include/portable-endian.h": "public domain (Mathias Panzenbock)",
+      "lib/md4c.c, lib/md4.h": "RSA Data Security, Inc. MD4 Message-Digest Algorithm (RFC 1320 licence: identify it as such)",
+      "lib/sha1.c, lib/sha224-256.c, lib/sha384-512.c, lib/usha.c, lib/hmac.c, lib/sha.h, lib/sha-private.h": "RFC 4634 reference code (IETF Trust / The Internet Society); no licence header of its own, covered by libsmb2's COPYING for the lib directory",
+      "lib/hmac-md5.c, lib/hmac-md5.h": "RFC 2104 reference code; no licence header of its own, covered by libsmb2's COPYING",
+      "include/smb2/smb2-ioctl.h": "MIT (Ronnie Sahlberg, 2025)",
+      "include/asprintf.h": "no licence header; covered by libsmb2's COPYING (include/ non-DCE/RPC: LGPL-2.1-or-later)",
+      "smb-helper.elf (aggregate)": "GPL-3.0-or-later as a whole: it links the PS5_PayloadSDK crt (GPL-3.0-or-later); its libsmb2 part keeps LGPL-2.1-or-later, helper_main.c MIT"
+    },
+    "license_text": "licenses/LIBSMB2-LGPL-2.1.txt",
+    "copying": "licenses/LIBSMB2-COPYING.txt (libsmb2's COPYING at the pin)",
+    "corresponding_source": "libsmb2 at the pinned commit (the release attaches it in PS5X360-<version>-toolchain-source.tar.xz), plus tools/source-1.0.2/smb-helper in this repository (helper_main.c, smb_protocol.h, config-ps5/config.h, build-smb-helper.sh). libsmb2 is used unmodified.",
+    "relink": "The helper is its own program: anyone can rebuild it with build-smb-helper.sh from a modified libsmb2 and replace /app0/smb-helper.elf (or start their own helper on 127.0.0.1:9369 speaking smb_protocol.h). eboot.bin contains no libsmb2 code.",
+    "binary_license": "smb-helper.elf: GPL-3.0-or-later as a whole (payload SDK runtime linked), with licenses/LIBSMB2-LGPL-2.1.txt and licenses/LIBSMB2-COPYING.txt for its libsmb2 part"
+  },
+  "build": {
+    "toolchain": "ps5-payload-sdk prospero-clang (the same SDK CI builds lapy.elf and kinect-fake-relay.elf with)",
+    "helper_command": "bash tools/source-1.0.2/smb-helper/build-smb-helper.sh <ps5-payload-sdk> <out-dir>",
+    "host_check": "bash tools/check-smb-helper-samba.sh (Linux: build-smb-helper.sh --linux, Samba, the real NetFs and link)",
+    "output": "smb-helper.elf (shipped at /app0 by tools/source-1.0.2/package.py; stage-reloaded-candidate.py for test images)"
+  },
+  "deployment": {
+    "model": "The eboot connects to 127.0.0.1:9369; when nothing listens and a network share is configured, it streams /app0/smb-helper.elf to the local elfldr (127.0.0.1:9021) and waits for the port. Without a payload loader the shares say so and nothing else changes. The helper listens on loopback only and exits 60 s after its last client.",
+    "credentials": "The password reaches the helper only in a MOUNT message over loopback and stays in its memory; it is never written or logged."
+  }
+}

@@ -45,12 +45,17 @@ def check_workflows():
     text = (REPO / '.github/workflows/release-source.yml').read_text(encoding='utf-8')
     # Fix 186: the package gets the build's lapy.elf, and the toolchain source the LGPL/MIT source
     # of it and of the eboot's elevation client at lapy-daemon/manifest.json's pins.
-    for needle in ('dist/build/src102-out/lapy.elf dist/build/src102/SOURCES.json',
+    # Fixes 250-251: likewise the network-share helper smb-helper.elf and libsmb2 at
+    # smb-helper/manifest.json's pin.
+    for needle in ('dist/build/src102-out/lapy.elf dist/build/src102-out/smb-helper.elf dist/build/src102/SOURCES.json',
                    '--lapy-elf dist/build/src102-out/lapy.elf',
+                   '--smb-helper-elf dist/build/src102-out/smb-helper.elf',
                    'manifest=tools/source-1.0.2/lapy-daemon/manifest.json',
                    'for part in lapy_helper prospero_win_client; do',
                    '["upstream"][sys.argv[2]]["repo"]', '["upstream"][sys.argv[2]]["commit"]',
-                   'echo "$repo  $url  commit $rev" >> "$root/PINS.txt"'):
+                   'echo "$repo  $url  commit $rev" >> "$root/PINS.txt"',
+                   'manifest=tools/source-1.0.2/smb-helper/manifest.json',
+                   'echo "libsmb2  $url  commit $rev" >> "$root/PINS.txt"'):
         assert needle in text, needle
     for needle in (
             f'run: bash tools/binary-release/make_images.sh dist/source-release/stage/{ID} dist/source-release {ID}\n',

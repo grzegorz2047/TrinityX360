@@ -291,6 +291,10 @@ checks=(
   check-circle-exit.cpp            # fix 240
   check-kinect-optional.cpp        # fix 241
   check-power-guard.cpp            # fix 242
+  check-smb-protocol.cpp           # fixes 250-251
+  check-net-share-store.cpp        # fix 250
+  check-net-read-ahead.cpp         # fix 250
+  check-net-share-web.cpp          # fix 252
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -341,6 +345,8 @@ declare -A arguments=(
   [check-circle-exit.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-kinect-optional.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-power-guard.cpp]="$repo/tools/source-1.0.2/english/lang"
+  [check-smb-protocol.cpp]="$repo"
+  [check-net-share-web.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-web-boot-log.cpp]="$repo/tools/source-1.0.2/english/lang"
 )
 # The fix each of these checks belongs to: when a test build leaves that fix out
@@ -562,6 +568,10 @@ declare -A fix_of=(
   [check-memexport-batch.cpp]=235
   [check-memexport-kick-idle.cpp]=243
   [check-fence-wait.cpp]=244
+  [check-smb-protocol.cpp]=250
+  [check-net-share-store.cpp]=250
+  [check-net-read-ahead.cpp]=250
+  [check-net-share-web.cpp]=252
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
 # line in build/fix-checks/<check>.includes for compile-one.sh.
@@ -986,6 +996,19 @@ elif node "$repo/tools/check-phone-pose-steady.mjs" "$tree"; then
   echo "pass check-phone-pose-steady.mjs"
 else
   echo "FAIL check-phone-pose-steady.mjs"
+  status=1
+fi
+# Fixes 250-251 (issue #89): the network-share helper end to end (Linux, Samba; it skips without
+# Samba unless TXSM_SAMBA_REQUIRED=1, which source-fix-checks.yml sets).
+echo "=== check-smb-helper-samba.sh"
+if [[ " $skipped_fixes " == *" 250 "* ]]; then
+  echo "skip check-smb-helper-samba.sh (fix 250 left out of this build)"
+# Its own session (setsid --wait): nothing Samba does to its process group reaches this script.
+elif { command -v setsid >/dev/null && setsid --wait bash "$repo/tools/check-smb-helper-samba.sh" "$tree"; } ||
+     { ! command -v setsid >/dev/null && bash "$repo/tools/check-smb-helper-samba.sh" "$tree"; }; then
+  echo "pass check-smb-helper-samba.sh"
+else
+  echo "FAIL check-smb-helper-samba.sh"
   status=1
 fi
 echo "=== check-gdfx-names.sh"

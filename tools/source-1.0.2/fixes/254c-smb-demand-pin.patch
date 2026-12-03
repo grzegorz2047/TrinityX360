@@ -1,0 +1,87 @@
+diff --git a/include/xbox360ps5/net_fs.hpp b/include/xbox360ps5/net_fs.hpp
+index ffa192c..4c23a06 100644
+--- a/include/xbox360ps5/net_fs.hpp
++++ b/include/xbox360ps5/net_fs.hpp
+@@ -46,6 +46,7 @@
+ #include "xbox360ps5/smb_protocol.h"
+ 
+ #define XBOX360PS5_NETFS_ASK_AGAIN 1  // fix 254b, for its host checks
++#define XBOX360PS5_NETFS_DEMAND_PIN 1  // fix 254c, for its host check
+ 
+ namespace xbox360ps5::net_fs {
+ 
+@@ -550,6 +551,28 @@ class NetFs {
+       const Key key{file.uid_, index};
+       auto found = blocks_.find(key);
+       bool missing = found == blocks_.end();
++      // Fix 254c: for a read (not read-ahead), a failed block, or one left waiting with no request
++      // ever sent for it, is asked for in place: the read's own pin and other readers' pins stay.
++      // (A block waiting with no request once held a GTA IV read until its time ran out.)
++      if (!missing && !ahead &&
++          (found->second.state == BlockState::kFailed ||
++           (found->second.state == BlockState::kPending && found->second.asked == Clock::time_point{}))) {
++        Block& b = found->second;
++        if (b.state == BlockState::kPending) pool_bytes_ += config_.block;  // never counted
++        b.state = BlockState::kPending;
++        b.status = TXSM_OK;
++        b.data.clear();
++        b.tick = ++tick_;
++        b.asked = Clock::now();
++        in_flight_bytes_ += config_.block;
++        if (run.count && run.first + run.count == index && run.count < per_request) {
++          ++run.count;
++        } else {
++          if (run.count) out->push_back(run);
++          run = {file.handle_, index, 1};
++        }
++        continue;
++      }
+       if (!missing && found->second.state == BlockState::kFailed && !found->second.pins) {
+         blocks_.erase(found);
+         pool_bytes_ -= std::min(pool_bytes_, config_.block);
+@@ -707,10 +730,25 @@ class NetFs {
+         continue;
+       }
+       std::vector<Request> requests;
++      // Fix 254c: this read's blocks that are already there are pinned before its missing ones are
++      // planned. Making room for a missing block evicted a present one of the same read (the pool
++      // full of read-ahead), and the pin below then made an empty "waiting" block for it that no
++      // request was ever sent for: a GTA IV read on the console waited for it until its time ran out.
++      std::vector<char> pinned(size_t(last - first + 1), 0);
++      for (uint64_t i = first; i <= last; ++i) {
++        auto found = blocks_.find(Key{file->uid_, i});
++        if (found == blocks_.end()) continue;
++        ++found->second.pins;
++        pinned[size_t(i - first)] = 1;
++      }
+       PlanLocked(*file, first, last, false, &requests);
+-      // Pinned before anything else is planned: making room for read-ahead must never evict a
+-      // block this read is about to copy.
+-      for (uint64_t i = first; i <= last; ++i) ++blocks_[Key{file->uid_, i}].pins;
++      // The rest, made by the plan, pinned before anything else is planned: making room for
++      // read-ahead must never evict a block this read is about to copy.
++      for (uint64_t i = first; i <= last; ++i) {
++        if (pinned[size_t(i - first)]) continue;
++        auto found = blocks_.find(Key{file->uid_, i});
++        if (found != blocks_.end()) ++found->second.pins;
++      }
+       if (!planned_ahead && window) {
+         planned_ahead = true;
+         const uint64_t ahead_last = std::min(last_block, (offset + length - 1 + window) / block);
+@@ -733,8 +771,14 @@ class NetFs {
+           const auto now = Clock::now();
+           for (uint64_t i = first; i <= last; ++i) {
+             Block& b = blocks_[Key{file->uid_, i}];
+-            if (b.state == BlockState::kPending && b.asked != Clock::time_point{} &&
+-                now - b.asked >= config_.ask_again_after) {
++            if (b.state != BlockState::kPending) continue;
++            if (b.asked == Clock::time_point{}) {
++              // Fix 254c: waiting with no request ever sent (should not happen any more): ask now.
++              pool_bytes_ += config_.block;  // it was never counted in the pool
++              b.state = BlockState::kFailed;
++              b.status = TXSM_ETIMEDOUT;
++              ++stats_.asked_again;
++            } else if (now - b.asked >= config_.ask_again_after) {
+               b.state = BlockState::kFailed;
+               b.status = TXSM_ETIMEDOUT;
+               in_flight_bytes_ -= std::min(in_flight_bytes_, config_.block);

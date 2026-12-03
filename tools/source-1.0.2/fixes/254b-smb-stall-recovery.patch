@@ -1,0 +1,308 @@
+diff --git a/include/xbox360ps5/net_fs.hpp b/include/xbox360ps5/net_fs.hpp
+index 7e543be..ffa192c 100644
+--- a/include/xbox360ps5/net_fs.hpp
++++ b/include/xbox360ps5/net_fs.hpp
+@@ -45,6 +45,8 @@
+ #include "xbox360ps5/net_share_store.hpp"
+ #include "xbox360ps5/smb_protocol.h"
+ 
++#define XBOX360PS5_NETFS_ASK_AGAIN 1  // fix 254b, for its host checks
++
+ namespace xbox360ps5::net_fs {
+ 
+ using Clock = std::chrono::steady_clock;
+@@ -87,6 +89,10 @@ struct Config {
+   std::chrono::milliseconds slow_notice{2000};
+   std::chrono::seconds report_every{30};
+   std::chrono::seconds mount_retry{5};
++  // Fix 254b: a block asked for this long ago with no answer is asked for again (an answer that
++  // never comes no longer holds every later read of it until its time runs out).
++  std::chrono::milliseconds ask_again_after{9000};
++  int max_retries = 4;
+   int max_open_files = 64;
+ };
+ 
+@@ -101,6 +107,7 @@ struct Stats {
+   uint64_t unused_bytes = 0;    // read ahead, evicted without a guest read
+   uint64_t retries = 0;
+   uint64_t failures = 0;
++  uint64_t asked_again = 0;  // fix 254b: blocks asked for again after no answer
+ };
+ 
+ inline std::string FormatReport(const Stats& s, double seconds) {
+@@ -110,11 +117,12 @@ inline std::string FormatReport(const Stats& s, double seconds) {
+   const double avg_ms = s.waits ? double(s.wait_ns) / double(s.waits) / 1e6 : 0.0;
+   std::snprintf(line, sizeof(line),
+                 "Network share: read %.0f MiB (%.0f%% without waiting), guest waits %llu (avg %.1f ms, max %.0f ms), "
+-                "network %.0f MiB at %.1f MiB/s, read ahead but unused %.0f MiB, retries %llu, failures %llu",
++                "network %.0f MiB at %.1f MiB/s, read ahead but unused %.0f MiB, retries %llu, failures %llu, asked again %llu",
+                 double(s.guest_bytes) / kMiB, ready, static_cast<unsigned long long>(s.waits), avg_ms,
+                 double(s.wait_max_ns) / 1e6, double(s.net_bytes) / kMiB,
+                 seconds > 0 ? double(s.net_bytes) / kMiB / seconds : 0.0, double(s.unused_bytes) / kMiB,
+-                static_cast<unsigned long long>(s.retries), static_cast<unsigned long long>(s.failures));
++                static_cast<unsigned long long>(s.retries), static_cast<unsigned long long>(s.failures),
++                static_cast<unsigned long long>(s.asked_again));
+   return line;
+ }
+ 
+@@ -387,6 +395,7 @@ class NetFs {
+     uint64_t tick = 0;
+     bool ahead = false;  // fetched by read-ahead
+     bool used = false;   // a guest read copied from it
++    Clock::time_point asked{};  // fix 254b: when its request went out
+   };
+   struct Key {
+     uint64_t file;
+@@ -557,6 +566,7 @@ class NetFs {
+         b.state = BlockState::kPending;
+         b.ahead = ahead;
+         b.tick = ++tick_;
++        b.asked = Clock::now();  // fix 254b
+         pool_bytes_ += config_.block;
+         in_flight_bytes_ += config_.block;
+         if (run.count && run.first + run.count == index && run.count < per_request) {
+@@ -611,9 +621,11 @@ class NetFs {
+       rate_bytes_ += data.size();
+     }
+     for (uint64_t i = 0; i < count; ++i) {
+-      in_flight_bytes_ -= std::min(in_flight_bytes_, config_.block);
+       auto found = blocks_.find(Key{uid, first + i});
+       if (found == blocks_.end() || found->second.state != BlockState::kPending) continue;
++      // Fix 254b: a block leaves the bytes in flight once, when it stops waiting (here, or when
++      // it was asked for again); a late answer to an earlier request counts nothing twice.
++      in_flight_bytes_ -= std::min(in_flight_bytes_, config_.block);
+       Block& b = found->second;
+       if (status != TXSM_OK) {
+         b.state = BlockState::kFailed;
+@@ -715,6 +727,21 @@ class NetFs {
+       for (;;) {
+         ready = true;
+         failed = false;
++        {
++          // Fix 254b: a block asked for long ago and still not answered is asked for again (its
++          // answer may never come: a helper that dropped a stuck session, a lost connection).
++          const auto now = Clock::now();
++          for (uint64_t i = first; i <= last; ++i) {
++            Block& b = blocks_[Key{file->uid_, i}];
++            if (b.state == BlockState::kPending && b.asked != Clock::time_point{} &&
++                now - b.asked >= config_.ask_again_after) {
++              b.state = BlockState::kFailed;
++              b.status = TXSM_ETIMEDOUT;
++              in_flight_bytes_ -= std::min(in_flight_bytes_, config_.block);
++              ++stats_.asked_again;
++            }
++          }
++        }
+         for (uint64_t i = first; i <= last && ready; ++i) {
+           const Block& b = blocks_[Key{file->uid_, i}];
+           if (b.state == BlockState::kPending) ready = false;
+@@ -739,13 +766,41 @@ class NetFs {
+       }
+       if (ready && !failed) break;
+       for (uint64_t i = first; i <= last; ++i) --blocks_[Key{file->uid_, i}].pins;
+-      if (!ready || retries >= 2 || Clock::now() >= deadline) {
++      if (!ready || retries >= config_.max_retries || Clock::now() >= deadline) {
+         if (waited) --waiters_;
+         ++stats_.failures;
+-        errno = ready ? EIO : ETIMEDOUT;
+-        const std::string reason = ready ? txsm_status_text(fail_status) : "timed out";
++        const bool timed_out = !ready || fail_status == TXSM_ETIMEDOUT;  // fix 254b: asked again, no answer
++        errno = timed_out ? ETIMEDOUT : EIO;
++        std::string reason = ready ? txsm_status_text(fail_status) : "timed out";
++        // Fix 254b: what it was still waiting for, so a stuck read says where it stuck.
++        {
++          int waiting = 0;
++          double oldest = 0;
++          const auto now = Clock::now();
++          for (uint64_t i = first; i <= last; ++i) {
++            const Block& b = blocks_[Key{file->uid_, i}];
++            if (b.state != BlockState::kPending && !(b.state == BlockState::kFailed && b.status == TXSM_ETIMEDOUT)) continue;
++            ++waiting;
++            if (b.asked != Clock::time_point{}) oldest = std::max(oldest, std::chrono::duration<double>(now - b.asked).count());
++          }
++          char detail[200];
++          std::snprintf(detail, sizeof(detail),
++                        " (offset %llu, %zu bytes; %d of %llu blocks still waiting, oldest asked %.1f s ago; %d tries; "
++                        "%zu KiB in flight; helper connection %llu)",
++                        static_cast<unsigned long long>(offset), length, waiting,
++                        static_cast<unsigned long long>(last - first + 1), oldest, retries + 1, in_flight_bytes_ / 1024,
++                        static_cast<unsigned long long>(link_->Generation()));
++          reason += detail;
++        }
++        std::string report;
++        if (Clock::now() - report_at_ >= config_.report_every) {  // the 30 s line also when reads fail
++          report = FormatReport(stats_, std::chrono::duration<double>(Clock::now() - report_at_).count());
++          stats_ = {};
++          report_at_ = Clock::now();
++        }
+         lock.unlock();
+         Log("Network share: reading " + file->path_ + " failed: " + reason);
++        if (!report.empty()) Log(report);
+         return false;
+       }
+       // A lost handle or connection: open it again and ask once more.
+diff --git a/include/xbox360ps5/net_fs_link.hpp b/include/xbox360ps5/net_fs_link.hpp
+index 30b69a2..5ed4329 100644
+--- a/include/xbox360ps5/net_fs_link.hpp
++++ b/include/xbox360ps5/net_fs_link.hpp
+@@ -51,6 +51,9 @@ struct HelperOptions {
+   std::chrono::milliseconds start_wait{4000};   // for the port after streaming the ELF
+   std::chrono::milliseconds call_timeout{15000};
+   std::chrono::milliseconds mount_timeout{30000};
++  // Fix 254b: requests waiting and no word from the helper for this long: the connection is
++  // dropped and made again (the helper itself drops a stuck share session after 8 s).
++  std::chrono::milliseconds stall_drop{45000};
+   std::function<void(const std::string&)> log;
+ };
+ 
+@@ -129,7 +132,9 @@ inline int ConnectLoopback(int port, int timeout_ms) {
+ 
+ class HelperLink : public Link {
+  public:
+-  explicit HelperLink(HelperOptions options) : options_(std::move(options)) {}
++  explicit HelperLink(HelperOptions options) : options_(std::move(options)) {
++    watchdog_ = std::thread([this] { WatchdogLoop(); });  // fix 254b
++  }
+   ~HelperLink() override {
+     std::thread reader;
+     {
+@@ -138,6 +143,12 @@ class HelperLink : public Link {
+       CloseSocket();
+       reader = std::move(reader_);
+     }
++    {
++      std::lock_guard<std::mutex> lock(watchdog_mutex_);
++      watchdog_stop_ = true;
++    }
++    watchdog_cv_.notify_all();
++    if (watchdog_.joinable()) watchdog_.join();
+     if (reader.joinable()) reader.join();
+   }
+ 
+@@ -337,7 +348,7 @@ class HelperLink : public Link {
+     }
+     if (handler) {
+       std::lock_guard<std::mutex> lock(pending_mutex_);
+-      pending_[id] = std::move(handler);
++      pending_[id] = Pending{std::move(handler), type, std::chrono::steady_clock::now()};
+     }
+     uint8_t header[TXSM_HEADER_SIZE];
+     txsm_header_write(header, type, id, uint32_t(size));
+@@ -457,6 +468,7 @@ class HelperLink : public Link {
+         last_failure_ = {};
+         ++generation_;
+         Log("Network share: helper connected (" + build + ")");
++        last_frame_ms_ = NowMs();  // fix 254b
+         reader_ = std::thread([this, fd] { ReaderLoop(fd); });
+         return;
+       }
+@@ -498,6 +510,7 @@ class HelperLink : public Link {
+       if (!link_detail::RecvAll(fd, raw, sizeof(raw)) || !txsm_header_read(raw, &h)) break;
+       body.resize(h.length);
+       if (h.length && !link_detail::RecvAll(fd, body.data(), body.size())) break;
++      last_frame_ms_ = NowMs();  // fix 254b: the helper answered
+       if (h.type == TXSM_LOG) {
+         HandleLog(body);
+         continue;
+@@ -508,7 +521,7 @@ class HelperLink : public Link {
+         std::lock_guard<std::mutex> lock(pending_mutex_);
+         auto found = pending_.find(h.id);
+         if (found == pending_.end()) continue;  // timed out and forgotten
+-        handler = std::move(found->second);
++        handler = std::move(found->second.handler);
+         pending_.erase(found);
+       }
+       txsm_cursor a = txsm_cursor_make(body.data(), body.size());
+@@ -526,12 +539,12 @@ class HelperLink : public Link {
+       }
+     }
+     ::close(fd);
+-    std::map<uint32_t, Handler> lost;
++    std::map<uint32_t, Pending> lost;
+     {
+       std::lock_guard<std::mutex> lock(pending_mutex_);
+       lost.swap(pending_);
+     }
+-    for (auto& entry : lost) entry.second(TXSM_EIO, nullptr, 0);
++    for (auto& entry : lost) entry.second.handler(TXSM_EIO, nullptr, 0);
+   }
+ 
+   HelperOptions options_;
+@@ -545,7 +558,76 @@ class HelperLink : public Link {
+   std::atomic<uint64_t> generation_{0};
+   std::mutex send_mutex_;
+   std::mutex pending_mutex_;
+-  std::map<uint32_t, Handler> pending_;
++  struct Pending {
++    Handler handler;
++    uint16_t type = 0;
++    std::chrono::steady_clock::time_point sent;
++  };
++  std::map<uint32_t, Pending> pending_;
++  // Fix 254b: the watchdog of a helper that stopped answering.
++  std::atomic<int64_t> last_frame_ms_{0};
++  std::thread watchdog_;
++  std::mutex watchdog_mutex_;
++  std::condition_variable watchdog_cv_;
++  bool watchdog_stop_ = false;
++
++  static int64_t NowMs() {
++    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
++        .count();
++  }
++  static const char* TypeName(uint16_t type) {
++    switch (type) {
++      case TXSM_MOUNT: return "MOUNT";
++      case TXSM_STAT: return "STAT";
++      case TXSM_LIST: return "LIST";
++      case TXSM_OPEN: return "OPEN";
++      case TXSM_READ: return "READ";
++      case TXSM_CLOSE: return "CLOSE";
++      default: return "request";
++    }
++  }
++  // Every second: with requests waiting and nothing heard from the helper for 10 s, one line every
++  // 10 s says what waits; after stall_drop (45 s) the connection is dropped, so every waiting
++  // request fails at once (NetFs asks again) and the next one connects again.
++  void WatchdogLoop() {
++    int64_t logged_at = 0;
++    std::unique_lock<std::mutex> lock(watchdog_mutex_);
++    while (!watchdog_cv_.wait_for(lock, std::chrono::seconds(1), [this] { return watchdog_stop_; })) {
++      size_t waiting = 0;
++      int64_t oldest_ms = 0;
++      uint16_t oldest_type = 0;
++      const int64_t now = NowMs();
++      {
++        std::lock_guard<std::mutex> pending_lock(pending_mutex_);
++        waiting = pending_.size();
++        for (const auto& entry : pending_) {
++          const int64_t sent = std::chrono::duration_cast<std::chrono::milliseconds>(entry.second.sent.time_since_epoch()).count();
++          if (!oldest_ms || sent < oldest_ms) {
++            oldest_ms = sent;
++            oldest_type = entry.second.type;
++          }
++        }
++      }
++      if (!waiting) {
++        logged_at = 0;
++        continue;
++      }
++      const int64_t quiet_ms = std::min(now - last_frame_ms_.load(), now - oldest_ms);
++      if (quiet_ms >= 10000 && now - logged_at >= 10000) {
++        logged_at = now;
++        Log("Network share: the helper has not answered for " + std::to_string(quiet_ms / 1000) + " s (" +
++            std::to_string(waiting) + " requests waiting, the oldest a " + TypeName(oldest_type) + " sent " +
++            std::to_string((now - oldest_ms) / 1000) + " s ago)");
++      }
++      if (quiet_ms >= options_.stall_drop.count()) {
++        Log("Network share: dropping the connection to the helper (no answer for " + std::to_string(quiet_ms / 1000) +
++            " s); the next request connects again");
++        std::lock_guard<std::mutex> connect_lock(connect_mutex_);
++        CloseSocket();
++        last_frame_ms_ = now;  // one drop per stall
++      }
++    }
++  }
+ };
+ 
+ }  // namespace xbox360ps5::net_fs
