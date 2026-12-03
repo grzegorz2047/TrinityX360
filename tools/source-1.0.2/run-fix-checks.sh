@@ -275,6 +275,7 @@ checks=(
   check-gpu-upstream-small.cpp     # fix 224
   check-memexport-batch.cpp        # fix 235
   check-memexport-kick-idle.cpp    # fix 243
+  check-fence-wait.cpp             # fix 244
   check-vulkan-tess-control-points.cpp # fix 224b
   check-kernel-upstream-small.cpp  # fix 225
   check-xam-net-upstream-small.cpp # fix 226
@@ -560,6 +561,7 @@ declare -A fix_of=(
   [check-power-guard.cpp]=242
   [check-memexport-batch.cpp]=235
   [check-memexport-kick-idle.cpp]=243
+  [check-fence-wait.cpp]=244
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
 # line in build/fix-checks/<check>.includes for compile-one.sh.
