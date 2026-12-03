@@ -11,6 +11,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <mutex>
@@ -90,6 +91,7 @@ int main(int argc, char** argv) {
     std::printf("  log: %s\n", line.c_str());
   };
 
+  ::setenv("TXSM_STALL_SECONDS", "3", 1);  // fix 254b: the helper's stall time, short for this check
   pid_t pid = StartHelper(helper);
   CHECK(pid > 0);
 
@@ -101,7 +103,7 @@ int main(int argc, char** argv) {
   options.mount_timeout = std::chrono::milliseconds(15000);
   auto link = std::make_shared<net_fs::HelperLink>(options);
   net_fs::Config config;
-  config.read_timeout = std::chrono::milliseconds(8000);
+  config.read_timeout = std::chrono::milliseconds(20000);
   net_fs::NetFs fs(link, config);
   fs.SetLog(sink);
 
@@ -218,6 +220,46 @@ int main(int argc, char** argv) {
     size_t got = 0;
     CHECK(data->Read(0, all.data(), all.size(), &got) && got == want.size() && all == want);
   }
+
+  // Fix 254b (console test of 1.0.9-work-fix250: a Windows server stopped answering with the TCP
+  // connection up, and every read timed out from then on): the server is frozen (SIGSTOP) during a
+  // read of a file not read before. The helper drops the stuck session after its stall time (3 s
+  // here), the read is asked again, the helper connects again once the server is back (6 s), and
+  // the read completes with the right bytes.
+#ifdef XBOX360PS5_NETFS_ASK_AGAIN
+  if (std::system("sudo -n true 2>/dev/null") == 0) {
+    auto stall = fs.Open("/smb/nas/stall.bin");
+    CHECK(stall != nullptr);
+    if (stall) {
+      const auto want = Slurp(root + "/stall.bin");
+      std::vector<uint8_t> part(256 * 1024);
+      size_t got = 0;
+      CHECK(std::system("sudo pkill -STOP -x smbd") == 0);
+      std::thread thaw([] {
+        std::this_thread::sleep_for(std::chrono::seconds(6));
+        (void)!std::system("sudo pkill -CONT -x smbd");
+      });
+      const auto started = std::chrono::steady_clock::now();
+      const bool ok = stall->Read(4ull << 20, part.data(), part.size(), &got) && got == part.size() &&
+                      std::memcmp(part.data(), want.data() + (4ull << 20), part.size()) == 0;
+      const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+      thaw.join();
+      std::printf("  frozen server: read %s after %.1f s\n", ok ? "complete" : "FAILED", seconds);
+      CHECK(ok);
+      CHECK(seconds >= 5.0 && seconds < 19.0);
+      std::lock_guard<std::mutex> lock(log_mutex);
+      bool reset = false, waiting = false;
+      for (const auto& line : log) {
+        reset = reset || line.find("connecting again") != std::string::npos;
+        waiting = waiting || line.find("reads out, ") != std::string::npos;
+      }
+      CHECK(reset);    // the helper said why it dropped the session
+      CHECK(waiting);  // and what it was waiting for
+    }
+  } else {
+    std::printf("  frozen server: skipped (no sudo)\n");
+  }
+#endif
 
   // Nothing logged holds the password.
   {

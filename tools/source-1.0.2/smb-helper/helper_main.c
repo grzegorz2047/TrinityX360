@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -46,10 +47,18 @@
 
 #define MAX_SHARES 16
 #define MAX_HANDLES 512
-#define MAX_CHUNKS_IN_FLIGHT 16
+/* Fix 254b: reads go out as chunks of at most 256 KiB (4 SMB2 credits each), at most 8 per share at
+ * once. With 16 chunks of 1 MiB (256 credits) a Windows server stopped answering on the console
+ * (1.0.9-work-fix250): libsmb2 waits for credits the server only grants in answers. */
+#define CHUNK_BYTES (256u * 1024u)
+#define MAX_CHUNKS_IN_FLIGHT 8
+/* No answer from the server for this long while reads are out: the session is dropped and made
+ * again (the files re-opened by path); TXSM_STALL_SECONDS overrides it for the host check. */
+#define STALL_SECONDS 8
+#define STATUS_EVERY_SECONDS 10
 #define IDLE_EXIT_SECONDS 60
 #define CONNECT_RETRY_SECONDS 3
-#define COMMAND_TIMEOUT_SECONDS 20
+#define COMMAND_TIMEOUT_SECONDS 10 /* under the eboot's 20 s per read, so a retry still fits */
 
 struct job;
 
@@ -65,8 +74,12 @@ struct share {
   int32_t failed_status;
   char message[256];
   uint32_t max_read;
+  uint32_t chunk;            /* bytes per read chunk: min(max_read, CHUNK_BYTES) (fix 254b) */
   long long next_address_ms; /* when to try the next address of the server's name (0: not now) */
   int chunks_in_flight;
+  time_t last_answer;        /* the server's last answer to a read, or when reads started (fix 254b) */
+  time_t last_status;        /* the last "waiting" status line (fix 254b) */
+  unsigned stalls;           /* sessions dropped for a server that stopped answering (fix 254b) */
   struct job *waiting;      /* jobs that need the share up */
   struct job *chunk_queue;  /* read jobs with chunks not sent yet */
 };
@@ -105,7 +118,11 @@ struct chunk_ref {
   struct job *job;
   uint32_t index;
   int share;
+  uint32_t at;   /* offset in the job's buffer of this request (fix 254b: a chunk may take several) */
+  uint32_t want; /* bytes asked for */
 };
+
+static int stall_seconds = STALL_SECONDS;
 
 static struct share shares[MAX_SHARES];
 static struct handle handles[MAX_HANDLES];
@@ -295,6 +312,43 @@ static void share_down(int s, int32_t status, const char *why) {
   fail_list(&sh->waiting, status);
 }
 
+/* Fix 254b: the server stopped answering reads while the connection stays up (seen with a Windows
+ * server on the console). The session is dropped without counting as a failed connection, so the
+ * eboot's retry connects again at once and the files are re-opened by path. */
+static void share_reset(int s, const char *why) {
+  ++shares[s].stalls;
+  share_down(s, TXSM_EIO, why);
+  shares[s].failed_at = 0;
+  shares[s].failed_status = TXSM_OK;
+}
+
+static int queued_jobs(const struct job *list) {
+  int n = 0;
+  for (; list; list = list->next) ++n;
+  return n;
+}
+
+/* Fix 254b: what a share with reads out is waiting for, and its stall check. */
+static void watch_share(int s) {
+  struct share *sh = &shares[s];
+  const time_t now = time(NULL);
+  long quiet;
+  if (sh->state != 2 || !sh->ctx || sh->chunks_in_flight <= 0) return;
+  quiet = (long)(now - sh->last_answer);
+  if (quiet >= 3 && now - sh->last_status >= STATUS_EVERY_SECONDS) {
+    sh->last_status = now;
+    say("share %s on %s waiting: %d reads out, %d reads queued, no answer for %ld s (socket events %d, stalls so far %u)",
+        sh->name, sh->server, sh->chunks_in_flight, queued_jobs(sh->chunk_queue), quiet,
+        smb2_which_events(sh->ctx), sh->stalls);
+  }
+  if (quiet >= stall_seconds) {
+    char why[200];
+    snprintf(why, sizeof(why), "no answer to %d reads for %ld s with the connection up; connecting again",
+             sh->chunks_in_flight, quiet);
+    share_reset(s, why);
+  }
+}
+
 static void connected_cb(struct smb2_context *ctx, int status, void *data, void *cb_data) {
   int s = (int)(intptr_t)cb_data;
   struct share *sh = &shares[s];
@@ -315,7 +369,10 @@ static void connected_cb(struct smb2_context *ctx, int status, void *data, void 
   sh->max_read = smb2_get_max_read_size(ctx);
   if (sh->max_read == 0 || sh->max_read > TXSM_MAX_READ) sh->max_read = TXSM_MAX_READ;
   if (sh->max_read < 65536) sh->max_read = 65536;
-  say("share %s on %s connected (reads of up to %u KiB)", sh->name, sh->server, sh->max_read / 1024);
+  sh->chunk = sh->max_read < CHUNK_BYTES ? sh->max_read : CHUNK_BYTES;
+  sh->last_answer = time(NULL);
+  say("share %s on %s connected (server reads up to %u KiB; %u KiB chunks, %d at once)", sh->name, sh->server,
+      sh->max_read / 1024, sh->chunk / 1024, MAX_CHUNKS_IN_FLIGHT);
   list = sh->waiting;
   sh->waiting = NULL;
   while (list) {
@@ -521,12 +578,10 @@ static void pump_chunks(int s);
 static void finish_read(struct job *j) {
   uint32_t i, got = 0;
   int32_t status = j->status;
-  /* The bytes up to the first short chunk count (a short chunk is the end of the file). */
-  for (i = 0; i < j->chunks && status == TXSM_OK; ++i) {
-    uint32_t want = (i + 1 < j->chunks) ? shares[j->share].max_read : j->length - i * shares[j->share].max_read;
-    got += j->chunk_got[i];
-    if (j->chunk_got[i] < want) break;
-  }
+  /* start_read cut the length to the file's end, and chunk_cb completes every short read, so
+   * a finished job has all its bytes; anything else is an error, never a quiet short answer. */
+  for (i = 0; i < j->chunks; ++i) got += j->chunk_got[i];
+  if (status == TXSM_OK && got != j->length) status = TXSM_EIO;
   if (status != TXSM_OK) {
     fail_job(j, status);
     return;
@@ -544,24 +599,59 @@ static void finish_read(struct job *j) {
   free_job(j);
 }
 
+static int send_chunk(int s, struct job *j, uint32_t index, uint32_t at, uint32_t want);
+
 static void chunk_cb(struct smb2_context *ctx, int status, void *data, void *cb_data) {
   struct chunk_ref *ref = cb_data;
   struct job *j = ref->job;
   const int s = ref->share;
-  const uint32_t index = ref->index;
+  const uint32_t index = ref->index, at = ref->at, want = ref->want;
   (void)ctx;
   (void)data; /* struct smb2_read_cb_data: the arguments of smb2_pread_async */
   free(ref);
   if (shares[s].chunks_in_flight > 0) --shares[s].chunks_in_flight;
+  if (status >= 0) shares[s].last_answer = time(NULL);
   if (status < 0) {
     if (j->status == TXSM_OK) j->status = map_errno(status, 0);
+  } else if (status == 0 && want > 0) {
+    if (j->status == TXSM_OK) j->status = TXSM_EIO; /* nothing read inside the file */
   } else {
-    j->chunk_got[index] = (uint32_t)status; /* the count read */
+    j->chunk_got[index] += (uint32_t)status; /* the count read */
+    /* Fix 254b: libsmb2 reads less than asked when the server granted few credits. That is not
+     * the end of the file (start_read cut the job to it): ask for the rest of this chunk. */
+    if ((uint32_t)status < want && j->status == TXSM_OK && shares[s].state == 2 &&
+        send_chunk(s, j, index, at + (uint32_t)status, want - (uint32_t)status) == 0)
+      return;
+    if ((uint32_t)status < want && j->status == TXSM_OK) j->status = TXSM_EIO;
   }
   ++j->chunks_done;
   /* Finished when every chunk went out and came back; a job still queued has more to send. */
   if (j->chunks_sent == j->chunks && j->chunks_done == j->chunks) finish_read(j);
   if (shares[s].used && shares[s].state == 2) pump_chunks(s);
+}
+
+/* One read request of a chunk (or of the rest of one). 0 when it went out, -1 when not (the
+ * handle is gone or libsmb2 refused it). */
+static int send_chunk(int s, struct job *j, uint32_t index, uint32_t at, uint32_t want) {
+  struct share *sh = &shares[s];
+  int h = find_handle(j->handle);
+  struct chunk_ref *ref;
+  if (h < 0 || !handles[h].fh || !sh->ctx) return -1;
+  ref = malloc(sizeof(*ref));
+  if (!ref) return -1;
+  ref->job = j;
+  ref->index = index;
+  ref->share = s;
+  ref->at = at;
+  ref->want = want;
+  if (smb2_pread_async(sh->ctx, handles[h].fh, j->buffer + at, want, j->offset + at, chunk_cb, ref) < 0) {
+    free(ref);
+    return -1;
+  }
+  /* The stall clock starts when reads go out after a quiet time. */
+  if (sh->chunks_in_flight == 0) sh->last_answer = time(NULL);
+  ++sh->chunks_in_flight;
+  return 0;
 }
 
 static void pump_chunks(int s) {
@@ -570,31 +660,17 @@ static void pump_chunks(int s) {
     struct job *j = sh->chunk_queue;
     int h = find_handle(j->handle);
     uint32_t index = j->chunks_sent;
-    uint32_t at = index * sh->max_read;
-    uint32_t n = j->length - at < sh->max_read ? j->length - at : sh->max_read;
-    struct chunk_ref *ref;
-    if (h < 0 || !handles[h].fh) {
-      /* The handle went away (closed, or its session broke) between queueing and sending. */
+    uint32_t at = index * sh->chunk;
+    uint32_t n = j->length - at < sh->chunk ? j->length - at : sh->chunk;
+    if (h < 0 || !handles[h].fh || send_chunk(s, j, index, at, n) != 0) {
+      /* The handle went away (closed, or its session broke) between queueing and sending, or
+       * libsmb2 refused the request. */
       sh->chunk_queue = j->next;
       j->status = h < 0 ? TXSM_EBADHANDLE : TXSM_EIO;
       j->chunks = j->chunks_sent;
       if (j->chunks_done >= j->chunks) finish_read(j);
       continue;
     }
-    ref = malloc(sizeof(*ref));
-    if (!ref) break;
-    ref->job = j;
-    ref->index = index;
-    ref->share = s;
-    if (smb2_pread_async(sh->ctx, handles[h].fh, j->buffer + at, n, j->offset + at, chunk_cb, ref) < 0) {
-      free(ref);
-      sh->chunk_queue = j->next;
-      j->status = TXSM_EIO;
-      j->chunks = j->chunks_sent;
-      if (j->chunks_done >= j->chunks) finish_read(j);
-      continue;
-    }
-    ++sh->chunks_in_flight;
     if (++j->chunks_sent == j->chunks) sh->chunk_queue = j->next;
   }
 }
@@ -627,7 +703,7 @@ static void start_read(struct job *j) {
     return;
   }
   if (j->offset + j->length > handles[h].size) j->length = (uint32_t)(handles[h].size - j->offset);
-  j->chunks = (j->length + sh->max_read - 1) / sh->max_read;
+  j->chunks = (j->length + sh->chunk - 1) / sh->chunk;
   j->buffer = malloc(j->length);
   j->chunk_got = calloc(j->chunks, sizeof(uint32_t));
   if (!j->buffer || !j->chunk_got) {
@@ -936,6 +1012,14 @@ static void accept_client(void) {
   client_fd = fd;
   ++client_id;
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+  {
+    /* Fix 254b: an answer the eboot does not take within 15 s drops that client instead of
+     * blocking this loop (and every share's reads) for good. */
+    struct timeval tv;
+    tv.tv_sec = 15;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+  }
 #ifdef SO_NOSIGPIPE
   setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
@@ -1001,6 +1085,10 @@ static int open_listener(void) {
 
 int main(void) {
   signal(SIGPIPE, SIG_IGN);
+  if (getenv("TXSM_STALL_SECONDS")) {
+    const int seconds = atoi(getenv("TXSM_STALL_SECONDS"));
+    if (seconds >= 1 && seconds <= 600) stall_seconds = seconds;
+  }
   listen_fd = open_listener();
   if (listen_fd < 0) {
     fprintf(stderr, "smb-helper: port %d is taken (another helper runs); exiting\n", TXSM_PORT);
@@ -1068,8 +1156,11 @@ int main(void) {
         }
       }
       /* With no events: only the command timeouts (smb2_set_timeout) are looked at. */
-      if (shares[i].ctx && shares[i].state > 0 && smb2_service(shares[i].ctx, 0) < 0)
+      if (shares[i].ctx && shares[i].state > 0 && smb2_service(shares[i].ctx, 0) < 0) {
         share_down(i, TXSM_EIO, smb2_get_error(shares[i].ctx));
+        continue;
+      }
+      watch_share(i);  /* fix 254b */
     }
     if (client_fd < 0 && time(NULL) - idle_since >= IDLE_EXIT_SECONDS) break;
   }

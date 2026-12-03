@@ -55,6 +55,7 @@ class FakeLink : public net_fs::Link {
   std::atomic<int> fail_next_reads{0};   // the next N reads fail with TXSM_EIO
   std::atomic<bool> silent{false};       // reads never answered
   std::atomic<bool> refuse_mount{false};
+  std::atomic<int> lose_next_reads{0};   // the next N reads are never answered (fix 254b)
   std::map<uint64_t, int> reads_per_offset;
   std::mutex offsets_mutex;
 
@@ -162,6 +163,13 @@ class FakeLink : public net_fs::Link {
       }
       Job job = std::move(const_cast<Job&>(queue_.top()));
       queue_.pop();
+      // An answer that never comes (a helper that dropped a stuck session, a lost connection).
+      if (lose_next_reads > 0) {
+        --lose_next_reads;
+        --in_flight;
+        lost_.push_back(std::move(job));  // answered only at teardown
+        continue;
+      }
       auto found = handles_.find(job.handle);
       int32_t status = TXSM_OK;
       std::vector<uint8_t> data;
@@ -190,10 +198,17 @@ class FakeLink : public net_fs::Link {
       job.done(TXSM_EIO, {});
       lock.lock();
     }
+    for (auto& job : lost_) {  // the lost answers, finally
+      lock.unlock();
+      job.done(TXSM_EIO, {});
+      lock.lock();
+    }
+    lost_.clear();
   }
   std::mutex mutex_;
   std::condition_variable cv_;
   std::priority_queue<Job, std::vector<Job>, std::greater<Job>> queue_;
+  std::vector<Job> lost_;
   std::map<uint32_t, std::string> handles_;
   uint32_t last_handle_ = 0;
   uint64_t order_ = 0;
@@ -384,8 +399,8 @@ static void FailedReadIsRetried() {
   CHECK(file->Read(0, buffer.data(), buffer.size(), &got) && got == buffer.size());
   CHECK(Verify("a.iso", 0, buffer, got));
   CHECK(rig.fs->PeekStats().retries >= 1);
-  // Three failures in a row: the read fails with EIO and says so.
-  rig.link->fail_next_reads = 3;
+  // More failures in a row than retries (fix 254b: 4): the read fails with EIO and says so.
+  rig.link->fail_next_reads = 5;
   errno = 0;
   CHECK(!file->Read(3ull << 20, buffer.data(), buffer.size(), &got));
   CHECK(errno == EIO);
@@ -492,6 +507,51 @@ static void ReportLine() {
   CHECK(line.find("at 24.9 MiB/s") != std::string::npos);
 }
 
+// Fix 254b (console test of 1.0.9-work-fix250): an answer that never comes no longer holds the
+// block (and every later read of it) until the read's time runs out: it is asked for again, and the
+// bytes in flight come back to zero, so read-ahead goes on.
+#ifdef XBOX360PS5_NETFS_ASK_AGAIN
+static void LostAnswerIsAskedAgain() {
+  net_fs::Config config;
+  config.ask_again_after = std::chrono::milliseconds(300);
+  config.read_timeout = std::chrono::milliseconds(5000);
+  Rig rig(config);
+  rig.link->files["gta.iso"] = {64ull << 20, 4};
+  auto file = rig.fs->Open("/smb/nas/gta.iso");
+  CHECK(file != nullptr);
+  if (!file) return;
+  rig.link->lose_next_reads = 1;
+  std::vector<uint8_t> buffer(16384);
+  size_t got = 0;
+  const auto started = Clock::now();
+  CHECK(file->Read(5ull << 20, buffer.data(), buffer.size(), &got) && got == buffer.size());
+  CHECK(Verify("gta.iso", 5ull << 20, buffer, got));
+  const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
+  CHECK(took >= 250 && took < 3000);
+  CHECK(rig.fs->PeekStats().asked_again >= 1);
+  // Sequential reading goes on, read-ahead included (the lost request's bytes left the count).
+  bool all_ok = true;
+  for (uint64_t offset = 6ull << 20; offset < (20ull << 20); offset += buffer.size())
+    all_ok = all_ok && file->Read(offset, buffer.data(), buffer.size(), &got) && Verify("gta.iso", offset, buffer, got);
+  CHECK(all_ok);
+  for (int i = 0; i < 100 && rig.fs->InFlightBytes(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  CHECK(rig.fs->InFlightBytes() == 0);
+  // A failure says where it stuck.
+  net_fs::Config quick;
+  quick.ask_again_after = std::chrono::milliseconds(200);
+  quick.read_timeout = std::chrono::milliseconds(700);
+  Rig stuck(quick);
+  stuck.link->files["x.iso"] = {8ull << 20, 1};
+  auto x = stuck.fs->Open("/smb/nas/x.iso");
+  CHECK(x != nullptr);
+  if (!x) return;
+  stuck.link->lose_next_reads = 100;
+  CHECK(!x->Read(0, buffer.data(), buffer.size(), &got) && errno == ETIMEDOUT);
+  CHECK(stuck.Logged("failed: timed out (offset 0, 16384 bytes; 1 of 1 blocks still waiting"));
+  stuck.link->lose_next_reads = 0;
+}
+#endif
+
 static void LateAnswersAfterTeardown() {
   auto link = std::make_shared<FakeLink>();
   link->latency = std::chrono::milliseconds(50);
@@ -522,6 +582,12 @@ int main() {
   MetadataIsCached();
   RefusedMountIsRemembered();
   ReportLine();
+#ifdef XBOX360PS5_NETFS_ASK_AGAIN
+  LostAnswerIsAskedAgain();
+#else
+  std::printf("  skip the lost-answer case (fix 254b left out of this build)
+");
+#endif
   LateAnswersAfterTeardown();
   if (failures) {
     std::printf("check-net-read-ahead: %d failure(s)\n", failures);

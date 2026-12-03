@@ -446,6 +446,7 @@ also listed here.
 | 251 (no patch) | the network-share helper `smb-helper.elf` (`tools/source-1.0.2/smb-helper`): our MIT main over libsmb2 (LGPL-2.1-or-later), a separate program never linked into `eboot.bin`, with its licences and notice; built in CI and staged at `/app0`. |
 | 252 (`252-smb-library`) | the library scans `/smb` roots; Settings > Game folders tests and forgets shares; the settings page's Network tab adds, changes, removes and tests them (passwords never sent back). |
 | 254 (`254-smb-copies-last`) | the same game on a local drive and on a network share: the local copy is the tile (a share ranks last), and the place shown is "Network share: <name>" instead of "Internal storage". |
+| 254b (`254b-smb-stall-recovery`) | a share that stops answering mid-game (seen with Windows over Wi-Fi) no longer stalls every read for good: unanswered blocks are asked for again, the helper drops and remakes a stuck session (smaller reads, fewer at once), and the log says what it waits for. |
 
 ## Comparison with the official executable
 

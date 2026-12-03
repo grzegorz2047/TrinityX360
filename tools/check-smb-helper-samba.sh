@@ -32,6 +32,7 @@ cleanup() {
   # smbd runs in a session of its own (setsid below): stopping it, or smbd stopping its process
   # group, never reaches this script or run-fix-checks.sh (it once ended the CI step with 143).
   # It is stopped by its pid file, never by pkill -f (which also matches the sudo running it).
+  sudo pkill -CONT -x smbd 2>/dev/null || true  # fix 254b's check freezes it for a while
   for pidfile in "$work"/run/*.pid; do
     [[ -f $pidfile ]] && sudo kill "$(sudo cat "$pidfile")" 2>/dev/null || true
   done
@@ -63,6 +64,7 @@ open(os.path.join(root, 'game.iso'), 'wb').write(blob(b'iso', 64 << 20))
 open(os.path.join(root, 'God/4D5307E6/00007000/ABCDEF0123456789'), 'wb').write(b'LIVE' + blob(b'hdr', 0xB000 - 4))
 open(os.path.join(root, 'God/4D5307E6/00007000/ABCDEF0123456789.data/Data0000'), 'wb').write(blob(b'god', 3 << 20 | 12345))
 open(os.path.join(root, 'Xex Game/default.xex'), 'wb').write(b'XEX2' + blob(b'xex', 4092))
+open(os.path.join(root, 'stall.bin'), 'wb').write(blob(b'stall', 8 << 20))
 PY
 
 user=$(id -un)
