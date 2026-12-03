@@ -63,8 +63,8 @@ if [ "$mode" = ps5 ]; then
   cc="$sdk/bin/prospero-clang"
   test -x "$cc" || { echo "smb-helper: FAIL no prospero-clang in $sdk" >&2; exit 1; }
   config="$here/config-ps5"
-  # The console's libc: libsmb2's own readv/writev/getlogin_r stand-ins (as its CafeOS/Switch builds).
-  defines+=(-DNEED_READV -DNEED_WRITEV -DNEED_GETLOGIN_R)
+  # The console's libc is FreeBSD's: it has readv, writev and getlogin_r, so libsmb2's NEED_*
+  # stand-ins stay off (compat.c only has the headers for them on the platforms that need them).
   cflags=(-O2 -Wall -Wno-unused-parameter)
 else
   cc=${CC:-cc}
