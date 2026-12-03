@@ -93,6 +93,7 @@ int main(int argc, char** argv) {
   };
 
   ::setenv("TXSM_STALL_SECONDS", "3", 1);  // fix 254b: the helper's stall time, short for this check
+  ::setenv("TXSM_CONNECT_SECONDS", "2", 1);  // fix 254f: the helper's connect time, short for this check
   pid_t pid = StartHelper(helper);
   CHECK(pid > 0);
 
@@ -123,8 +124,11 @@ int main(int argc, char** argv) {
   net_share::Share nobody = good;
   nobody.name = "nobody";
   nobody.server = "127.0.0.1:1";  // nothing listens there
+  net_share::Share silent = good;
+  silent.name = "silent";
+  silent.server = "192.0.2.1";  // TEST-NET-1: nothing answers, a connect just waits (fix 254f)
   CHECK(net_share::Validate(good).empty());
-  fs.SetShares({good, wrong, missing, nobody});
+  fs.SetShares({good, wrong, missing, nobody, silent});
   net_share::Secrets::Get().Set({good, wrong});
 
   std::string message;
@@ -138,6 +142,16 @@ int main(int argc, char** argv) {
   const int32_t nobody_status = fs.Connect("nobody", &message);
   std::printf("  no server: %s (%s)\n", txsm_status_text(nobody_status), message.c_str());
   CHECK(nobody_status == TXSM_EHOST);
+  {
+    // Fix 254f: a connect nobody answers (a Wi-Fi cut) is given up after TXSM_CONNECT_SECONDS (2 s
+    // here), not left to the system's SYN retries.
+    const auto started = std::chrono::steady_clock::now();
+    const int32_t silent_status = fs.Connect("silent", &message);
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    std::printf("  silent server: %s after %.1f s (%s)\n", txsm_status_text(silent_status), seconds, message.c_str());
+    CHECK(silent_status == TXSM_EHOST);
+    CHECK(seconds < 8.0);
+  }
 
   // Listing and stat.
   std::vector<net_fs::EntryInfo> entries;

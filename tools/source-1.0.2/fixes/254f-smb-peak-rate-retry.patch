@@ -1,0 +1,213 @@
+diff --git a/include/xbox360ps5/net_fs.hpp b/include/xbox360ps5/net_fs.hpp
+index 7942e29..54aa9f2 100644
+--- a/include/xbox360ps5/net_fs.hpp
++++ b/include/xbox360ps5/net_fs.hpp
+@@ -31,6 +31,7 @@
+ #include <algorithm>
+ #include <cerrno>
+ #include <chrono>
++#include <cmath>
+ #include <condition_variable>
+ #include <cstdint>
+ #include <cstdio>
+@@ -50,6 +51,7 @@
+ #define XBOX360PS5_NETFS_ASK_AGAIN 1  // fix 254b, for its host checks
+ #define XBOX360PS5_NETFS_DEMAND_PIN 1  // fix 254c, for its host check
+ #define XBOX360PS5_NETFS_READ_AHEAD_TUNED 1  // fix 254e, for its host checks
++#define XBOX360PS5_NETFS_PEAK_RATE 1  // fix 254f, for its host checks
+ 
+ namespace xbox360ps5::net_fs {
+ 
+@@ -87,7 +89,7 @@ struct Config {
+   // Fix 254e: a stream reads ahead as far as it has read (ramp x that), from min_window to the
+   // limit. Was: 1 MiB, doubled on every read, so three small reads of GTA IV fetched 3+ MiB ahead and
+   // about 2/3 of the network went to read-ahead the game never read (1.0.9-work-fix254c, Wi-Fi).
+-  size_t min_window = 256 * 1024;
++  size_t min_window = 512 * 1024;  // fix 254f: was 256 KiB in 254e
+   double ramp = 1.0;
+   size_t max_window = 16 * 1024 * 1024;
+   size_t max_request = TXSM_MAX_READ;
+@@ -103,6 +105,12 @@ struct Config {
+   std::chrono::milliseconds slow_notice{2000};
+   std::chrono::seconds report_every{30};
+   std::chrono::seconds mount_retry{5};
++  std::chrono::milliseconds mount_retry_transient{1000};  // fix 254f: after EHOST, EIO, ...
++  std::chrono::milliseconds retry_pause{250};             // fix 254f: between tries of a failing read
++  // Fix 254f: the read-ahead limits follow the highest recent rate, which loses this factor a
++  // second (about 2 minutes to halve). They followed the current rate, which with less read-ahead
++  // fell to what the game asked for: GTA IV's long reads then went at ~3.5 MiB/s on an ~11 MiB/s link.
++  double peak_rate_decay = 0.995;
+   // Fix 254b: a block asked for this long ago with no answer is asked for again (an answer that
+   // never comes no longer holds every later read of it until its time runs out).
+   std::chrono::milliseconds ask_again_after{9000};
+@@ -123,18 +131,19 @@ struct Stats {
+   uint64_t failures = 0;
+   uint64_t asked_again = 0;  // fix 254b: blocks asked for again after no answer
+   uint64_t streams = 0;      // fix 254e: sequential streams that read ahead (two reads or more)
++  uint64_t cold_waits = 0;   // fix 254f: waits of reads that had to ask for a block themselves
+ };
+ 
+ inline std::string FormatReport(const Stats& s, double seconds) {
+   constexpr double kMiB = 1024.0 * 1024.0;
+-  char line[440];
++  char line[512];
+   const double ready = s.guest_bytes ? 100.0 * double(s.ready_bytes) / double(s.guest_bytes) : 100.0;
+   const double avg_ms = s.waits ? double(s.wait_ns) / double(s.waits) / 1e6 : 0.0;
+   std::snprintf(line, sizeof(line),
+-                "Network share: read %.0f MiB (%.0f%% without waiting), guest waits %llu (avg %.1f ms, max %.0f ms), "
++                "Network share: read %.0f MiB (%.0f%% without waiting), guest waits %llu (avg %.1f ms, max %.0f ms; %llu asked for their own blocks), "
+                 "network %.0f MiB at %.1f MiB/s, read ahead but unused %.0f MiB, retries %llu, failures %llu, asked again %llu, streams %llu",
+                 double(s.guest_bytes) / kMiB, ready, static_cast<unsigned long long>(s.waits), avg_ms,
+-                double(s.wait_max_ns) / 1e6, double(s.net_bytes) / kMiB,
++                double(s.wait_max_ns) / 1e6, static_cast<unsigned long long>(s.cold_waits), double(s.net_bytes) / kMiB,
+                 seconds > 0 ? double(s.net_bytes) / kMiB / seconds : 0.0, double(s.unused_bytes) / kMiB,
+                 static_cast<unsigned long long>(s.retries), static_cast<unsigned long long>(s.failures),
+                 static_cast<unsigned long long>(s.asked_again), static_cast<unsigned long long>(s.streams));
+@@ -375,6 +384,10 @@ class NetFs {
+     std::lock_guard<std::mutex> lock(mutex_);
+     return rate_;
+   }
++  double PeakRateBytesPerSecond() const {  // fix 254f
++    std::lock_guard<std::mutex> lock(mutex_);
++    return peak_rate_;
++  }
+   // Milliseconds the oldest current guest wait has lasted (0 = none): the "waiting" notice.
+   int64_t WaitingMs() const {
+     std::lock_guard<std::mutex> lock(mutex_);
+@@ -440,7 +453,10 @@ class NetFs {
+     const uint64_t generation = link_->Generation();
+     if (slot.mounted && slot.mounted_generation == generation) return TXSM_OK;
+     const auto now = Clock::now();
+-    if (slot.failed_at != Clock::time_point{} && now - slot.failed_at < config_.mount_retry) return slot.failed_status;
++    // Fix 254f: a share that was unreachable (a Wi-Fi cut) is tried again after a second, not five.
++    const auto wait = TransientStatus(slot.failed_status) ? config_.mount_retry_transient
++                                                          : std::chrono::duration_cast<std::chrono::milliseconds>(config_.mount_retry);
++    if (slot.failed_at != Clock::time_point{} && now - slot.failed_at < wait) return slot.failed_status;
+     std::string message;
+     const int32_t status = link_->Mount(slot.id, slot.share, &message);
+     slot.message = message;
+@@ -516,15 +532,31 @@ class NetFs {
+     return true;
+   }
+ 
++  // Fix 254f: errors that pass once the share or the helper is back.
++  static bool TransientStatus(int32_t status) {
++    switch (status) {
++      case TXSM_EIO:
++      case TXSM_EHOST:
++      case TXSM_ENOTMOUNTED:
++      case TXSM_EBADHANDLE:
++      case TXSM_EBUSY:
++      case TXSM_ETIMEDOUT:
++      case TXSM_ENOHELPER:
++        return true;
++      default:
++        return false;
++    }
++  }
++
+   // mutex_ held. Window limit from the measured rate: about window_seconds of data.
+   size_t WindowLimitLocked() const {
+-    const double want = rate_ * config_.window_seconds;
++    const double want = peak_rate_ * config_.window_seconds;  // fix 254f: the link's, not today's demand
+     return std::clamp(size_t(want), config_.min_window, config_.max_window);
+   }
+ 
+   // mutex_ held. Fix 254e: how much read-ahead may be in flight (about ahead_in_flight_seconds of data).
+   size_t AheadInFlightLimitLocked() const {
+-    const double want = rate_ * config_.ahead_in_flight_seconds;
++    const double want = peak_rate_ * config_.ahead_in_flight_seconds;  // fix 254f
+     return std::clamp(size_t(want), std::min(config_.min_ahead_in_flight, config_.max_in_flight), config_.max_in_flight);
+   }
+ 
+@@ -732,6 +764,7 @@ class NetFs {
+     const auto started = Clock::now();
+     const auto deadline = started + config_.read_timeout;
+     bool waited = false, noticed = false;
++    bool cold = false;  // fix 254f: a block of this read was not there nor asked for yet
+     int retries = 0;
+     std::unique_lock<std::mutex> lock(mutex_);
+     const uint64_t window = StreamWindowLocked(*file, offset, length);
+@@ -741,6 +774,8 @@ class NetFs {
+         errno = EIO;
+         ++stats_.failures;
+         if (waited) --waiters_;
++        lock.unlock();
++        Log("Network share: reading " + file->path_ + " failed: the file changed on the share");  // fix 254f
+         return false;
+       }
+       if (!RefreshHandle(file, lock)) {
+@@ -748,6 +783,12 @@ class NetFs {
+           errno = file->changed_ ? EIO : ETIMEDOUT;
+           ++stats_.failures;
+           if (waited) --waiters_;
++          // Fix 254f: this failure said nothing (a GTA IV read during a Wi-Fi cut on the console).
++          const std::string why = file->changed_ ? "the file changed on the share"
++                                                 : "the share did not come back in time to open the file again";
++          lock.unlock();
++          Log("Network share: reading " + file->path_ + " failed: " + why + " (offset " + std::to_string(offset) +
++              ", " + std::to_string(length) + " bytes)");
+           return false;
+         }
+         if (!waited) {
+@@ -770,6 +811,7 @@ class NetFs {
+         pinned[size_t(i - first)] = 1;
+       }
+       PlanLocked(*file, first, last, false, &requests);
++      cold = cold || !requests.empty();  // fix 254f: this read asked for blocks itself
+       // The rest, made by the plan, pinned before anything else is planned: making room for
+       // read-ahead must never evict a block this read is about to copy.
+       for (uint64_t i = first; i <= last; ++i) {
+@@ -845,7 +887,12 @@ class NetFs {
+       }
+       if (ready && !failed) break;
+       for (uint64_t i = first; i <= last; ++i) --blocks_[Key{file->uid_, i}].pins;
+-      if (!ready || retries >= config_.max_retries || Clock::now() >= deadline) {
++      // Fix 254f: a share that went away for a while (a Wi-Fi cut) answers with errors until it is
++      // back; those reads are asked again until the read's time runs out, a pause apart, instead of
++      // failing after max_retries quick tries (a GTA IV read failed 4 s into a 10 s cut). Errors that
++      // will not pass (no such file, refused password, a bad request) still stop after max_retries.
++      const bool passing = TransientStatus(fail_status);
++      if (!ready || (!passing && retries >= config_.max_retries) || Clock::now() >= deadline) {
+         if (waited) --waiters_;
+         ++stats_.failures;
+         const bool timed_out = !ready || fail_status == TXSM_ETIMEDOUT;  // fix 254b: asked again, no answer
+@@ -886,6 +933,13 @@ class NetFs {
+       ++retries;
+       ++stats_.retries;
+       if (fail_status == TXSM_EBADHANDLE || fail_status == TXSM_EIO) file->generation_ = 0;
++      if (retries > 1) {  // fix 254f: the first retry at once, later ones a pause apart
++        if (!waited) {
++          waited = true;
++          if (!waiters_++) oldest_wait_ = started;
++        }
++        ready_cv_.wait_until(lock, std::min(deadline, Clock::now() + config_.retry_pause));
++      }
+     }
+     // Copy out.
+     auto* dst = static_cast<uint8_t*>(out);
+@@ -910,6 +964,7 @@ class NetFs {
+       --waiters_;
+       const uint64_t ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(finished - started).count());
+       ++stats_.waits;
++      if (cold) ++stats_.cold_waits;  // fix 254f
+       stats_.wait_ns += ns;
+       stats_.wait_max_ns = std::max(stats_.wait_max_ns, ns);
+     } else {
+@@ -920,6 +975,8 @@ class NetFs {
+     if (since >= 1.0) {
+       const double now_rate = double(rate_bytes_) / since;
+       rate_ = rate_ * 0.6 + now_rate * 0.4;
++      // Fix 254f: what the link has shown it can carry, forgetting slowly (peak_rate_decay a second).
++      peak_rate_ = std::max(rate_, peak_rate_ * std::pow(config_.peak_rate_decay, since));
+       rate_bytes_ = 0;
+       rate_at_ = finished;
+     }
+@@ -952,6 +1009,7 @@ class NetFs {
+   uint64_t last_uid_ = 0;
+   Stats stats_;
+   double rate_ = 16.0 * 1024 * 1024;  // a first guess until reads are measured
++  double peak_rate_ = 16.0 * 1024 * 1024;  // fix 254f: the highest recent rate, for the read-ahead limits
+   uint64_t rate_bytes_ = 0;
+   Clock::time_point started_, report_at_, rate_at_, oldest_wait_;
+   int waiters_ = 0;

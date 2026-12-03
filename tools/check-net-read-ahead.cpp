@@ -55,6 +55,8 @@ class FakeLink : public net_fs::Link {
   std::atomic<int> fail_next_reads{0};   // the next N reads fail with TXSM_EIO
   std::atomic<bool> silent{false};       // reads never answered
   std::atomic<bool> refuse_mount{false};
+  std::atomic<bool> unreachable{false};               // fix 254f: MOUNT answers TXSM_EHOST
+  std::atomic<int32_t> fail_status{TXSM_EIO};         // fix 254f: what the failed reads answer
   std::atomic<int> lose_next_reads{0};   // the next N reads are never answered (fix 254b)
   std::atomic<int> urgent_reads{0};      // fix 254e: reads marked urgent (a guest read waits)
   std::atomic<double> bandwidth{0};      // fix 254e: bytes per second, answers one at a time (0: no limit)
@@ -83,6 +85,7 @@ class FakeLink : public net_fs::Link {
 
   int32_t Mount(uint32_t, const net_share::Share&, std::string* message) override {
     ++mounts;
+    if (unreachable) return TXSM_EHOST;  // fix 254f
     if (refuse_mount) {
       if (message) *message = "logon failure";
       return TXSM_EAUTH;
@@ -193,7 +196,7 @@ class FakeLink : public net_fs::Link {
         status = TXSM_EBADHANDLE;
       } else if (fail_next_reads > 0) {
         --fail_next_reads;
-        status = TXSM_EIO;
+        status = fail_status.load();
       } else {
         const auto& spec = files[found->second];
         const uint64_t end = std::min<uint64_t>(spec.size, job.offset + job.length);
@@ -327,6 +330,9 @@ static void RandomReadsDoNotReadAhead() {
   // Every read waits (nothing was there ahead of it) unless an earlier read brought its block.
   CHECK(rig.fs->PeekStats().waits >= 150 && rig.fs->PeekStats().waits <= 200);
   CHECK(rig.fs->PeekStats().unused_bytes == 0);
+#ifdef XBOX360PS5_NETFS_PEAK_RATE
+  CHECK(rig.fs->PeekStats().cold_waits == rig.fs->PeekStats().waits);  // fix 254f: each asked for its own block
+#endif
 }
 
 static void ConcurrentReadersShareARequest() {
@@ -415,12 +421,52 @@ static void FailedReadIsRetried() {
   CHECK(file->Read(0, buffer.data(), buffer.size(), &got) && got == buffer.size());
   CHECK(Verify("a.iso", 0, buffer, got));
   CHECK(rig.fs->PeekStats().retries >= 1);
+#ifdef XBOX360PS5_NETFS_PEAK_RATE
+  // Fix 254f: errors that pass (a share away for a while: EIO, EHOST) are asked again a pause apart
+  // until the read's time runs out; five in a row no longer fail the read.
+  rig.link->fail_next_reads = 5;
+  rig.link->fail_status = TXSM_EHOST;
+  const auto started = Clock::now();
+  CHECK(file->Read(3ull << 20, buffer.data(), buffer.size(), &got) && got == buffer.size());
+  CHECK(Verify("a.iso", 3ull << 20, buffer, got));
+  const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
+  std::printf("  five failed tries, then the answer: %lld ms\n", (long long)took);
+  CHECK(took >= 700 && took < 5000);  // the first retry at once, then 250 ms apart
+  rig.link->fail_status = TXSM_EIO;
+  // An error that will not pass still stops after max_retries.
+  rig.link->fail_next_reads = 5;
+  rig.link->fail_status = TXSM_ENOENT;
+  errno = 0;
+  CHECK(!file->Read(2ull << 20, buffer.data(), buffer.size(), &got));
+  CHECK(errno == EIO);
+  CHECK(rig.Logged("failed: not found"));
+  rig.link->fail_next_reads = 0;
+  rig.link->fail_status = TXSM_EIO;
+  {
+    // A share that keeps failing: the read fails when its time runs out, and says why.
+    net_fs::Config quick;
+    quick.read_timeout = std::chrono::milliseconds(1200);
+    Rig short_rig(quick);
+    short_rig.link->files["a.iso"] = {4ull << 20, 1};
+    auto f = short_rig.fs->Open("/smb/nas/a.iso");
+    CHECK(f != nullptr);
+    if (f) {
+      short_rig.link->fail_next_reads = 1000;
+      errno = 0;
+      CHECK(!f->Read(0, buffer.data(), buffer.size(), &got));
+      CHECK(errno == EIO || errno == ETIMEDOUT);
+      CHECK(short_rig.Logged("Network share: reading /smb/nas/a.iso failed"));
+      short_rig.link->fail_next_reads = 0;
+    }
+  }
+#else
   // More failures in a row than retries (fix 254b: 4): the read fails with EIO and says so.
   rig.link->fail_next_reads = 5;
   errno = 0;
   CHECK(!file->Read(3ull << 20, buffer.data(), buffer.size(), &got));
   CHECK(errno == EIO);
   CHECK(rig.Logged("failed: read failed"));
+#endif
 }
 
 static void HelperRestartReopens() {
@@ -519,7 +565,7 @@ static void ReportLine() {
   const std::string line = net_fs::FormatReport(s, 17.3);
   std::printf("  %s\n", line.c_str());
   CHECK(line.find("Network share: read 412 MiB (96% without waiting)") == 0);
-  CHECK(line.find("guest waits 31 (avg 4.1 ms, max 38 ms)") != std::string::npos);
+  CHECK(line.find("guest waits 31 (avg 4.1 ms, max 38 ms") != std::string::npos);
   CHECK(line.find("at 24.9 MiB/s") != std::string::npos);
 }
 
@@ -724,8 +770,72 @@ static void ReadAheadInFlightIsBounded() {
 }
 #endif
 
+#ifdef XBOX360PS5_NETFS_PEAK_RATE
+// Fix 254f (console test of 1.0.9-work-fix254e): the read-ahead limits followed the current rate,
+// which with less read-ahead fell to what the game asked for, and long reads then crawled (GTA IV
+// read 103-107 MiB per 30 s at the network's 3.4-3.6 MiB/s on a link that had carried 11 MiB/s).
+// They now follow the highest recent rate. A 16 MiB/s link: a long read, then 4 s of sparse small
+// reads, then another long read, which still goes near the link's speed.
+static double quiet_rate = 0, quiet_peak = 0;
+static double LongReadAfterQuiet(double peak_rate_decay) {
+  net_fs::Config config;
+  config.peak_rate_decay = peak_rate_decay;
+  Rig rig(config);
+  rig.link->latency = std::chrono::milliseconds(70);  // a 256 KiB demand read took ~70 ms on the console
+  rig.link->bandwidth = 16.0 * 1048576.0;
+  rig.link->files["gta.iso"] = {1024ull << 20, 2};
+  auto file = rig.fs->Open("/smb/nas/gta.iso");
+  if (!file) return 0;
+  std::vector<uint8_t> buffer(256 * 1024);
+  size_t got = 0;
+  for (uint64_t at = 0; at < (24ull << 20); at += buffer.size()) file->Read(at, buffer.data(), buffer.size(), &got);
+  std::mt19937_64 random(5);
+  const auto quiet_until = Clock::now() + std::chrono::seconds(4);
+  while (Clock::now() < quiet_until) {
+    file->Read((512ull << 20) + ((random() % (256ull << 20)) & ~uint64_t(4095)), buffer.data(), 4096, &got);
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+  }
+  quiet_rate = rig.fs->RateBytesPerSecond();
+  quiet_peak = rig.fs->PeakRateBytesPerSecond();
+  const auto started = Clock::now();
+  bool all_ok = true;
+  for (uint64_t at = 100ull << 20; at < (116ull << 20); at += buffer.size())
+    if (!file->Read(at, buffer.data(), buffer.size(), &got) || !Verify("gta.iso", at, buffer, got)) all_ok = false;
+  CHECK(all_ok);
+  const double seconds = std::chrono::duration<double>(Clock::now() - started).count();
+  std::printf("  long read after a quiet spell (decay %.3f): %.1f MiB/s, rate %.1f, peak %.1f MiB/s\n", peak_rate_decay,
+              16.0 / seconds, rig.fs->RateBytesPerSecond() / 1048576.0, rig.fs->PeakRateBytesPerSecond() / 1048576.0);
+  return 16.0 / seconds;
+}
+
+static void LongReadsKeepTheLinksSpeed() {
+  const double speed = LongReadAfterQuiet(0.995);
+  std::printf("  after the quiet spell: rate %.1f MiB/s, peak kept %.1f MiB/s\n", quiet_rate / 1048576.0, quiet_peak / 1048576.0);
+  CHECK(quiet_rate < 10.0 * 1048576.0);   // the current rate fell with the game's demand
+  CHECK(quiet_peak >= 12.0 * 1048576.0);  // what the link carried is remembered (limits follow it)
+  CHECK(speed >= 8.0);                    // and the next long read goes near the link's 16 MiB/s
+}
+
+// Fix 254f: a share that could not be reached (EHOST: a Wi-Fi cut) is asked again after a second;
+// a refused password still waits mount_retry (5 s).
+static void UnreachableShareIsTriedAgainSoon() {
+  Rig rig;
+  rig.link->unreachable = true;
+  rig.link->files["x.iso"] = {1ull << 20, 1};
+  net_fs::EntryInfo info;
+  int32_t status = 0;
+  CHECK(!rig.fs->Stat("/smb/nas/x.iso", &info, &status) && status == TXSM_EHOST);
+  CHECK(!rig.fs->Stat("/smb/nas/x.iso", &info, &status) && status == TXSM_EHOST);
+  CHECK(rig.link->mounts == 1);
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  rig.link->unreachable = false;
+  CHECK(rig.fs->Stat("/smb/nas/x.iso", &info, &status) && info.size == (1ull << 20));
+  CHECK(rig.link->mounts == 2);
+}
+#endif
+
 int main() {
-  std::printf("check-net-read-ahead (fixes 250, 254b, 254c, 254e)\n");
+  std::printf("check-net-read-ahead (fixes 250, 254b, 254c, 254e, 254f)\n");
   SequentialReadsAreAhead();
   RandomReadsDoNotReadAhead();
   ConcurrentReadersShareARequest();
@@ -753,6 +863,13 @@ int main() {
   ReadAheadInFlightIsBounded();
 #else
   std::printf("  skip the read-ahead tuning cases (fix 254e left out of this build)\n");
+#endif
+#ifdef XBOX360PS5_NETFS_PEAK_RATE
+  LongReadsKeepTheLinksSpeed();
+  UnreachableShareIsTriedAgainSoon();
+  if (std::getenv("NETFS_COMPARE_OLD_LIMITS")) LongReadAfterQuiet(0.0);  // the 254e behaviour, for comparison
+#else
+  std::printf("  skip the peak-rate cases (fix 254f left out of this build)\n");
 #endif
   LateAnswersAfterTeardown();
   if (failures) {

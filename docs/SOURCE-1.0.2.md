@@ -449,6 +449,7 @@ also listed here.
 | 254b (`254b-smb-stall-recovery`) | a share that stops answering mid-game (seen with Windows over Wi-Fi) no longer stalls every read for good: unanswered blocks are asked for again, the helper drops and remakes a stuck session (smaller reads, fewer at once), and the log says what it waits for. |
 | 254c (`254c-smb-demand-pin`) | a game read across two blocks with the pool full no longer waits for a block nobody asked for (seen in GTA IV from a share). |
 | 254e (`254e-smb-read-ahead-tune`) | games on a share read ahead only as far as the game has been reading (seen with GTA IV over Wi-Fi: two thirds of the traffic was read ahead and never used), and the reads the game waits for go before read-ahead in the helper. |
+| 254f (`254f-smb-peak-rate-retry`) | long reads from a share keep the link's speed after a quiet spell (read-ahead follows the best recent rate, not the current one), and a share that drops out for a while (a Wi-Fi cut) is asked again until it is back instead of failing the game's read after a few seconds. |
 | 255 (`255-smb-private-files`) | the network shares' file (it holds their passwords) never goes into a bug report, a logs or saves ZIP or a download from the settings page; forgetting a share in Settings > Game folders takes a second Triangle within 3 s. |
 
 ## Comparison with the official executable

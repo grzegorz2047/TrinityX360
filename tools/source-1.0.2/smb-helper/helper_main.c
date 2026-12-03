@@ -61,7 +61,15 @@
 #define STALL_SECONDS 8
 #define STATUS_EVERY_SECONDS 10
 #define IDLE_EXIT_SECONDS 60
-#define CONNECT_RETRY_SECONDS 3
+/* Fix 254f: after a failed connection, requests fail at once for this long (was 3 s); NetFs asks
+ * again a pause apart until its read's time runs out, so a share back after a Wi-Fi cut is found
+ * within about a second. */
+#define CONNECT_RETRY_SECONDS 1
+/* Fix 254f: a connection (TCP, negotiate, session, tree) not made within this long is dropped and
+ * started afresh. libsmb2 times out requests, not the TCP connect: during a Wi-Fi cut a connect kept
+ * waiting on the system's SYN retries for 8+ s after the server was back (GTA IV waited 18-19 s on a
+ * 10 s cut, 1.0.9-work-fix254e). TXSM_CONNECT_SECONDS overrides it for the host check. */
+#define CONNECT_TIMEOUT_SECONDS 5
 #define COMMAND_TIMEOUT_SECONDS 10 /* under the eboot's 20 s per read, so a retry still fits */
 
 struct job;
@@ -80,6 +88,7 @@ struct share {
   uint32_t max_read;
   uint32_t chunk;            /* bytes per read chunk: min(max_read, CHUNK_BYTES) (fix 254b) */
   long long next_address_ms; /* when to try the next address of the server's name (0: not now) */
+  long long connect_started_ms; /* fix 254f: when the connection now being made was started */
   int chunks_in_flight;
   int ahead_in_flight;       /* of those, read-ahead chunks (fix 254e) */
   time_t last_answer;        /* the server's last answer to a read, or when reads started (fix 254b) */
@@ -130,6 +139,7 @@ struct chunk_ref {
 };
 
 static int stall_seconds = STALL_SECONDS;
+static int connect_seconds = CONNECT_TIMEOUT_SECONDS; /* fix 254f */
 
 static struct share shares[MAX_SHARES];
 static struct handle handles[MAX_HANDLES];
@@ -407,6 +417,7 @@ static void connect_share(int s) {
                                                                      : SMB2_NEGOTIATE_SIGNING_REQUIRED);
   if (sh->security == TXSM_SECURITY_ENCRYPT) smb2_set_seal(sh->ctx, 1);
   sh->state = 1;
+  sh->connect_started_ms = now_ms(); /* fix 254f */
   if (smb2_connect_share_async(sh->ctx, sh->server, sh->name, sh->user[0] ? sh->user : "Guest", connected_cb,
                                (void *)(intptr_t)s) < 0) {
     snprintf(sh->message, sizeof(sh->message), "%s", smb2_get_error(sh->ctx));
@@ -1114,6 +1125,10 @@ int main(void) {
     const int seconds = atoi(getenv("TXSM_STALL_SECONDS"));
     if (seconds >= 1 && seconds <= 600) stall_seconds = seconds;
   }
+  if (getenv("TXSM_CONNECT_SECONDS")) { /* fix 254f */
+    const int seconds = atoi(getenv("TXSM_CONNECT_SECONDS"));
+    if (seconds >= 1 && seconds <= 600) connect_seconds = seconds;
+  }
   listen_fd = open_listener();
   if (listen_fd < 0) {
     fprintf(stderr, "smb-helper: port %d is taken (another helper runs); exiting\n", TXSM_PORT);
@@ -1173,6 +1188,14 @@ int main(void) {
         continue;
       }
       if (!shares[i].ctx || shares[i].state <= 0) continue;
+      /* Fix 254f: a connection that hangs (the server unreachable for a while) is started afresh. */
+      if (shares[i].state == 1 && now_ms() - shares[i].connect_started_ms >= (long long)connect_seconds * 1000) {
+        char why[120];
+        snprintf(why, sizeof(why), "no connection within %d s", connect_seconds);
+        snprintf(shares[i].message, sizeof(shares[i].message), "%s", why);
+        share_down(i, TXSM_EHOST, why);
+        continue;
+      }
       if (shares[i].next_address_ms && now_ms() >= shares[i].next_address_ms) {
         shares[i].next_address_ms = 0;
         if (smb2_service_fd(shares[i].ctx, -1, 0) < 0) {
