@@ -56,6 +56,9 @@ class FakeLink : public net_fs::Link {
   std::atomic<bool> silent{false};       // reads never answered
   std::atomic<bool> refuse_mount{false};
   std::atomic<int> lose_next_reads{0};   // the next N reads are never answered (fix 254b)
+  std::atomic<int> urgent_reads{0};      // fix 254e: reads marked urgent (a guest read waits)
+  std::atomic<double> bandwidth{0};      // fix 254e: bytes per second, answers one at a time (0: no limit)
+  std::atomic<uint64_t> bytes_in_flight{0}, max_bytes_in_flight{0};
   std::map<uint64_t, int> reads_per_offset;
   std::mutex offsets_mutex;
 
@@ -124,8 +127,16 @@ class FakeLink : public net_fs::Link {
     std::lock_guard<std::mutex> lock(mutex_);
     handles_.erase(handle);
   }
-  void Read(uint32_t handle, uint64_t offset, uint32_t length, ReadDone done) override {
+  void Read(uint32_t handle, uint64_t offset, uint32_t length, bool urgent, ReadDone done) override {
     ++reads;
+    if (urgent) ++urgent_reads;
+    const uint64_t bytes = bytes_in_flight += length;
+    for (uint64_t seen = max_bytes_in_flight.load(); bytes > seen && !max_bytes_in_flight.compare_exchange_weak(seen, bytes);) {
+    }
+    done = [this, length, inner = std::move(done)](int32_t status, std::vector<uint8_t>&& data) mutable {
+      bytes_in_flight -= length;
+      inner(status, std::move(data));
+    };
     if (length > max_request) max_request = length;
     const int now = ++in_flight;
     for (int seen = max_in_flight.load(); now > seen && !max_in_flight.compare_exchange_weak(seen, now);) {
@@ -169,6 +180,11 @@ class FakeLink : public net_fs::Link {
         --in_flight;
         lost_.push_back(std::move(job));  // answered only at teardown
         continue;
+      }
+      if (bandwidth.load() > 0) {  // fix 254e: a link of limited bandwidth sends one answer at a time
+        lock.unlock();
+        std::this_thread::sleep_for(std::chrono::duration<double>(double(job.length) / bandwidth.load()));
+        lock.lock();
       }
       auto found = handles_.find(job.handle);
       int32_t status = TXSM_OK;
@@ -601,8 +617,115 @@ static void LateAnswersAfterTeardown() {
   CHECK(true);  // no crash, no hang
 }
 
+#ifdef XBOX360PS5_NETFS_READ_AHEAD_TUNED
+// Fix 254e (console test of 1.0.9-work-fix254c, GTA IV over Wi-Fi: the game read ~1.7 MiB/s, the
+// network carried ~11 MiB/s, and 200-240 MiB per 30 s was read ahead and never read). A streaming
+// game reads short runs at many places; a run's read-ahead now follows what the run has read,
+// instead of 1 MiB doubled on every read.
+static void ShortRunsReadLittleAhead() {
+  Rig rig;
+  rig.link->files["gta.iso"] = {2048ull << 20, 4};
+  auto file = rig.fs->Open("/smb/nas/gta.iso");
+  CHECK(file != nullptr);
+  if (!file) return;
+  std::mt19937_64 random(254);
+  std::vector<uint8_t> buffer(64 * 1024);
+  bool all_ok = true;
+  uint64_t guest = 0;
+  for (int run = 0; run < 120; ++run) {
+    // Runs of 2-8 reads of 64 KiB (128-512 KiB) somewhere on the disc.
+    uint64_t at = (random() % (file->size() - (16ull << 20))) & ~uint64_t(2047);
+    const int reads = 2 + int(random() % 7);
+    for (int i = 0; i < reads; ++i, at += buffer.size()) {
+      size_t got = 0;
+      if (!file->Read(at, buffer.data(), buffer.size(), &got) || got != buffer.size() || !Verify("gta.iso", at, buffer, got))
+        all_ok = false;
+      guest += buffer.size();
+    }
+  }
+  // Let the read-ahead still in flight land before counting.
+  for (int i = 0; i < 100 && rig.link->in_flight.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  CHECK(all_ok);
+  const uint64_t network = rig.link->read_bytes.load();
+  const auto stats = rig.fs->PeekStats();
+  std::printf("  short runs: guest %llu KiB, network %llu KiB (%.1fx), %llu streams\n",
+              (unsigned long long)(guest >> 10), (unsigned long long)(network >> 10), double(network) / double(guest),
+              (unsigned long long)stats.streams);
+  // Each run costs its own blocks (whole 256 KiB blocks around 128-512 KiB of reads) and read-ahead
+  // of at most what it read; before fix 254e a run of 8 reads fetched 1+2+4+8+16 MiB ahead.
+  CHECK(network <= guest * 4);
+  CHECK(stats.streams >= 100);  // every run of two reads or more was a stream
+}
+
+// Fix 254e: blocks a guest read waits for are asked for as urgent, read-ahead never is.
+static void ReadsTheGuestWaitsForAreUrgent() {
+  {
+    Rig rig;
+    rig.link->files["data.bin"] = {4096ull << 20, 5};  // big: no read lands next to an earlier one
+    auto file = rig.fs->Open("/smb/nas/data.bin");
+    CHECK(file != nullptr);
+    if (!file) return;
+    std::mt19937_64 random(9);
+    std::vector<uint8_t> buffer(4096);
+    for (int i = 0; i < 50; ++i) {
+      size_t got = 0;
+      file->Read((random() % (file->size() - buffer.size())) & ~uint64_t(4095), buffer.data(), buffer.size(), &got);
+    }
+    // Random reads: nothing read ahead, every request urgent.
+    CHECK(rig.link->reads.load() > 0 && rig.link->urgent_reads.load() == rig.link->reads.load());
+  }
+  {
+    Rig rig;
+    rig.link->files["game.iso"] = {32ull << 20, 6};
+    auto file = rig.fs->Open("/smb/nas/game.iso");
+    CHECK(file != nullptr);
+    if (!file) return;
+    std::vector<uint8_t> buffer(64 * 1024);
+    for (uint64_t offset = 0; offset < file->size(); offset += buffer.size()) {
+      size_t got = 0;
+      std::this_thread::sleep_for(std::chrono::microseconds(300));
+      file->Read(offset, buffer.data(), buffer.size(), &got);
+    }
+    const int reads = rig.link->reads.load(), urgent = rig.link->urgent_reads.load();
+    std::printf("  sequential 32 MiB: %d requests, %d urgent\n", reads, urgent);
+    // A stream: the first blocks are waited for, the rest come as read-ahead.
+    CHECK(urgent >= 1 && urgent * 5 < reads);
+  }
+}
+
+// Fix 254e: read-ahead in flight stays near half a second of the measured rate (at least 2 MiB),
+// so a game read of a block asked for as read-ahead does not wait behind seconds of it. Windows
+// made large on purpose (4 s of data, up to 16 MiB) on a 16 MiB/s link: before, read-ahead stopped
+// only at 24 MiB in flight (1.5 s of this link); now at about 8 MiB.
+static void ReadAheadInFlightIsBounded() {
+  net_fs::Config config;
+  config.window_seconds = 4.0;
+  config.ramp = 4.0;
+  Rig rig(config);
+  rig.link->latency = std::chrono::milliseconds(5);
+  rig.link->bandwidth = 16.0 * 1048576.0;
+  rig.link->files["big.iso"] = {256ull << 20, 8};
+  auto file = rig.fs->Open("/smb/nas/big.iso");
+  CHECK(file != nullptr);
+  if (!file) return;
+  std::vector<uint8_t> buffer(512 * 1024);
+  bool all_ok = true;
+  for (uint64_t offset = 0; offset < (40ull << 20); offset += buffer.size()) {
+    size_t got = 0;
+    if (!file->Read(offset, buffer.data(), buffer.size(), &got) || !Verify("big.iso", offset, buffer, got)) all_ok = false;
+  }
+  CHECK(all_ok);
+  const uint64_t peak = rig.link->max_bytes_in_flight.load();
+  std::printf("  bounded read-ahead: peak %llu KiB in flight, rate %.1f MiB/s\n", (unsigned long long)(peak >> 10),
+              rig.fs->RateBytesPerSecond() / 1048576.0);
+  // Half a second of 16 MiB/s, plus one request and one read's own blocks.
+  CHECK(peak <= (8ull << 20) + (1ull << 20) + (1ull << 20));
+  CHECK(peak >= (4ull << 20));  // and still well ahead
+}
+#endif
+
 int main() {
-  std::printf("check-net-read-ahead (fix 250)\n");
+  std::printf("check-net-read-ahead (fixes 250, 254b, 254c, 254e)\n");
   SequentialReadsAreAhead();
   RandomReadsDoNotReadAhead();
   ConcurrentReadersShareARequest();
@@ -617,14 +740,19 @@ int main() {
 #ifdef XBOX360PS5_NETFS_ASK_AGAIN
   LostAnswerIsAskedAgain();
 #else
-  std::printf("  skip the lost-answer case (fix 254b left out of this build)
-");
+  std::printf("  skip the lost-answer case (fix 254b left out of this build)\n");
 #endif
 #ifdef XBOX360PS5_NETFS_DEMAND_PIN
   ReadAcrossBlocksWithAFullPool();
 #else
-  std::printf("  skip the full-pool read across blocks (fix 254c left out of this build)
-");
+  std::printf("  skip the full-pool read across blocks (fix 254c left out of this build)\n");
+#endif
+#ifdef XBOX360PS5_NETFS_READ_AHEAD_TUNED
+  ShortRunsReadLittleAhead();
+  ReadsTheGuestWaitsForAreUrgent();
+  ReadAheadInFlightIsBounded();
+#else
+  std::printf("  skip the read-ahead tuning cases (fix 254e left out of this build)\n");
 #endif
   LateAnswersAfterTeardown();
   if (failures) {

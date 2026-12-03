@@ -52,6 +52,10 @@
  * (1.0.9-work-fix250): libsmb2 waits for credits the server only grants in answers. */
 #define CHUNK_BYTES (256u * 1024u)
 #define MAX_CHUNKS_IN_FLIGHT 8
+/* Fix 254e: read-ahead (reads without TXSM_FLAG_URGENT) takes at most this many of them, so a read
+ * the game waits for never queues behind more than 1 MiB of read-ahead; urgent reads are also sent
+ * before every queued read-ahead job. */
+#define MAX_AHEAD_CHUNKS_IN_FLIGHT 4
 /* No answer from the server for this long while reads are out: the session is dropped and made
  * again (the files re-opened by path); TXSM_STALL_SECONDS overrides it for the host check. */
 #define STALL_SECONDS 8
@@ -77,6 +81,7 @@ struct share {
   uint32_t chunk;            /* bytes per read chunk: min(max_read, CHUNK_BYTES) (fix 254b) */
   long long next_address_ms; /* when to try the next address of the server's name (0: not now) */
   int chunks_in_flight;
+  int ahead_in_flight;       /* of those, read-ahead chunks (fix 254e) */
   time_t last_answer;        /* the server's last answer to a read, or when reads started (fix 254b) */
   time_t last_status;        /* the last "waiting" status line (fix 254b) */
   unsigned stalls;           /* sessions dropped for a server that stopped answering (fix 254b) */
@@ -112,6 +117,7 @@ struct job {
   int32_t status;
   struct smb2_stat_64 st;
   int dead; /* the client went away: finish quietly */
+  int urgent; /* fix 254e: a READ with TXSM_FLAG_URGENT */
 };
 
 struct chunk_ref {
@@ -120,6 +126,7 @@ struct chunk_ref {
   int share;
   uint32_t at;   /* offset in the job's buffer of this request (fix 254b: a chunk may take several) */
   uint32_t want; /* bytes asked for */
+  int urgent;    /* fix 254e */
 };
 
 static int stall_seconds = STALL_SECONDS;
@@ -307,6 +314,7 @@ static void share_down(int s, int32_t status, const char *why) {
   sh->failed_status = status;
   if (ctx) smb2_destroy_context(ctx);
   sh->chunks_in_flight = 0;
+  sh->ahead_in_flight = 0;
   forget_handles_fh(s);
   fail_list(&sh->chunk_queue, TXSM_EIO);
   fail_list(&sh->waiting, status);
@@ -606,10 +614,12 @@ static void chunk_cb(struct smb2_context *ctx, int status, void *data, void *cb_
   struct job *j = ref->job;
   const int s = ref->share;
   const uint32_t index = ref->index, at = ref->at, want = ref->want;
+  const int urgent = ref->urgent;
   (void)ctx;
   (void)data; /* struct smb2_read_cb_data: the arguments of smb2_pread_async */
   free(ref);
   if (shares[s].chunks_in_flight > 0) --shares[s].chunks_in_flight;
+  if (!urgent && shares[s].ahead_in_flight > 0) --shares[s].ahead_in_flight;
   if (status >= 0) shares[s].last_answer = time(NULL);
   if (status < 0) {
     if (j->status == TXSM_OK) j->status = map_errno(status, 0);
@@ -644,6 +654,7 @@ static int send_chunk(int s, struct job *j, uint32_t index, uint32_t at, uint32_
   ref->share = s;
   ref->at = at;
   ref->want = want;
+  ref->urgent = j->urgent;
   if (smb2_pread_async(sh->ctx, handles[h].fh, j->buffer + at, want, j->offset + at, chunk_cb, ref) < 0) {
     free(ref);
     return -1;
@@ -651,6 +662,7 @@ static int send_chunk(int s, struct job *j, uint32_t index, uint32_t at, uint32_
   /* The stall clock starts when reads go out after a quiet time. */
   if (sh->chunks_in_flight == 0) sh->last_answer = time(NULL);
   ++sh->chunks_in_flight;
+  if (!j->urgent) ++sh->ahead_in_flight;
   return 0;
 }
 
@@ -658,10 +670,13 @@ static void pump_chunks(int s) {
   struct share *sh = &shares[s];
   while (sh->chunk_queue && sh->chunks_in_flight < MAX_CHUNKS_IN_FLIGHT && sh->state == 2) {
     struct job *j = sh->chunk_queue;
-    int h = find_handle(j->handle);
+    int h;
     uint32_t index = j->chunks_sent;
     uint32_t at = index * sh->chunk;
     uint32_t n = j->length - at < sh->chunk ? j->length - at : sh->chunk;
+    /* Fix 254e: urgent jobs are queued first, so a read-ahead job at the head means none waits. */
+    if (!j->urgent && sh->ahead_in_flight >= MAX_AHEAD_CHUNKS_IN_FLIGHT) break;
+    h = find_handle(j->handle);
     if (h < 0 || !handles[h].fh || send_chunk(s, j, index, at, n) != 0) {
       /* The handle went away (closed, or its session broke) between queueing and sending, or
        * libsmb2 refused the request. */
@@ -710,7 +725,16 @@ static void start_read(struct job *j) {
     fail_job(j, TXSM_EBUSY);
     return;
   }
-  push(&sh->chunk_queue, j);
+  if (j->urgent) {
+    /* Fix 254e: after the urgent jobs already queued, before every read-ahead job (one partly sent
+     * just goes on later). */
+    struct job **at = &sh->chunk_queue;
+    while (*at && (*at)->urgent) at = &(*at)->next;
+    j->next = *at;
+    *at = j;
+  } else {
+    push(&sh->chunk_queue, j);
+  }
   pump_chunks(j->share);
 }
 
@@ -873,7 +897,7 @@ static void on_path_request(uint16_t type, uint32_t id, txsm_cursor *c) {
   need_share(j);
 }
 
-static void on_read(uint32_t id, txsm_cursor *c) {
+static void on_read(uint32_t id, uint16_t flags, txsm_cursor *c) {
   uint32_t handle = txsm_get_u32(c);
   uint64_t offset = txsm_get_u64(c);
   uint32_t length = txsm_get_u32(c);
@@ -904,6 +928,7 @@ static void on_read(uint32_t id, txsm_cursor *c) {
   j->handle = handle;
   j->offset = offset;
   j->length = length;
+  j->urgent = (flags & TXSM_FLAG_URGENT) != 0;
   need_share(j);
 }
 
@@ -956,7 +981,7 @@ static void handle_request(const txsm_header *h, uint8_t *payload) {
     case TXSM_STAT:
     case TXSM_LIST:
     case TXSM_OPEN: on_path_request(h->type, h->id, &c); break;
-    case TXSM_READ: on_read(h->id, &c); break;
+    case TXSM_READ: on_read(h->id, h->flags, &c); break;
     case TXSM_CLOSE: on_close(h->id, &c); break;
     case TXSM_PING: send_status(client_id, TXSM_PING, h->id, TXSM_OK); break;
     case TXSM_SHUTDOWN:

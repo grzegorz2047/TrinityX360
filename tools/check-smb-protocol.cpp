@@ -86,6 +86,14 @@ int main(int argc, char** argv) {
     txsm_header_write(h, TXSM_READ | TXSM_ANSWER, 77, 1000);
     txsm_header out;
     CHECK(txsm_header_read(h, &out) && out.type == (TXSM_READ | TXSM_ANSWER) && out.id == 77 && out.length == 1000);
+    CHECK(out.flags == 0);
+#ifdef TXSM_FLAG_URGENT
+    // Fix 254e: a READ the guest waits for carries TXSM_FLAG_URGENT in the header's flags.
+    txsm_header_write_flags(h, TXSM_READ, TXSM_FLAG_URGENT, 78, 16);
+    CHECK(txsm_header_read(h, &out) && out.type == TXSM_READ && out.flags == TXSM_FLAG_URGENT && out.id == 78 &&
+          out.length == 16);
+    CHECK(h[6] == 1 && h[7] == 0);  // little-endian u16 after the type
+#endif
     txsm_header_write(h, TXSM_READ, 1, TXSM_MAX_PAYLOAD + 1);
     CHECK(!txsm_header_read(h, &out));  // too large
     txsm_header_write(h, TXSM_READ, 1, 10);

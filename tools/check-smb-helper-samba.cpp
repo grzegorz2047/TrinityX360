@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -220,6 +221,40 @@ int main(int argc, char** argv) {
     size_t got = 0;
     CHECK(data->Read(0, all.data(), all.size(), &got) && got == want.size() && all == want);
   }
+
+#ifdef XBOX360PS5_NETFS_READ_AHEAD_TUNED
+  // Fix 254e: a read the game waits for (TXSM_FLAG_URGENT) goes before queued read-ahead. 40 reads
+  // of 1 MiB without the flag, then one urgent read of 256 KiB: a helper that serves them in order
+  // answers it last; ours answers it among the first half.
+  {
+    uint32_t handle = 0;
+    uint64_t size = 0, mtime = 0;
+    std::string mount_message;
+    CHECK(link->Mount(99, good, &mount_message) == TXSM_OK);
+    CHECK(link->Open(99, "game.iso", &handle, &size, &mtime) == TXSM_OK);
+    std::mutex order_mutex;
+    std::condition_variable order_cv;
+    int answered = 0, urgent_at = -1, bad = 0;
+    auto done = [&](bool urgent) {
+      return [&, urgent](int32_t status, std::vector<uint8_t>&& data) {
+        std::lock_guard<std::mutex> lock(order_mutex);
+        if (status != TXSM_OK || data.empty()) ++bad;
+        if (urgent) urgent_at = answered;
+        ++answered;
+        order_cv.notify_all();
+      };
+    };
+    for (int i = 0; i < 40; ++i) link->Read(handle, uint64_t(i) << 20, 1u << 20, false, done(false));
+    link->Read(handle, 50ull << 20, 256u * 1024, true, done(true));
+    std::unique_lock<std::mutex> lock(order_mutex);
+    order_cv.wait_for(lock, std::chrono::seconds(60), [&] { return answered == 41; });
+    std::printf("  urgent read answered as %d of 41 (bad answers %d)\n", urgent_at + 1, bad);
+    CHECK(answered == 41 && bad == 0);
+    CHECK(urgent_at >= 0 && urgent_at < 20);
+    lock.unlock();
+    link->Close(handle);
+  }
+#endif
 
   // Fix 254b (console test of 1.0.9-work-fix250: a Windows server stopped answering with the TCP
   // connection up, and every read timed out from then on): the server is frozen (SIGSTOP) during a
