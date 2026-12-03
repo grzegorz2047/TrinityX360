@@ -84,6 +84,139 @@ per line under `/download0/xbox360ps5`. An optional `assets/game_paths.txt` can
 seed a new installation. Saved configuration takes priority. Reopen the title
 after editing the file outside the application.
 
+### Games on a network share (SMB) (v1.0.9)
+
+You can keep games on a PC or a NAS and play them over your home network (an
+SMB share). They appear in the normal library next to your local games. The
+share is only read: nothing on it is ever changed or deleted, and saves stay on
+the console.
+
+**Before you start**
+
+- A payload loader (elfldr) must be running on the console. TrinityX360 uses it
+  to start its built-in network helper the first time a share is used; there is
+  nothing extra to install. This was tested with etaHEN; other setups are
+  unverified. Without it, shares do not work, but local games still do.
+- The server must allow **SMB 2 or SMB 3**. SMB 1 is not supported; on an older
+  NAS, turn SMB 2/3 on in its settings. A Windows 11 PC has been tested on the
+  console; NAS units have not been tested yet.
+- The console and the server must be on the same network, and the PS5 must be
+  able to reach the server on TCP port **445** (check the server's firewall).
+  Port 445 is always used.
+- Windows refuses guest access, so a Windows share needs a user and a password.
+
+**Example: sharing a folder from a Windows PC**
+
+1. Create a separate local Windows user just for the console, with a password.
+2. Share the folder that holds your games and give that user **read-only** access.
+3. Allow file sharing (TCP 445) from the PS5 in the Windows firewall.
+4. Note the PC's IP address, for example `192.168.1.20`.
+
+**Add a share**
+
+Shares are added on the web settings page; the TV app has no form for typing
+an address and password.
+
+1. Start TrinityX360 and open the web settings page on a phone or a PC, from
+   the address or QR code the app shows, as for the other web settings. The
+   address is also shown in **Settings → Game folders**.
+2. Open the **Network** tab (the last tab).
+3. Fill in **Add a share**:
+
+   | Field | What to enter |
+   | --- | --- |
+   | **Or paste an address: smb://server/share/folder** | Optional shortcut, for example `smb://192.168.1.20/Games/Xbox360` or `\\192.168.1.20\Games\Xbox360`. On **Save**, the server, share, folder and domain come from the address instead of the fields below, and so do a user and password if the address holds them. The address itself is not saved. |
+   | **Name** | Your own name for the share, 1 to 32 characters (letters, digits, spaces, `-`, `_`, `.`). Each share needs a different name. If left empty when you paste an address, the share's name is used. |
+   | **Server (IP address)** | The server's IP address, for example `192.168.1.20`. A host name also works, but the IP address is more reliable. |
+   | **Share** | The share's name on the server, without slashes. |
+   | **Folder in the share (optional)** | A folder inside the share that holds your games, for example `Games/Xbox360`. Leave empty to use the whole share. |
+   | **User (empty: guest)** | The user name on the server. Leave empty only if the server allows guests (Windows does not). |
+   | **Password** | That user's password. |
+   | **Domain (optional)** | Usually empty. |
+   | **Security** | **Automatic** fits most servers. Choose **Signing required** or **Encryption required** only if your server demands it (encryption needs SMB 3). |
+
+4. Press **Save**. The page shows **Saved. The library is refreshed.** The
+   share is added at the end of **Settings → Game folders** automatically (as
+   `/smb/<Name>`, followed by the folder if you entered one) and the library
+   is scanned again. If a game is running, this happens when you are back in
+   the library.
+5. On the share's card, press **Test connection**. A working share shows
+   **Connected: N items in the folder (N ms)**. Any other result starts with
+   **Not connected:**; see the table below.
+
+You can add up to 16 shares.
+
+**Change or remove a share**
+
+- On the web page, press **Edit** on the share's card, change the fields and
+  press **Save**. Leave **Password** empty to keep the saved password. To remove
+  a saved password completely, remove the share and add it again.
+- **Remove** on the web page asks for confirmation first. Its games leave the
+  library; nothing is deleted on the share.
+
+**On the TV**
+
+In **Settings → Game folders**, a share's row shows its `/smb/...` folder. Select
+it and press **Cross** (**Test connection**) to check it; the result appears
+under the row and on the web page. **Triangle** (**Remove**) removes the share
+at once, without asking, together with its saved address, user and password.
+Nothing on the share is deleted. **Square** (**Add**) only browses local
+folders; shares are added on the web page.
+
+**What can be kept on a share**
+
+| Format | On a share |
+| --- | --- |
+| Disc image (`.iso`) | Yes (tested on the console) |
+| GOD / STFS game package | Yes (not tested on the console yet) |
+| Extracted game (`default.xex`) | Yes (not tested on the console yet) |
+| Title updates and DLC | No: keep them on the console's local storage |
+
+- Games may sit up to 6 folder levels below the share folder you entered.
+- Discs of an extracted multi-disc game are not grouped together on a share.
+- New games copied to the share appear after **Settings → Refresh game list**.
+- If the same game (same title and same file size) is both on the console and
+  on a share, the library shows one tile and always starts the local copy. Two
+  different formats (for example an ISO locally and a GOD package on the share)
+  stay as two tiles.
+- If the server is off or unreachable during a scan, its games are simply
+  missing until the next refresh.
+
+**Speed and network drops**
+
+Measured with the PS5 and a Windows 11 laptop both on Wi-Fi: the network
+delivered about 11 MiB/s while driving in a disc-image game, with
+occasional short waits. A wired network has not been measured yet. If the
+server stops answering, the game freezes and continues by itself when the
+connection comes back (a 10-second Wi-Fi drop caused a freeze of about 9
+seconds). If no answer arrives within about 20 seconds, the read fails and the
+game may stop with an error or crash. There is no on-screen notice while the
+game waits for the share; the wait is recorded in the log.
+
+**Privacy**
+
+The server, user, domain and password are stored only in
+`/data/homebrew/PPSA83600/network-shares.txt`. The password is kept there in
+plain text, because the console has no secure storage the app can use, so use
+a separate account with read-only access. The web page never shows the
+password again. Logs show only `/smb/<Name>/...` paths, and bug-report ZIPs,
+saves ZIPs and web downloads do not include this file.
+
+**Test results**
+
+| Result after **Not connected:** | What to check |
+| --- | --- |
+| user name or password refused | The user and password. On Windows, use a real account (guests are refused) with read access to the share. |
+| server not reachable | The IP address, that the server is on and awake, and that its firewall allows TCP 445 from the PS5. |
+| share not found | **Share** must match the share's name on the server. |
+| folder not found | **Folder in the share (optional)** must be an existing folder inside the share. |
+| timed out | The server stopped answering; wake it up and test again. |
+| the network helper could not start (is the payload loader, elfldr, running?) | Start your payload loader (for example etaHEN), then test again. |
+| connection error | Any other problem: check the settings above and test again. |
+
+A sleeping NAS can make the first test or scan fail: test again or refresh the
+game list.
+
 ## Controls
 
 | DualSense | Library | Xbox 360 gameplay input |
@@ -177,6 +310,7 @@ After updating, reopen the title so it loads the new executable. Existing settin
 | Old interface after an update | Fully close and reopen the emulator |
 | Black screen, crash or graphical corruption | Disable patches; note the exact scene; check [compatibility notes](COMPATIBILITY.md) |
 | Cover download fails | Internet/DNS access; use local artwork as an alternative |
+| Games on a network share missing | Press **Test connection** on the share; see [Games on a network share (SMB)](#games-on-a-network-share-smb-v109). Games copied later appear after **Refresh game list** |
 
 ### Saved data (v0.5.4-preview)
 

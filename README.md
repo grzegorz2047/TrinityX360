@@ -308,6 +308,8 @@ PPSA83600/
 Keep all extracted game data together. Use **Settings → Game folders** to add more locations,
 including external drives. See the
 [folder configuration guide](docs/INSTALLATION.md#multiple-locations-and-external-devices-development-v030-preview).
+Since v1.0.9, games can also stay on a PC or NAS: see
+[Games on a network share (SMB)](docs/INSTALLATION.md#games-on-a-network-share-smb-v109).
 
 **No games, console BIOS or keys are included.**
 
