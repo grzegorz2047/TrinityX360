@@ -508,6 +508,7 @@ Preparing\sone\s.zip\sfile\swith\sall\sof\sthem... = Hepsini\siçeren\sbir\s.zip
 Press\sBACK\sin\sgame = Oyunda\sBACK'e\sbas
 Press\sCircle\sagain\sto\sexit\s%s = %s\suygulamasından\sçıkmak\siçin\sDaire'ye\stekrar\sbasın
 Press\sSquare\sagain\sto\sremove.\sSaves\sand\sachievements\sremain\sin\sremoved-profiles. = Kaldırmak\siçin\sKare'ye\syeniden\sbasın.\sKayıtlar\sve\sbaşarımlar\sremoved-profiles\siçinde\skalır.
+Press\sTriangle\sagain\swithin\s3\ss\sto\sforget\sthis\snetwork\sshare\s(its\saddress,\suser\sand\spassword).\sNothing\son\sthe\sshare\sis\sdeleted. = Bu\sağ\spaylaşımını\s(adres,\skullanıcı\sve\sparola)\sunutmak\siçin\s3\ssn\siçinde\sÜçgen'e\stekrar\sbasın.\sPaylaşımda\shiçbir\sşey\ssilinmez.
 Problem\swith\sa\sgame?\sLogs\sfor\sa\sbug\sreport = Bir\soyunla\ssorun\smu\svar?\sHata\sbildirimi\siçin\sgünlükler
 Problem\swith\sthis\sgame?\sLogs\sfor\sa\sbug\sreport = Bu\soyunla\ssorun\smu\svar?\sHata\sbildirimi\siçin\sgünlükler
 Processor = İşlemci

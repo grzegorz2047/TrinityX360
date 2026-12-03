@@ -509,6 +509,7 @@ Preparing\sone\s.zip\sfile\swith\sall\sof\sthem... = Preparando\sum\sarquivo\s.z
 Press\sBACK\sin\sgame = Apertar\sBACK\sno\sjogo
 Press\sCircle\sagain\sto\sexit\s%s = Pressione\sCírculo\snovamente\spara\ssair\sdo\s%s
 Press\sSquare\sagain\sto\sremove.\sSaves\sand\sachievements\sremain\sin\sremoved-profiles. = Aperte\sQuadrado\snovamente\spara\sexcluir.\sSaves\se\sconquistas\sficam\sno\sbackup\sremoved-profiles.
+Press\sTriangle\sagain\swithin\s3\ss\sto\sforget\sthis\snetwork\sshare\s(its\saddress,\suser\sand\spassword).\sNothing\son\sthe\sshare\sis\sdeleted. = Aperte\sTriângulo\sde\snovo\sem\saté\s3\ss\spara\sesquecer\seste\scompartilhamento\sde\srede\s(endereço,\susuário\se\ssenha).\sNada\sé\sapagado\sno\scompartilhamento.
 Problem\swith\sa\sgame?\sLogs\sfor\sa\sbug\sreport = Problema\scom\sum\sjogo?\sRegistros\spara\srelatório\sde\serro
 Problem\swith\sthis\sgame?\sLogs\sfor\sa\sbug\sreport = Problema\scom\seste\sjogo?\sRegistros\spara\srelatório\sde\serro
 Processor = Processador

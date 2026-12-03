@@ -508,6 +508,7 @@ Preparing\sone\s.zip\sfile\swith\sall\sof\sthem... = Eine\s.zip-Datei\smit\salle
 Press\sBACK\sin\sgame = Im\sSpiel\sBACK\sdrücken
 Press\sCircle\sagain\sto\sexit\s%s = Drücke\serneut\sKreis,\sum\s%s\szu\sbeenden
 Press\sSquare\sagain\sto\sremove.\sSaves\sand\sachievements\sremain\sin\sremoved-profiles. = Drücke\serneut\sQuadrat\szum\sEntfernen.\sSpielstände\sund\sErfolge\sbleiben\sin\sremoved-profiles.
+Press\sTriangle\sagain\swithin\s3\ss\sto\sforget\sthis\snetwork\sshare\s(its\saddress,\suser\sand\spassword).\sNothing\son\sthe\sshare\sis\sdeleted. = Drücke\sinnerhalb\svon\s3\ss\serneut\sDreieck,\sum\sdiese\sNetzwerkfreigabe\s(Adresse,\sBenutzer\sund\sPasswort)\szu\svergessen.\sAuf\sder\sFreigabe\swird\snichts\sgelöscht.
 Problem\swith\sa\sgame?\sLogs\sfor\sa\sbug\sreport = Problem\smit\seinem\sSpiel?\sProtokolle\sfür\seinen\sFehlerbericht
 Problem\swith\sthis\sgame?\sLogs\sfor\sa\sbug\sreport = Problem\smit\sdiesem\sSpiel?\sProtokolle\sfür\seinen\sFehlerbericht
 Processor = Prozessor

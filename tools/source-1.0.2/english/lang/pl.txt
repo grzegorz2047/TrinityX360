@@ -508,6 +508,7 @@ Preparing\sone\s.zip\sfile\swith\sall\sof\sthem... = Przygotowywanie\sjednego\sp
 Press\sBACK\sin\sgame = Naciśnij\sBACK\sw\sgrze
 Press\sCircle\sagain\sto\sexit\s%s = Naciśnij\skółko\sjeszcze\sraz,\saby\szamknąć\s%s
 Press\sSquare\sagain\sto\sremove.\sSaves\sand\sachievements\sremain\sin\sremoved-profiles. = Naciśnij\sponownie\sKwadrat,\saby\susunąć.\sZapisy\si\sosiągnięcia\szostaną\sw\sremoved-profiles.
+Press\sTriangle\sagain\swithin\s3\ss\sto\sforget\sthis\snetwork\sshare\s(its\saddress,\suser\sand\spassword).\sNothing\son\sthe\sshare\sis\sdeleted. = Naciśnij\sponownie\sTrójkąt\sw\sciągu\s3\ss,\saby\szapomnieć\sten\sudział\ssieciowy\s(adres,\sużytkownika\si\shasło).\sW\sudziale\snic\snie\szostanie\susunięte.
 Problem\swith\sa\sgame?\sLogs\sfor\sa\sbug\sreport = Problem\sz\sgrą?\sDzienniki\sdo\szgłoszenia\sbłędu
 Problem\swith\sthis\sgame?\sLogs\sfor\sa\sbug\sreport = Problem\sz\stą\sgrą?\sDzienniki\sdo\szgłoszenia\sbłędu
 Processor = Procesor

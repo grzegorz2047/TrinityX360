@@ -296,6 +296,7 @@ on:
       - 'tools/check-net-share-store.cpp'
       - 'tools/check-net-read-ahead.cpp'
       - 'tools/check-net-share-web.cpp'
+      - 'tools/check-net-private-files.cpp'
       - 'tools/check-smb-helper-samba.*'
       - 'licenses/LIBSMB2-*'
       - 'assets/patches/**'

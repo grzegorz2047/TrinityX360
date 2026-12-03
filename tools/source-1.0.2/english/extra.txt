@@ -556,6 +556,8 @@ Network share: press X to test the connection = Compartilhamento de rede: aperte
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = Jogos em um NAS ou PC (compartilhamento de rede SMB): adicione o compartilhamento na página de configurações, aba Rede
 # Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
 Network share: %s = Compartilhamento de rede: %s
+# Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
+Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = Aperte Triângulo de novo em até 3 s para esquecer este compartilhamento de rede (endereço, usuário e senha). Nada é apagado no compartilhamento.
 [added pt]
 Console storage = Armazenamento da consola
 Internal storage = Armazenamento interno
@@ -923,6 +925,8 @@ Network share: press X to test the connection = Partilha de rede: prima X para t
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = Jogos num NAS ou PC (partilha de rede SMB): adicione a partilha na página de definições, separador Rede
 # Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
 Network share: %s = Partilha de rede: %s
+# Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
+Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = Prima Triângulo de novo em 3 s para esquecer esta partilha de rede (endereço, utilizador e palavra-passe). Nada é apagado na partilha.
 [added es]
 Console storage = Almacenamiento de la consola
 Internal storage = Almacenamiento interno
@@ -1290,6 +1294,8 @@ Network share: press X to test the connection = Recurso compartido de red: pulsa
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = Juegos en un NAS o un PC (recurso compartido de red SMB): añade el recurso en la página de ajustes, pestaña Red
 # Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
 Network share: %s = Recurso compartido de red: %s
+# Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
+Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = Pulsa Triángulo otra vez en 3 s para olvidar este recurso compartido de red (dirección, usuario y contraseña). No se borra nada en el recurso.
 [added es-419]
 Console storage = Almacenamiento de la consola
 Internal storage = Almacenamiento interno
@@ -1657,6 +1663,8 @@ Network share: press X to test the connection = Carpeta compartida de red: presi
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = Juegos en un NAS o una PC (carpeta compartida de red SMB): agrega la carpeta compartida en la página de configuración, pestaña Red
 # Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
 Network share: %s = Carpeta compartida de red: %s
+# Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
+Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = Presiona Triángulo otra vez en 3 s para olvidar esta carpeta compartida de red (dirección, usuario y contraseña). No se borra nada en la carpeta compartida.
 [added de]
 Console storage = Konsolenspeicher
 Internal storage = Interner Speicher
@@ -2024,6 +2032,8 @@ Network share: press X to test the connection = Netzwerkfreigabe: Drücke X, um 
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = Spiele auf einem NAS oder PC (SMB-Netzwerkfreigabe): Füge die Freigabe auf der Einstellungsseite hinzu, Registerkarte Netzwerk
 # Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
 Network share: %s = Netzwerkfreigabe: %s
+# Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
+Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = Drücke innerhalb von 3 s erneut Dreieck, um diese Netzwerkfreigabe (Adresse, Benutzer und Passwort) zu vergessen. Auf der Freigabe wird nichts gelöscht.
 [added fr]
 Console storage = Stockage de la console
 Internal storage = Stockage interne
@@ -2391,6 +2401,8 @@ Network share: press X to test the connection = Partage réseau : appuyez sur X 
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = Jeux sur un NAS ou un PC (partage réseau SMB) : ajoutez le partage sur la page des paramètres, onglet Réseau
 # Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
 Network share: %s = Partage réseau : %s
+# Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
+Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = Appuyez de nouveau sur Triangle dans les 3 s pour oublier ce partage réseau (adresse, utilisateur et mot de passe). Rien n'est supprimé sur le partage.
 [added it]
 Console storage = Memoria della console
 Internal storage = Memoria interna
@@ -2758,6 +2770,8 @@ Network share: press X to test the connection = Condivisione di rete: premi X pe
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = Giochi su un NAS o un PC (condivisione di rete SMB): aggiungi la condivisione nella pagina delle impostazioni, scheda Rete
 # Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
 Network share: %s = Condivisione di rete: %s
+# Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
+Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = Premi di nuovo Triangolo entro 3 s per dimenticare questa condivisione di rete (indirizzo, utente e password). Sulla condivisione non viene eliminato nulla.
 [added ja]
 Console storage = 本体ストレージ
 Internal storage = 内部ストレージ
@@ -3125,6 +3139,8 @@ Network share: press X to test the connection = ネットワーク共有：Xで�
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = NASやPCのゲーム（SMBネットワーク共有）：設定ページの「ネットワーク」タブで共有を追加してください
 # Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
 Network share: %s = ネットワーク共有：%s
+# Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
+Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = 3秒以内にもう一度△を押すと、このネットワーク共有（アドレス、ユーザー、パスワード）を削除します。共有上のファイルは削除されません。
 [added ko]
 Console storage = 본체 저장 공간
 Internal storage = 내부 저장 공간
@@ -3492,6 +3508,8 @@ Network share: press X to test the connection = 네트워크 공유: X를 눌러
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = NAS나 PC의 게임(SMB 네트워크 공유): 설정 페이지의 네트워크 탭에서 공유를 추가하세요
 # Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
 Network share: %s = 네트워크 공유: %s
+# Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
+Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = 3초 안에 △를 다시 누르면 이 네트워크 공유(주소, 사용자, 비밀번호)를 잊습니다. 공유의 내용은 삭제되지 않습니다.
 [added nl]
 Console storage = Consoleopslag
 Internal storage = Interne opslag
@@ -3859,6 +3877,8 @@ Network share: press X to test the connection = Netwerkshare: druk op X om de ve
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = Games op een NAS of pc (SMB-netwerkshare): voeg de share toe op de instellingenpagina, tabblad Netwerk
 # Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
 Network share: %s = Netwerkshare: %s
+# Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
+Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = Druk binnen 3 s nogmaals op Driehoek om deze netwerkshare te vergeten (adres, gebruiker en wachtwoord). Er wordt niets op de share verwijderd.
 [added pl]
 Console storage = Pamięć konsoli
 Internal storage = Pamięć wewnętrzna
@@ -4226,6 +4246,8 @@ Network share: press X to test the connection = Udział sieciowy: naciśnij X, a
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = Gry na serwerze NAS lub komputerze (udział sieciowy SMB): dodaj udział na stronie ustawień, karta Sieć
 # Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
 Network share: %s = Udział sieciowy: %s
+# Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
+Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = Naciśnij ponownie Trójkąt w ciągu 3 s, aby zapomnieć ten udział sieciowy (adres, użytkownika i hasło). W udziale nic nie zostanie usunięte.
 [added ru]
 Console storage = Память консоли
 Internal storage = Внутренняя память
@@ -4593,6 +4615,8 @@ Network share: press X to test the connection = Сетевая папка: на�
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = Игры на NAS или ПК (сетевая папка SMB): добавьте общую папку на странице настроек, вкладка «Сеть»
 # Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
 Network share: %s = Сетевая папка: %s
+# Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
+Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = Нажмите «Треугольник» ещё раз в течение 3 с, чтобы забыть эту сетевую папку (адрес, пользователя и пароль). В самой папке ничего не удаляется.
 [added tr]
 Console storage = Konsol depolama alanı
 Internal storage = Dahili depolama
@@ -4960,6 +4984,8 @@ Network share: press X to test the connection = Ağ paylaşımı: bağlantıyı 
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = Bir NAS'taki veya PC'deki oyunlar (SMB ağ paylaşımı): paylaşımı ayarlar sayfasında, Ağ sekmesinde ekleyin
 # Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
 Network share: %s = Ağ paylaşımı: %s
+# Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
+Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = Bu ağ paylaşımını (adres, kullanıcı ve parola) unutmak için 3 sn içinde Üçgen'e tekrar basın. Paylaşımda hiçbir şey silinmez.
 [added zh-Hans]
 Console storage = 主机存储空间
 Internal storage = 内部存储空间
@@ -5327,6 +5353,8 @@ Network share: press X to test the connection = 网络共享：按 X 测试连�
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = NAS 或电脑上的游戏（SMB 网络共享）：请在设置页面的“网络”选项卡中添加共享
 # Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
 Network share: %s = 网络共享：%s
+# Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
+Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = 请在 3 秒内再次按三角键以移除此网络共享（地址、用户名和密码）。共享上的内容不会被删除。
 [added zh-Hant]
 Console storage = 主機儲存空間
 Internal storage = 內部儲存空間
@@ -5693,3 +5721,5 @@ Network share: press X to test the connection = 網路共用：按 X 測試連�
 Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab = NAS 或電腦上的遊戲（SMB 網路共用）：請在設定頁面的「網路」分頁中新增共用
 # Fix 254 (issue #89): the place of a game copy on a network share (library tile, sheet).
 Network share: %s = 網路共用：%s
+# Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
+Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = 請在 3 秒內再按一次三角鍵以移除此網路共用（位址、使用者名稱和密碼）。共用上的內容不會被刪除。

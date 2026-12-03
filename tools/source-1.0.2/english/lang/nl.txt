@@ -508,6 +508,7 @@ Preparing\sone\s.zip\sfile\swith\sall\sof\sthem... = Eén\s.zip-bestand\smet\sal
 Press\sBACK\sin\sgame = BACK\sindrukken\sin\sde\sgame
 Press\sCircle\sagain\sto\sexit\s%s = Druk\snogmaals\sop\sRondje\som\s%s\saf\ste\ssluiten
 Press\sSquare\sagain\sto\sremove.\sSaves\sand\sachievements\sremain\sin\sremoved-profiles. = Druk\snogmaals\sop\sVierkant\som\ste\sverwijderen.\sOpgeslagen\sgames\sen\sprestaties\sblijven\sin\sremoved-profiles.
+Press\sTriangle\sagain\swithin\s3\ss\sto\sforget\sthis\snetwork\sshare\s(its\saddress,\suser\sand\spassword).\sNothing\son\sthe\sshare\sis\sdeleted. = Druk\sbinnen\s3\ss\snogmaals\sop\sDriehoek\som\sdeze\snetwerkshare\ste\svergeten\s(adres,\sgebruiker\sen\swachtwoord).\sEr\swordt\sniets\sop\sde\sshare\sverwijderd.
 Problem\swith\sa\sgame?\sLogs\sfor\sa\sbug\sreport = Probleem\smet\seen\sspel?\sLogs\svoor\seen\sfoutmelding
 Problem\swith\sthis\sgame?\sLogs\sfor\sa\sbug\sreport = Probleem\smet\sdit\sspel?\sLogs\svoor\seen\sfoutmelding
 Processor = Processor

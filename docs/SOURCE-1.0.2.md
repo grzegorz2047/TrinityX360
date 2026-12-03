@@ -448,6 +448,7 @@ also listed here.
 | 254 (`254-smb-copies-last`) | the same game on a local drive and on a network share: the local copy is the tile (a share ranks last), and the place shown is "Network share: <name>" instead of "Internal storage". |
 | 254b (`254b-smb-stall-recovery`) | a share that stops answering mid-game (seen with Windows over Wi-Fi) no longer stalls every read for good: unanswered blocks are asked for again, the helper drops and remakes a stuck session (smaller reads, fewer at once), and the log says what it waits for. |
 | 254c (`254c-smb-demand-pin`) | a game read across two blocks with the pool full no longer waits for a block nobody asked for (seen in GTA IV from a share). |
+| 255 (`255-smb-private-files`) | the network shares' file (it holds their passwords) never goes into a bug report, a logs or saves ZIP or a download from the settings page; forgetting a share in Settings > Game folders takes a second Triangle within 3 s. |
 
 ## Comparison with the official executable
 

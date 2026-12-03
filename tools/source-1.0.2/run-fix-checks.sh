@@ -292,6 +292,7 @@ checks=(
   check-net-share-store.cpp        # fix 250
   check-net-read-ahead.cpp         # fix 250
   check-net-share-web.cpp          # fix 252
+  check-net-private-files.cpp      # fix 255
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -344,6 +345,7 @@ declare -A arguments=(
   [check-power-guard.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-smb-protocol.cpp]="$repo"
   [check-net-share-web.cpp]="$repo/tools/source-1.0.2/english/lang"
+  [check-net-private-files.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-web-boot-log.cpp]="$repo/tools/source-1.0.2/english/lang"
 )
 # The fix each of these checks belongs to: when a test build leaves that fix out
@@ -566,6 +568,7 @@ declare -A fix_of=(
   [check-net-share-store.cpp]=250
   [check-net-read-ahead.cpp]=250
   [check-net-share-web.cpp]=252
+  [check-net-private-files.cpp]=255
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
 # line in build/fix-checks/<check>.includes for compile-one.sh.

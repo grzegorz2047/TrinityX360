@@ -508,6 +508,7 @@ Preparing\sone\s.zip\sfile\swith\sall\sof\sthem... = 正在准备一个包含全
 Press\sBACK\sin\sgame = 在游戏中按\sBACK
 Press\sCircle\sagain\sto\sexit\s%s = 再次按圆圈键退出\s%s
 Press\sSquare\sagain\sto\sremove.\sSaves\sand\sachievements\sremain\sin\sremoved-profiles. = 再按一次方块键以移除。存档和成就会保留在\sremoved-profiles\s中。
+Press\sTriangle\sagain\swithin\s3\ss\sto\sforget\sthis\snetwork\sshare\s(its\saddress,\suser\sand\spassword).\sNothing\son\sthe\sshare\sis\sdeleted. = 请在\s3\s秒内再次按三角键以移除此网络共享（地址、用户名和密码）。共享上的内容不会被删除。
 Problem\swith\sa\sgame?\sLogs\sfor\sa\sbug\sreport = 游戏有问题？用于错误报告的日志
 Problem\swith\sthis\sgame?\sLogs\sfor\sa\sbug\sreport = 这个游戏有问题？用于错误报告的日志
 Processor = 处理器

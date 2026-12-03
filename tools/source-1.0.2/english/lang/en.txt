@@ -510,6 +510,7 @@ Preparing\sone\s.zip\sfile\swith\sall\sof\sthem... = Preparing\sone\s.zip\sfile\
 Press\sBACK\sin\sgame = Press\sBACK\sin\sgame
 Press\sCircle\sagain\sto\sexit\s%s = Press\sCircle\sagain\sto\sexit\s%s
 Press\sSquare\sagain\sto\sremove.\sSaves\sand\sachievements\sremain\sin\sremoved-profiles. = Press\sSquare\sagain\sto\sremove.\sSaves\sand\sachievements\sremain\sin\sremoved-profiles.
+Press\sTriangle\sagain\swithin\s3\ss\sto\sforget\sthis\snetwork\sshare\s(its\saddress,\suser\sand\spassword).\sNothing\son\sthe\sshare\sis\sdeleted. = Press\sTriangle\sagain\swithin\s3\ss\sto\sforget\sthis\snetwork\sshare\s(its\saddress,\suser\sand\spassword).\sNothing\son\sthe\sshare\sis\sdeleted.
 Problem\swith\sa\sgame?\sLogs\sfor\sa\sbug\sreport = Problem\swith\sa\sgame?\sLogs\sfor\sa\sbug\sreport
 Problem\swith\sthis\sgame?\sLogs\sfor\sa\sbug\sreport = Problem\swith\sthis\sgame?\sLogs\sfor\sa\sbug\sreport
 Processor = Processor

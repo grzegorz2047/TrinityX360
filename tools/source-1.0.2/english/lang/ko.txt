@@ -508,6 +508,7 @@ Preparing\sone\s.zip\sfile\swith\sall\sof\sthem... = 모든\s파일을\s담은\s
 Press\sBACK\sin\sgame = 게임에서\sBACK\s누르기
 Press\sCircle\sagain\sto\sexit\s%s = ○\s버튼을\s한\s번\s더\s누르면\s%s이(가)\s종료됩니다
 Press\sSquare\sagain\sto\sremove.\sSaves\sand\sachievements\sremain\sin\sremoved-profiles. = 제거하려면\s□를\s다시\s누르세요.\s저장\s데이터와\s업적은\sremoved-profiles에\s남습니다.
+Press\sTriangle\sagain\swithin\s3\ss\sto\sforget\sthis\snetwork\sshare\s(its\saddress,\suser\sand\spassword).\sNothing\son\sthe\sshare\sis\sdeleted. = 3초\s안에\s△를\s다시\s누르면\s이\s네트워크\s공유(주소,\s사용자,\s비밀번호)를\s잊습니다.\s공유의\s내용은\s삭제되지\s않습니다.
 Problem\swith\sa\sgame?\sLogs\sfor\sa\sbug\sreport = 게임에\s문제가\s있나요?\s버그\s신고용\s로그
 Problem\swith\sthis\sgame?\sLogs\sfor\sa\sbug\sreport = 이\s게임에\s문제가\s있나요?\s버그\s신고용\s로그
 Processor = 프로세서
