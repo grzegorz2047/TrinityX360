@@ -44,14 +44,14 @@ diff --git a/include/xbox360ps5/memexport_batch.hpp b/include/xbox360ps5/memexpo
 diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h
 --- a/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h
 +++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h
-@@ -90,6 +90,7 @@ inline uint32_t PresetMode(uint32_t title_id) {
+@@ -89,6 +89,7 @@ inline uint32_t PresetMode(uint32_t title_id) {
+   switch (title_id) {
      case 0x545407F2:  // Grand Theft Auto IV
      case 0x5454082B:  // Red Dead Redemption
-     case 0x454108E2:  // The Sims 3 (fix 215)
 +    case 0x4D53085B:  // Halo: Reach (fix 246, with fixes 235 and 243: 1.0.9-work-fix243/244)
+     case 0x454108E2:  // The Sims 3 (fix 215)
        return kWorker;
      default:
-       return kOff;
 diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
 --- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
 +++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
