@@ -277,6 +277,9 @@ static void forget_handles_fh(int s) {
 static void share_down(int s, int32_t status, const char *why) {
   struct share *sh = &shares[s];
   struct smb2_context *ctx = sh->ctx;
+  /* A failed connection was already classified by connected_cb (wrong password, no such share,
+   * no server); the service call that then fails must not turn it into a plain read error. */
+  if (sh->state == -1 && sh->failed_status != TXSM_OK) status = sh->failed_status;
   if (why) say("share %s on %s down: %s", sh->name, sh->server, why);
   /* Marked down first: the callbacks smb2_destroy_context runs (every request in flight ends
    * with SMB2_STATUS_SHUTDOWN) must not send anything new on it. */
