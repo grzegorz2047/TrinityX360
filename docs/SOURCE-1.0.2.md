@@ -461,6 +461,7 @@ also listed here.
 | 263 (`263-mem-guest-offsets`) | about 1.8 GiB more memory for every game at every resolution: the parts of the Xbox 360 memory map the emulator never uses no longer take console memory at startup (the guest memory takes 2800 MiB instead of 4608), which leaves more room for 2x resolution. |
 | 272 (`272-thread-reclaim`) | issue #112: games that start many short background tasks while they load (Deca Sports Freedom) no longer run out of room for new ones and stop on a loading screen for good. |
 | 273 (`273-runtime-diag`) | diagnostics can be switched on and off while a game runs, from `diag.txt` in the app's data folder, so a problem can be measured without a special test build. Off by default; nothing changes for players who have no such file. |
+| 273b (`273b-diag-web-census`) | more diagnostics that can be switched on from `diag.txt` while a game runs (GPU call times, thread counts, a thread measurement), and the file can be written from the settings page. Off by default. |
 
 ## Comparison with the official executable
 

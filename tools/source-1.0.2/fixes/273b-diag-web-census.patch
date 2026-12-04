@@ -689,7 +689,15 @@ diff --git a/platform/ps5/web_settings.cpp b/platform/ps5/web_settings.cpp
 diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
 --- a/src/canary_game_main.cpp
 +++ b/src/canary_game_main.cpp
-@@ -3251,6 +3251,8 @@ int main(int argc, char** argv) {
+@@ -217,6 +217,7 @@ int PictureState();  // 1: a picture with content was shown; -1: only black for
+ #include "xbox360ps5/net_path_io.hpp"  // fix 250: games on a network share (issue #89)
+ #include "xbox360ps5/net_share_web.hpp"  // fix 252: the settings page's network shares
+ #include "xbox360ps5/diag_switch.hpp"  // fix 273: runtime diagnostics (diag.txt)
++#include "xbox360ps5/thread_census.hpp"  // fix 273b: the census reporter
+ #include "third_party/imgui/imgui.h"
+ #include <algorithm>
+ #include <atomic>
+@@ -3251,6 +3252,8 @@ int main(int argc, char** argv) {
    // measure-only probes and the old switch files per game while it runs; read here once, then by
    // the "diag" thread (a stat a second). The lines go to the log through XELOGW; never FlushLog.
    xbox360ps5::diag::SetSink([](const char* line) { XELOGW("{}", line); });
@@ -698,7 +706,7 @@ diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
    xbox360ps5::diag::Load(XBOX360PS5_DATA_ROOT, settings_title);
    xbox360ps5::diag::Start();
    // The settings page for a phone on the same network. Its key is shown on
-@@ -4438,9 +4440,9 @@ int main(int argc, char** argv) {
+@@ -4438,9 +4441,9 @@ int main(int argc, char** argv) {
        }
        if (launched) {
          // The game's frame rate: shown when asked for, and in the log every 30 seconds.
@@ -710,7 +718,7 @@ diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
                    const auto timing = xbox360ps5::gpu_diag::counters[i].Take();
              XELOGW("Performance startup gpu-api {}: calls {} total {:.3f} ms worst {:.3f} ms errors {}", xbox360ps5::gpu_diag::names[i], timing.calls, double(timing.nanoseconds)/1e6, double(timing.worst)/1e6, timing.errors);
            }
-@@ -4491,6 +4493,9 @@ int main(int argc, char** argv) {
+@@ -4491,6 +4494,9 @@ int main(int argc, char** argv) {
          auto guide_repeat = std::chrono::steady_clock::now();
          auto back_until = std::chrono::steady_clock::time_point::min();
          auto measure_at = std::chrono::steady_clock::time_point::max();
@@ -720,7 +728,7 @@ diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
          bool auto_measured = false;
          int slow_summaries = 0;
          // The watch for a game that stops showing frames.
-@@ -4896,6 +4901,11 @@ int main(int argc, char** argv) {
+@@ -4896,6 +4902,11 @@ int main(int argc, char** argv) {
            xbox360ps5::hang_watch::ui_loop.Mark(xbox360ps5::hang_watch::kUiPaint);
            context.Tick(); window.Paint();
            xbox360ps5::hang_watch::ui_loop.Mark(xbox360ps5::hang_watch::kUiSample);
@@ -732,7 +740,7 @@ diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
            // A measurement asked for in the guide starts once the game is back in play.
            if (std::chrono::steady_clock::now() >= measure_at) {
              measure_at = std::chrono::steady_clock::time_point::max();
-@@ -5021,9 +5031,9 @@ int main(int argc, char** argv) {
+@@ -5021,9 +5032,9 @@ int main(int argc, char** argv) {
                  30;
  #endif
              if (++samples == summary_samples) {
