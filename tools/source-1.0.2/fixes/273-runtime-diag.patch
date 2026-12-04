@@ -1,0 +1,1590 @@
+diff --git a/include/xbox360ps5/diag_switch.hpp b/include/xbox360ps5/diag_switch.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/diag_switch.hpp
+@@ -0,0 +1,1195 @@
++// SPDX-License-Identifier: MIT
++// Fix 273 (tools/source-1.0.2/fixes/273-runtime-diag.patch): runtime diagnostics.
++//
++// diag.txt and diag-<TITLEID>.txt (uppercase) in the data root switch measure-only probes and the
++// old A/B switch files per game while the game runs, without a new image. The "diag" thread looks
++// at both files once a second (stat; read only on a change) and publishes what they say. Hot paths
++// only ever do one relaxed load (Enabled, AliasText when no diag line names a switch); the files
++// are never read on the GPU thread, the UI thread or a guest thread.
++//
++//   file    := line*            '#' starts a comment (probe lines; alias lines are passed as written)
++//   section := [4D53085B] | [*] the lines below apply to that title only / to every title again
++//   entry   := name word*       probes: on|off|1|0, sample N, period S, lines N, for S, snap N,
++//                               then the probe's own words; aliases: the rest of the line is one
++//                               line of the old file (fence-wait spin = "spin" in fence-wait.txt)
++//   reserved: all off | log lines-per-min N | log effective [N] | mark N
++//
++// Precedence per name: diag-<ID>.txt > the [ID] sections of diag.txt > the global lines of
++// diag.txt > the old file (aliases) > the default or the title's preset. "all off" turns off the
++// probes whose winning line is at its level or below. "snap N", "mark N" and "log effective" act
++// once per new value: what a file says when it is first looked at in this process is the baseline,
++// so a value left in a file never fires at the next start. "for S" counts from the file's mtime,
++// so an Intrusive probe left in a file stays off once that time has passed.
++//
++// The header has no Xenia includes: host checks build it as it is (tools/check-diag-switch.cpp,
++// tools/check-diag-alias.cpp). Everything is inline: one copy in the eboot, core and title alike.
++#pragma once
++
++#include <sys/stat.h>
++#include <time.h>
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cerrno>
++#include <chrono>
++#include <condition_variable>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <set>
++#include <string>
++#include <string_view>
++#include <thread>
++#include <vector>
++
++namespace xbox360ps5::diag {
++
++enum class Kind : uint8_t {
++  kMeasure,    // counters and clocks only
++  kIntrusive,  // measures only, but perturbs timing (signals, GPU queries, a frozen picture);
++               // off again `for` seconds after the file's mtime (default per probe)
++  kAB,         // changes behaviour: the old switch files (kAliases); never in kProbes
++};
++
++// The probes. Each part of fix 273 (and later fixes, such as 277) adds its own.
++enum class Id : uint16_t {
++  kTouch,  // fix 277: accesses to pending exported bytes before the close (hooks in 277)
++  kCount
++};
++
++struct Info {
++  const char* name;    // the word in diag.txt
++  const char* fix;     // the fix that owns the hooks
++  Kind kind;
++  uint16_t period_s;   // the summary window (5-600)
++  uint16_t lines;      // lines per window (1-64)
++  uint32_t for_s;      // default auto-off after the file's mtime (0 = none)
++  const char* keys;    // the probe's own words, blank separated; nullptr = any word passes
++  const char* what;    // one line for the effective table and /api/diag
++};
++inline constexpr Info kProbes[size_t(Id::kCount)] = {
++    {"touch", "277", Kind::kIntrusive, 30, 8, 600, nullptr,
++     "accesses to pending exported bytes before the close (fix 277)"},
++};
++
++// The old switch files that are re-read while a game runs. A diag line for one of these names
++// replaces the file's text for that switch (kind kAB: they change behaviour).
++struct Alias {
++  const char* name;      // the word in diag.txt (the old file's stem)
++  const char* file;      // the old file in the data root
++  const char* fallback;  // its second place, or nullptr
++  const char* fix;
++};
++inline constexpr Alias kAliases[] = {
++    {"readback-deliver", "readback-deliver.txt", nullptr, "142i/157/184"},
++    {"resolve-slots", "resolve-slots.txt", nullptr, "233"},
++    {"memexport-cpu", "memexport-cpu.txt", nullptr, "234"},
++    {"content-checked", "content-checked.txt", nullptr, "216"},
++    {"async-submit", "async-submit.txt", nullptr, "134"},
++    {"readback-keys", "readback-keys.txt", "/download0/xbox360ps5/readback-keys.txt", "91"},
++    {"memexport-batch", "memexport-batch.txt", nullptr, "235/246"},
++    {"fence-wait", "fence-wait.txt", nullptr, "244"},
++    {"event-pulse", "event-pulse.txt", "/download0/xbox360ps5/event-pulse.txt", "180"},
++    {"vfs-delete", "vfs-delete.txt", nullptr, "150"},
++    {"hang-watch-sync", "hang-watch-sync.txt", "/download0/xbox360ps5/hang-watch-sync.txt", "153"},
++    {"draw-memo", "draw-memo.txt", nullptr, "268"},
++};
++inline constexpr size_t kAliasCount = sizeof(kAliases) / sizeof(kAliases[0]);
++static_assert(kAliasCount <= 32, "alias_mask is 32 bits");
++
++// Other switch and marker files in the data root that are read once per start: the effective-table
++// line names them when they exist, so leftover settings show in every game log.
++inline constexpr const char* kLatchedFiles[] = {
++    "write-bounce.on",        "released-memory.off",    "readback-auto.off", "resolve-trace.txt",
++    "focus-gate.txt",         "utility-cache-drive.txt", "elevate-probe.txt", "memexport-probe.txt",
++    "kinect-ghost.txt",       "rest-diag.txt",          "radv-kick-helper.txt", "shader-trace.conf",
++    "dashboard.off",          "bindless-probe.txt",
++};
++
++inline constexpr size_t kMaxFile = 16 * 1024;   // bytes read from a diag file
++inline constexpr size_t kMaxLine = 512;         // characters per line
++inline constexpr size_t kMaxText = 1000;        // characters per log line
++inline constexpr uint32_t kProcessCap = 2000;   // lines per probe per process
++
++// ---------------------------------------------------------------------------------------------
++// The hot side. Written only by the diag thread (Apply); read anywhere with relaxed loads.
++struct alignas(64) State {
++  std::atomic<uint32_t> on{0};         // 0 off; else the generation it was switched on in
++  std::atomic<uint32_t> sample{1};
++  std::atomic<uint32_t> snap{0};       // bumped once per new snap value
++  std::atomic<uint32_t> words_gen{0};  // bumped when the probe's own words change
++  std::atomic<uint32_t> period_s{30};
++  std::atomic<uint32_t> lines{8};
++};
++inline std::array<State, size_t(Id::kCount)> state;
++inline std::atomic<uint32_t> alias_mask{0};   // bit i: some diag level has lines for kAliases[i]
++inline std::atomic<uint32_t> generation{0};   // moves at every change of the effective table
++
++// One relaxed load and a compare when off. Nothing else at any hook.
++inline bool Enabled(Id id) { return state[size_t(id)].on.load(std::memory_order_relaxed) != 0; }
++// 1 in `sample` events, with a per-site counter owned by the calling thread.
++inline bool OneIn(Id id, uint32_t& counter) {
++  if (++counter < state[size_t(id)].sample.load(std::memory_order_relaxed)) return false;
++  counter = 0;
++  return true;
++}
++// A one-shot trigger: true once for each new snap value (`seen` belongs to the caller, starts 0).
++inline bool Snapped(Id id, uint32_t& seen) {
++  const uint32_t v = state[size_t(id)].snap.load(std::memory_order_relaxed);
++  if (v == seen) return false;
++  seen = v;
++  return true;
++}
++
++// ---------------------------------------------------------------------------------------------
++// Small text helpers (pure).
++namespace text {
++inline char Lower(char c) { return c >= 'A' && c <= 'Z' ? char(c - 'A' + 'a') : c; }
++inline char Upper(char c) { return c >= 'a' && c <= 'z' ? char(c - 'a' + 'A') : c; }
++inline std::string LowerCopy(std::string_view s) {
++  std::string out(s);
++  for (char& c : out) c = Lower(c);
++  return out;
++}
++inline bool Blank(char c) { return c == ' ' || c == '\t'; }
++inline bool IsHex8(std::string_view s) {
++  if (s.size() != 8) return false;
++  for (char c : s)
++    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
++  return true;
++}
++inline std::string UpperHex8(std::string_view s) {
++  std::string out(s);
++  for (char& c : out) c = Upper(c);
++  return out;
++}
++// A decimal number 0..max; false (value untouched) for anything else.
++inline bool Number(std::string_view s, uint64_t max, uint64_t* value) {
++  if (s.empty() || s.size() > 10) return false;
++  uint64_t v = 0;
++  for (char c : s) {
++    if (c < '0' || c > '9') return false;
++    v = v * 10 + uint64_t(c - '0');
++  }
++  if (v > max) return false;
++  *value = v;
++  return true;
++}
++inline std::string OneLine(std::string_view s) {
++  std::string out;
++  for (char c : s) {
++    if (c == '\n') out += " | ";
++    else if (c == '\r') continue;
++    else out += c;
++  }
++  return out;
++}
++}  // namespace text
++
++inline int ProbeIndex(std::string_view name) {
++  for (size_t i = 0; i < size_t(Id::kCount); ++i)
++    if (name == kProbes[i].name) return int(i);
++  return -1;
++}
++inline int AliasIndex(std::string_view name) {
++  for (size_t i = 0; i < kAliasCount; ++i)
++    if (name == kAliases[i].name) return int(i);
++  return -1;
++}
++inline const char* KindName(Kind kind) {
++  return kind == Kind::kMeasure ? "measure" : kind == Kind::kIntrusive ? "intrusive" : "A/B";
++}
++
++// ---------------------------------------------------------------------------------------------
++// The parser (pure).
++struct Entry {
++  int line = 0;
++  std::string section;             // "" = every title, else 8 uppercase hex digits
++  std::string name;                // lowercase
++  std::string raw;                 // the rest of the line as written (CR dropped): alias text
++  std::vector<std::string> words;  // the rest, comment dropped, split, lowercase: probe words
++};
++struct Parsed {
++  std::vector<Entry> entries;
++  std::vector<std::string> notes;  // unknown names, bad sections, long lines, a cut file
++};
++
++inline bool KnownName(std::string_view name) {
++  return ProbeIndex(name) >= 0 || AliasIndex(name) >= 0 || name == "all" || name == "log" ||
++         name == "mark";
++}
++
++// `label` names the file in the notes ("diag.txt").
++inline Parsed Parse(std::string_view input, const char* label, bool cut = false) {
++  Parsed out;
++  std::string section;
++  bool section_bad = false;
++  int line_no = 0;
++  size_t at = 0;
++  if (cut) {
++    out.notes.push_back(std::string(label) + ": longer than " + std::to_string(kMaxFile) +
++                        " bytes; read up to there");
++  }
++  while (at < input.size()) {
++    size_t end = input.find('\n', at);
++    if (end == std::string_view::npos) end = input.size();
++    std::string_view line = input.substr(at, end - at);
++    at = end + 1;
++    ++line_no;
++    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
++    if (line.size() > kMaxLine) {
++      out.notes.push_back(std::string(label) + " line " + std::to_string(line_no) +
++                          ": longer than " + std::to_string(kMaxLine) + " characters (ignored)");
++      continue;
++    }
++    size_t p = 0;
++    while (p < line.size() && text::Blank(line[p])) ++p;
++    if (p == line.size() || line[p] == '#') continue;
++    if (line[p] == '[') {
++      const size_t close = line.find(']', p);
++      std::string_view inside =
++          close == std::string_view::npos ? std::string_view() : line.substr(p + 1, close - p - 1);
++      bool ok = close != std::string_view::npos;
++      if (ok) {
++        std::string_view after = line.substr(close + 1);
++        size_t q = 0;
++        while (q < after.size() && text::Blank(after[q])) ++q;
++        ok = q == after.size() || after[q] == '#';
++      }
++      if (ok && inside == "*") {
++        section.clear();
++        section_bad = false;
++      } else if (ok && text::IsHex8(inside)) {
++        section = text::UpperHex8(inside);
++        section_bad = false;
++      } else {
++        section_bad = true;
++        out.notes.push_back(std::string(label) + " line " + std::to_string(line_no) +
++                            ": bad section '" + std::string(line.substr(p)) +
++                            "' (its lines are ignored until the next section)");
++      }
++      continue;
++    }
++    if (section_bad) continue;
++    size_t q = p;
++    while (q < line.size() && !text::Blank(line[q]) && line[q] != '#') ++q;
++    Entry entry;
++    entry.line = line_no;
++    entry.section = section;
++    entry.name = text::LowerCopy(line.substr(p, q - p));
++    if (!KnownName(entry.name)) {
++      out.notes.push_back(std::string(label) + " line " + std::to_string(line_no) +
++                          ": unknown name '" + std::string(line.substr(p, q - p)) + "' (ignored)");
++      continue;
++    }
++    size_t r = q;
++    while (r < line.size() && text::Blank(line[r])) ++r;
++    entry.raw = std::string(line.substr(r));
++    std::string_view rest = line.substr(r);
++    const size_t hash = rest.find('#');
++    if (hash != std::string_view::npos) rest = rest.substr(0, hash);
++    size_t w = 0;
++    while (w < rest.size()) {
++      while (w < rest.size() && text::Blank(rest[w])) ++w;
++      size_t e = w;
++      while (e < rest.size() && !text::Blank(rest[e])) ++e;
++      if (e > w) entry.words.push_back(text::LowerCopy(rest.substr(w, e - w)));
++      w = e;
++    }
++    out.entries.push_back(std::move(entry));
++  }
++  return out;
++}
++
++// ---------------------------------------------------------------------------------------------
++// The resolver (pure). Levels: 3 diag-<ID>.txt, 2 the [ID] sections of diag.txt, 1 the global
++// lines of diag.txt.
++struct FileView {
++  const Parsed* parsed = nullptr;
++  std::string label;                 // "diag.txt" / "diag-4D53085B.txt"
++  int64_t mtime = 0;                 // seconds (wall clock)
++  const std::set<std::string>* fresh = nullptr;  // keys whose value is new in this read
++};
++
++// The key of a one-shot word in its file: "<section>|<name>|<what>".
++inline std::string OneShotKey(const Entry& e, const char* what) {
++  return e.section + "|" + e.name + "|" + what;
++}
++
++struct ProbeSetting {
++  bool line = false;        // some level has a line for it
++  bool on = false;
++  bool expired = false;     // on in the file, but `for` ran out
++  bool all_off = false;     // turned off by "all off"
++  uint32_t sample = 1, period_s = 30, lines = 8, for_s = 0;
++  int64_t deadline = 0;     // wall seconds; 0 = none
++  std::string words;        // the probe's own words, in order
++  std::string from;         // "diag.txt [4D53085B] line 4"
++  int level = 0;
++  bool snap_fresh = false;
++  bool operator==(const ProbeSetting& o) const {
++    return on == o.on && expired == o.expired && sample == o.sample && period_s == o.period_s &&
++           lines == o.lines && for_s == o.for_s && words == o.words && from == o.from &&
++           all_off == o.all_off && deadline == o.deadline;
++  }
++};
++struct AliasSetting {
++  bool line = false;
++  std::string text;  // the lines, joined with '\n'
++  std::string from;
++  int level = 0;
++  bool operator==(const AliasSetting& o) const {
++    return line == o.line && text == o.text && from == o.from;
++  }
++};
++struct Resolved {
++  std::array<ProbeSetting, size_t(Id::kCount)> probes;
++  std::array<AliasSetting, kAliasCount> aliases;
++  uint32_t lines_per_min = 240;
++  int all_off_level = 0;
++  std::string all_off_from;
++  std::vector<std::string> marks;  // fresh "mark N" values, with their source
++  bool log_effective = false;      // a fresh "log effective"
++  std::vector<std::string> notes;  // malformed numbers, unknown probe words
++};
++
++inline std::string SourceText(const FileView& file, const Entry& e) {
++  std::string out = file.label;
++  if (!e.section.empty()) out += " [" + e.section + "]";
++  return out + " line " + std::to_string(e.line);
++}
++
++inline Resolved Resolve(const FileView& global, const FileView& own, std::string_view title,
++                        int64_t now_wall) {
++  Resolved out;
++  struct Line {
++    int level;
++    const Entry* e;
++    const FileView* file;
++  };
++  std::vector<Line> lines;
++  auto gather = [&](const FileView& file, bool own_file) {
++    if (!file.parsed) return;
++    for (const Entry& e : file.parsed->entries) {
++      int level = 0;
++      if (own_file) level = e.section.empty() || e.section == title ? 3 : 0;
++      else if (e.section.empty()) level = 1;
++      else if (!title.empty() && e.section == title) level = 2;
++      if (level) lines.push_back({level, &e, &file});
++    }
++  };
++  gather(global, false);
++  gather(own, true);
++  auto winner = [&](std::string_view name) {
++    int best = 0;
++    for (const Line& l : lines)
++      if (l.e->name == name) best = std::max(best, l.level);
++    return best;
++  };
++  auto fresh = [](const Line& l, const char* what) {
++    return l.file->fresh && l.file->fresh->count(OneShotKey(*l.e, what)) != 0;
++  };
++  // Reserved words.
++  {
++    int log_level = 0;
++    for (const Line& l : lines)
++      if (l.e->name == "log" && !l.e->words.empty() && l.e->words[0] == "lines-per-min")
++        log_level = std::max(log_level, l.level);
++    for (const Line& l : lines) {
++      const Entry& e = *l.e;
++      if (e.name == "all") {
++        if (e.words.size() == 1 && e.words[0] == "off") {
++          if (l.level >= out.all_off_level) {
++            out.all_off_level = l.level;
++            out.all_off_from = SourceText(*l.file, e);
++          }
++        } else {
++          out.notes.push_back(SourceText(*l.file, e) + ": 'all' takes only 'off' (ignored)");
++        }
++      } else if (e.name == "log") {
++        if (e.words.size() == 2 && e.words[0] == "lines-per-min") {
++          uint64_t v = 0;
++          if (l.level == log_level && text::Number(e.words[1], 1000000, &v)) {
++            out.lines_per_min = uint32_t(std::clamp<uint64_t>(v, 30, 2000));
++          } else if (l.level == log_level) {
++            out.notes.push_back(SourceText(*l.file, e) + ": lines-per-min wants a number (kept " +
++                                std::to_string(out.lines_per_min) + ")");
++          }
++        } else if (!e.words.empty() && e.words[0] == "effective" && e.words.size() <= 2) {
++          if (fresh(l, "effective")) out.log_effective = true;
++        } else {
++          out.notes.push_back(SourceText(*l.file, e) + ": 'log' takes 'lines-per-min N' or "
++                                                       "'effective' (ignored)");
++        }
++      } else if (e.name == "mark") {
++        if (e.words.size() == 1) {
++          if (fresh(l, "mark")) out.marks.push_back(e.words[0] + " (" + SourceText(*l.file, e) + ")");
++        } else {
++          out.notes.push_back(SourceText(*l.file, e) + ": 'mark' takes one word (ignored)");
++        }
++      }
++    }
++  }
++  // Probes.
++  for (size_t i = 0; i < size_t(Id::kCount); ++i) {
++    const Info& info = kProbes[i];
++    ProbeSetting& p = out.probes[i];
++    p.period_s = info.period_s;
++    p.lines = info.lines;
++    p.for_s = info.kind == Kind::kIntrusive ? info.for_s : 0;
++    const int level = winner(info.name);
++    if (!level) continue;
++    p.line = true;
++    p.level = level;
++    int64_t mtime = 0;
++    std::vector<std::string> own_words;
++    for (const Line& l : lines) {
++      if (l.level != level || l.e->name != info.name) continue;
++      const Entry& e = *l.e;
++      p.from = SourceText(*l.file, e);
++      mtime = l.file->mtime;
++      const std::vector<std::string>& w = e.words;
++      for (size_t k = 0; k < w.size(); ++k) {
++        const std::string& word = w[k];
++        if (word == "on" || word == "1") {
++          p.on = true;
++        } else if (word == "off" || word == "0") {
++          p.on = false;
++        } else if (word == "sample" || word == "period" || word == "lines" || word == "for" ||
++                   word == "snap") {
++          uint64_t v = 0;
++          const bool ok = k + 1 < w.size() && text::Number(w[k + 1], 4000000000ull, &v);
++          if (!ok) {
++            out.notes.push_back(std::string(info.name) + ": '" + word +
++                                "' wants a number (default kept; " + SourceText(*l.file, e) + ")");
++            continue;
++          }
++          ++k;
++          if (word == "sample") p.sample = uint32_t(std::clamp<uint64_t>(v, 1, 1000000));
++          else if (word == "period") p.period_s = uint32_t(std::clamp<uint64_t>(v, 5, 600));
++          else if (word == "lines") p.lines = uint32_t(std::clamp<uint64_t>(v, 1, 64));
++          else if (word == "for") p.for_s = uint32_t(std::min<uint64_t>(v, 86400));
++          else if (fresh(l, "snap")) p.snap_fresh = true;
++        } else {
++          bool known = info.keys == nullptr;
++          if (!known) {
++            std::string_view keys(info.keys);
++            size_t s = 0;
++            while (s < keys.size() && !known) {
++              size_t t = keys.find(' ', s);
++              if (t == std::string_view::npos) t = keys.size();
++              known = keys.substr(s, t - s) == word;
++              s = t + 1;
++            }
++          }
++          if (!known) {
++            out.notes.push_back(std::string(info.name) + ": unknown word '" + word +
++                                "' (ignored; " + SourceText(*l.file, e) + ")");
++            continue;
++          }
++          own_words.push_back(word);
++        }
++      }
++    }
++    for (const std::string& w : own_words) p.words += (p.words.empty() ? "" : " ") + w;
++    if (out.all_off_level && level <= out.all_off_level) {
++      p.on = false;
++      p.all_off = true;
++      p.snap_fresh = false;
++    }
++    if (p.on && p.for_s) {
++      p.deadline = mtime + int64_t(p.for_s);
++      if (now_wall >= p.deadline) {
++        p.on = false;
++        p.expired = true;
++      }
++    }
++  }
++  // Aliases: the winning level's lines, each exactly as written, joined with '\n'.
++  for (size_t i = 0; i < kAliasCount; ++i) {
++    const int level = winner(kAliases[i].name);
++    if (!level) continue;
++    AliasSetting& a = out.aliases[i];
++    a.line = true;
++    a.level = level;
++    int count = 0;
++    for (const Line& l : lines) {
++      if (l.level != level || l.e->name != kAliases[i].name) continue;
++      if (count++) a.text += '\n';
++      a.text += l.e->raw;
++      if (count == 1) a.from = SourceText(*l.file, *l.e);
++    }
++    if (count > 1) a.from += " (+" + std::to_string(count - 1) + " more)";
++  }
++  return out;
++}
++
++// ---------------------------------------------------------------------------------------------
++// The engine: files, snapshot, budget, log sink, the diag thread. Never destroyed (exit safety:
++// the process may end while the detached thread still waits).
++using Sink = void (*)(const char* line);
++using Reporter = void (*)(double window_s, uint32_t gen);
++
++struct Clock {
++  uint64_t mono_ns = 0;  // steady clock
++  int64_t wall_s = 0;    // time(): compared with file mtimes
++};
++inline Clock Now() {
++  Clock c;
++  c.mono_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                           std::chrono::steady_clock::now().time_since_epoch())
++                           .count());
++  c.wall_s = int64_t(::time(nullptr));
++  return c;
++}
++
++struct Window {
++  uint64_t start_ns = 0;
++  uint32_t gen = 0;         // the generation the open window started in
++  uint32_t closed_gen = 0;  // the generation of the window Due() just closed
++};
++
++struct Snapshot {
++  std::array<bool, kAliasCount> alias_line{};
++  std::array<std::string, kAliasCount> alias_text;
++  std::array<const char*, kAliasCount> alias_from{};
++  std::array<uint32_t, kAliasCount> alias_gen{};
++  std::array<std::string, size_t(Id::kCount)> words;
++};
++
++struct Budget {
++  std::atomic<uint64_t> window{0};   // window index (seconds / period)
++  std::atomic<uint32_t> count{0};    // lines in that window
++  std::atomic<uint32_t> total{0};    // lines in this process
++  std::atomic<uint32_t> dropped{0};  // since the last drop report
++  std::atomic<bool> cap_logged{false};
++};
++
++struct FileState {
++  bool looked = false;     // looked at once in this process (its one-shot words are the baseline)
++  long long stamp = -2;    // mtime * 1000003 + size; -1 = absent; -2 = not looked yet
++  int64_t mtime = 0;
++  std::string path, label;
++  Parsed parsed;
++  std::map<std::string, std::string> one_shots;  // key -> value as last read
++  std::set<std::string> fresh;                   // keys new in the last read (consumed by Apply)
++};
++
++struct Core {
++  std::mutex mu;                       // the snapshot pointer, the title; never held during I/O
++  std::shared_ptr<const Snapshot> snapshot;
++  std::string title;                   // uppercase, "" before a game
++  uint32_t title_gen = 0;
++  std::mutex poll_mu;                  // Load/Poll/SetTitle's resolve: one at a time
++  std::string root;
++  bool loaded = false;
++  uint64_t start_ns = 0;
++  uint32_t seen_title_gen = 0;
++  std::string files_title;             // the title diag-<ID>.txt was opened for
++  FileState global_file, own_file;
++  Resolved current;
++  std::array<uint32_t, kAliasCount> alias_gen{};
++  std::array<uint32_t, size_t(Id::kCount)> words_gen{};
++  std::array<Budget, size_t(Id::kCount)> budget;
++  std::atomic<uint64_t> minute{0};
++  std::atomic<uint32_t> minute_count{0};
++  std::atomic<uint32_t> lines_per_min{240};
++  uint64_t drops_reported_ns = 0;
++  std::array<std::atomic<Reporter>, size_t(Id::kCount)> reporters{};
++  std::array<Window, size_t(Id::kCount)> report_windows{};
++  std::atomic<Sink> sink{nullptr};
++  std::atomic<int> in_sink{0};
++  std::atomic<bool> stopped{false};
++  std::atomic<bool> thread_started{false};
++  std::mutex wake_mu;
++  std::condition_variable wake_cv;
++  bool wake = false;
++  std::array<std::atomic<uint32_t>, kAliasCount> cut_logged{};
++  std::mutex intern_mu;
++  std::set<std::string> interned;
++};
++inline Core*& CorePointer() {
++  static Core* core = new Core();
++  return core;
++}
++inline Core& core() { return *CorePointer(); }
++
++// A string that lives as long as the process (from strings for the switches' own log lines).
++inline const char* Intern(const std::string& s) {
++  Core& c = core();
++  std::lock_guard<std::mutex> lock(c.intern_mu);
++  if (c.interned.size() >= 512 && !c.interned.count(s)) return "diag.txt";
++  return c.interned.insert(s).first->c_str();
++}
++
++// Log lines go through the sink (main sets one that does XELOGW("{}", line)); none before
++// SetSink and none after Stop.
++inline void Emit(const std::string& line) {
++  Core& c = core();
++  c.in_sink.fetch_add(1, std::memory_order_seq_cst);
++  if (!c.stopped.load(std::memory_order_seq_cst)) {
++    if (Sink sink = c.sink.load(std::memory_order_acquire)) {
++      sink(line.size() > kMaxText ? (line.substr(0, kMaxText) + " [cut]").c_str() : line.c_str());
++    }
++  }
++  c.in_sink.fetch_sub(1, std::memory_order_seq_cst);
++}
++inline void SetSink(Sink sink) { core().sink.store(sink, std::memory_order_release); }
++// Before ShutdownLogging: no line is written after this returns (it waits up to 200 ms for a line
++// being written), and the diag thread stops at its next wake.
++inline void Stop() {
++  Core& c = core();
++  c.stopped.store(true, std::memory_order_seq_cst);
++  {
++    std::lock_guard<std::mutex> lock(c.wake_mu);
++    c.wake = true;
++  }
++  c.wake_cv.notify_all();
++  for (int i = 0; i < 200 && c.in_sink.load(std::memory_order_seq_cst) != 0; ++i)
++    std::this_thread::sleep_for(std::chrono::milliseconds(1));
++}
++
++inline double SinceStart(const Clock& clock) {
++  const Core& c = core();
++  return c.start_ns && clock.mono_ns >= c.start_ns ? double(clock.mono_ns - c.start_ns) / 1e9 : 0.0;
++}
++
++// A probe's log line: the per-probe window and process budgets and the global per-minute budget;
++// "; gen N" is added. False when the line was dropped (counted, reported once a minute).
++// Lock-free: the GPU thread calls it.
++inline bool Line(Id id, std::string_view body, int64_t gen = -1, uint64_t now_ns = 0) {
++  Core& c = core();
++  const size_t i = size_t(id);
++  Budget& b = c.budget[i];
++  if (!now_ns) now_ns = Now().mono_ns;
++  const uint64_t now_s = now_ns / 1000000000ull;
++  if (c.stopped.load(std::memory_order_relaxed)) return false;
++  const uint32_t total = b.total.load(std::memory_order_relaxed);
++  if (total >= kProcessCap) {
++    b.dropped.fetch_add(1, std::memory_order_relaxed);
++    if (!b.cap_logged.exchange(true)) {
++      Emit(std::string("Diag: ") + kProbes[i].name + " reached " + std::to_string(kProcessCap) +
++           " lines in this process; its further lines are dropped");
++    }
++    return false;
++  }
++  const uint32_t period = std::max<uint32_t>(state[i].period_s.load(std::memory_order_relaxed), 1);
++  const uint64_t window = now_s / period;
++  uint64_t seen = b.window.load(std::memory_order_relaxed);
++  if (seen != window && b.window.compare_exchange_strong(seen, window)) b.count.store(0);
++  if (b.count.fetch_add(1, std::memory_order_relaxed) >=
++      state[i].lines.load(std::memory_order_relaxed)) {
++    b.dropped.fetch_add(1, std::memory_order_relaxed);
++    return false;
++  }
++  const uint64_t minute = now_s / 60;
++  uint64_t m = c.minute.load(std::memory_order_relaxed);
++  if (m != minute && c.minute.compare_exchange_strong(m, minute)) c.minute_count.store(0);
++  if (c.minute_count.fetch_add(1, std::memory_order_relaxed) >=
++      c.lines_per_min.load(std::memory_order_relaxed)) {
++    b.dropped.fetch_add(1, std::memory_order_relaxed);
++    return false;
++  }
++  b.total.fetch_add(1, std::memory_order_relaxed);
++  const uint32_t g = gen >= 0 ? uint32_t(gen) : generation.load(std::memory_order_relaxed);
++  std::string line(body.substr(0, kMaxText - 24));
++  if (body.size() > kMaxText - 24) line += " [cut]";
++  line += "; gen " + std::to_string(g);
++  Emit(line);
++  return true;
++}
++
++// Window plumbing for probes whose counters live on their owner thread: true once per period,
++// and early when the effective table changed (an A/B switch moved), so one line never mixes two
++// settings. *window_s gets the length; w.closed_gen the generation of the closed window.
++inline bool Due(Id id, Window& w, uint64_t now_ns, double* window_s) {
++  const uint32_t g = generation.load(std::memory_order_relaxed);
++  if (!w.start_ns) {
++    w.start_ns = now_ns;
++    w.gen = g;
++    return false;
++  }
++  const uint64_t period =
++      uint64_t(std::max<uint32_t>(state[size_t(id)].period_s.load(std::memory_order_relaxed), 1)) *
++      1000000000ull;
++  if (now_ns - w.start_ns < period && g == w.gen) return false;
++  if (window_s) *window_s = double(now_ns - w.start_ns) / 1e9;
++  w.closed_gen = w.gen;
++  w.start_ns = now_ns;
++  w.gen = g;
++  return true;
++}
++// Probes whose counters are atomics: the diag thread calls the reporter at each window's end
++// while the probe is on.
++inline void SetReporter(Id id, Reporter reporter) {
++  core().reporters[size_t(id)].store(reporter, std::memory_order_release);
++}
++
++// The probe's own words ("reads on"), for its owner thread when words_gen moved. Takes a mutex
++// for a pointer copy: never per draw.
++inline std::string Words(Id id) {
++  Core& c = core();
++  std::shared_ptr<const Snapshot> s;
++  {
++    std::lock_guard<std::mutex> lock(c.mu);
++    s = c.snapshot;
++  }
++  return s ? s->words[size_t(id)] : std::string();
++}
++
++// The switch sites (section 3 of the design). True only when some diag level has lines for this
++// alias: *text gets them (each line as written after the name, joined with '\n'), *from a
++// process-lifetime description ("diag.txt [4D53085B] line 5"), *gen the alias's generation (it
++// moves at each change of its text). False: the site reads its old file exactly as before.
++// No diag line anywhere: one relaxed load, no lock, no I/O.
++inline bool AliasText(const char* name, std::string* text, const char** from,
++                      uint32_t* gen = nullptr) {
++  const uint32_t mask = alias_mask.load(std::memory_order_relaxed);
++  if (!mask) return false;
++  const int i = AliasIndex(name);
++  if (i < 0 || !((mask >> i) & 1u)) return false;
++  Core& c = core();
++  std::shared_ptr<const Snapshot> s;
++  {
++    std::lock_guard<std::mutex> lock(c.mu);
++    s = c.snapshot;
++  }
++  if (!s || !s->alias_line[size_t(i)]) return false;
++  if (text) *text = s->alias_text[size_t(i)];
++  if (from) *from = s->alias_from[size_t(i)];
++  if (gen) *gen = s->alias_gen[size_t(i)];
++  return true;
++}
++// The site's old buffer cap (fence-wait read 511 bytes, vfs-delete 63, ...): text longer than
++// `cap` is cut there, logged once per generation of that alias.
++inline void Capped(std::string& text, size_t cap, const char* name, uint32_t gen) {
++  if (text.size() <= cap) return;
++  const int i = AliasIndex(name);
++  text.resize(cap);
++  if (i < 0) return;
++  std::atomic<uint32_t>& logged = core().cut_logged[size_t(i)];
++  if (logged.exchange(gen + 1) != gen + 1) {
++    Emit(std::string("Diag A/B: ") + name + ": the diag lines are longer than the " +
++         std::to_string(cap) + " bytes this switch reads; cut there");
++  }
++}
++
++// For the sites that read their file into a char buffer: the alias text cut to `cap` and copied
++// into `out` (cap + 1 bytes, already zeroed); returns the length, as fread did.
++inline size_t CopyText(std::string& text, char* out, size_t cap, const char* name, uint32_t gen) {
++  Capped(text, cap, name, gen);
++  std::memcpy(out, text.data(), text.size());
++  return text.size();
++}
++
++// ---------------------------------------------------------------------------------------------
++// The diag thread's side.
++namespace detail {
++inline bool StatFile(const std::string& path, long long* stamp, int64_t* mtime) {
++  struct stat info;
++  if (::stat(path.c_str(), &info) != 0) return false;
++  *stamp = (long long)info.st_mtime * 1000003LL + (long long)info.st_size;
++  *mtime = int64_t(info.st_mtime);
++  return true;
++}
++inline bool Exists(const std::string& path) {
++  struct stat info;
++  return ::stat(path.c_str(), &info) == 0;
++}
++// One look at a diag file: stat, and a read only when it changed. True when it changed.
++inline bool Look(FileState& f) {
++  long long stamp = -1;
++  int64_t mtime = 0;
++  if (!f.path.empty()) StatFile(f.path, &stamp, &mtime);
++  const bool first = !f.looked;
++  if (!first && stamp == f.stamp) return false;
++  f.stamp = stamp;
++  f.mtime = mtime;
++  std::string data;
++  bool cut = false;
++  if (stamp != -1) {
++    if (FILE* file = std::fopen(f.path.c_str(), "rb")) {
++      char chunk[4096];
++      size_t got;
++      while ((got = std::fread(chunk, 1, sizeof(chunk), file)) > 0) {
++        data.append(chunk, got);
++        if (data.size() > kMaxFile) {
++          data.resize(kMaxFile);
++          cut = true;
++          break;
++        }
++      }
++      std::fclose(file);
++    }
++  }
++  f.parsed = Parse(data, f.label.c_str(), cut);
++  std::map<std::string, std::string> shots;
++  for (const Entry& e : f.parsed.entries) {
++    const std::vector<std::string>& w = e.words;
++    if (e.name == "mark" && w.size() == 1) shots[OneShotKey(e, "mark")] = w[0];
++    if (e.name == "log" && !w.empty() && w[0] == "effective")
++      shots[OneShotKey(e, "effective")] = w.size() > 1 ? w[1] : std::string("-");
++    for (size_t k = 0; k + 1 < w.size(); ++k)
++      if (w[k] == "snap") shots[OneShotKey(e, "snap")] = w[k + 1];
++  }
++  f.fresh.clear();
++  if (!first) {
++    for (const auto& [key, value] : shots) {
++      auto it = f.one_shots.find(key);
++      if (it == f.one_shots.end() || it->second != value) f.fresh.insert(key);
++    }
++  }
++  f.one_shots = std::move(shots);
++  f.looked = true;
++  return true;
++}
++inline std::string Describe(const ProbeSetting& p, const Info& info) {
++  std::string out = p.on ? "on" : "off";
++  if (p.sample != 1) out += " sample " + std::to_string(p.sample);
++  if (p.period_s != info.period_s) out += " period " + std::to_string(p.period_s);
++  if (p.lines != info.lines) out += " lines " + std::to_string(p.lines);
++  if (!p.words.empty()) out += " '" + p.words + "'";
++  return out;
++}
++
++inline void PublishSnapshot(Core& c) {
++  auto s = std::make_shared<Snapshot>();
++  uint32_t mask = 0;
++  for (size_t i = 0; i < kAliasCount; ++i) {
++    const AliasSetting& a = c.current.aliases[i];
++    s->alias_line[i] = a.line;
++    s->alias_text[i] = a.text;
++    s->alias_from[i] = a.line ? Intern(a.from) : nullptr;
++    s->alias_gen[i] = c.alias_gen[i];
++    if (a.line) mask |= 1u << i;
++  }
++  for (size_t i = 0; i < size_t(Id::kCount); ++i) s->words[i] = c.current.probes[i].words;
++  {
++    std::lock_guard<std::mutex> lock(c.mu);
++    c.snapshot = std::move(s);
++  }
++  alias_mask.store(mask, std::memory_order_release);
++}
++
++// Effective-table line: what is on, where from, and the leftover switch files in the data root.
++inline std::string EffectiveLine(Core& c, const Clock& clock, const std::string& title) {
++  std::string out = "Diag: effective for " + (title.empty() ? std::string("the launcher") : title) +
++                    " at +" + std::to_string(int(SinceStart(clock))) + " s (gen " +
++                    std::to_string(generation.load()) + "): ";
++  std::string parts;
++  auto add = [&](const std::string& s) { parts += (parts.empty() ? "" : "; ") + s; };
++  for (size_t i = 0; i < size_t(Id::kCount); ++i) {
++    const ProbeSetting& p = c.current.probes[i];
++    if (!p.line) continue;
++    std::string s = std::string(kProbes[i].name) + " " + Describe(p, kProbes[i]) + " (" + p.from + ")";
++    if (p.expired) s += " expired";
++    if (p.all_off) s += " under all off";
++    if (p.on && kProbes[i].kind == Kind::kIntrusive && p.level == 1) s += " (global, intrusive)";
++    add(s);
++  }
++  for (size_t i = 0; i < kAliasCount; ++i) {
++    const AliasSetting& a = c.current.aliases[i];
++    if (a.line) add(std::string("A/B ") + kAliases[i].name + " '" + text::OneLine(a.text) + "' (" + a.from + ")");
++  }
++  if (c.current.all_off_level) add("all off (" + c.current.all_off_from + ")");
++  out += parts.empty() ? std::string("nothing from diag files") : parts;
++  out += c.global_file.stamp == -1 ? "; no diag.txt" : "";
++  std::string left;
++  auto leftover = [&](const std::string& name, const std::string& path) {
++    if (Exists(path)) left += (left.empty() ? "" : ", ") + name;
++  };
++  for (const Alias& a : kAliases) {
++    leftover(a.file, c.root + "/" + a.file);
++    if (a.fallback) leftover(a.fallback, a.fallback);
++  }
++  for (const char* f : kLatchedFiles) leftover(f, c.root + "/" + f);
++  if (!title.empty()) {
++    leftover("game-configs/" + title + ".config.toml", c.root + "/game-configs/" + title + ".config.toml");
++    leftover("game-settings/" + title + ".txt", c.root + "/game-settings/" + title + ".txt");
++  }
++  out += left.empty() ? "; no switch files in the data root" : "; switch files in the data root: " + left;
++  return out;
++}
++
++// Resolve what the files say, publish it and log each change. Called with poll_mu held.
++inline void Apply(Core& c, const Clock& clock, const std::string& title, bool force_effective) {
++  FileView g, o;
++  g.parsed = &c.global_file.parsed;
++  g.label = c.global_file.label;
++  g.mtime = c.global_file.mtime;
++  g.fresh = &c.global_file.fresh;
++  if (!title.empty() && c.files_title == title) {
++    o.parsed = &c.own_file.parsed;
++    o.label = c.own_file.label;
++    o.mtime = c.own_file.mtime;
++    o.fresh = &c.own_file.fresh;
++  }
++  Resolved next = Resolve(g, o, title, clock.wall_s);
++  c.global_file.fresh.clear();
++  c.own_file.fresh.clear();
++  const double at = SinceStart(clock);
++  char at_text[32];
++  std::snprintf(at_text, sizeof(at_text), "%.1f", at);
++  bool changed = false;
++  for (size_t i = 0; i < size_t(Id::kCount); ++i) {
++    const Info& info = kProbes[i];
++    const ProbeSetting& was = c.current.probes[i];
++    const ProbeSetting& p = next.probes[i];
++    if (!(p == was) || !c.loaded) {
++      if (p.line || was.line) {
++        std::string line = "Diag: " + std::string(info.name) + " " + Describe(p, info);
++        line += p.line ? " (" + p.from + ")" : std::string(" (no line)");
++        line += std::string(" at +") + at_text + " s; was " + Describe(was, info);
++        if (p.on && info.kind == Kind::kIntrusive) {
++          line += p.deadline ? "; intrusive, off " + std::to_string(p.for_s) +
++                                   " s after the file's time (" +
++                                   std::to_string(std::max<int64_t>(p.deadline - clock.wall_s, 0)) +
++                                   " s left)"
++                             : std::string("; intrusive, no time limit (for 0)");
++        }
++        if (p.expired && !was.on) {
++          line += "; expired, not armed: for " + std::to_string(p.for_s) +
++                  " s from the file's time ran out " +
++                  std::to_string(clock.wall_s - p.deadline) + " s ago";
++        } else if (p.expired) {
++          line += "; for " + std::to_string(p.for_s) + " s from the file's time ran out";
++        }
++        if (p.all_off) line += "; all off (" + next.all_off_from + ")";
++        Emit(line);
++      }
++      changed = true;
++    }
++    State& s = state[i];
++    if (p.on != (s.on.load() != 0)) s.on.store(p.on ? generation.load() + 1 : 0);
++    s.sample.store(p.sample);
++    s.period_s.store(p.period_s);
++    s.lines.store(p.lines);
++    if (p.words != was.words) s.words_gen.store(++c.words_gen[i]);
++    if (p.snap_fresh) {
++      s.snap.store(s.snap.load() + 1);
++      Emit("Diag: " + std::string(info.name) + " snap at +" + at_text + " s (" + p.from + ")");
++    }
++  }
++  for (size_t i = 0; i < kAliasCount; ++i) {
++    const AliasSetting& was = c.current.aliases[i];
++    const AliasSetting& a = next.aliases[i];
++    if (a == was) continue;
++    ++c.alias_gen[i];
++    changed = true;
++    const std::string old_file = c.root + "/" + kAliases[i].file;
++    if (a.line) {
++      std::string line = "Diag A/B: " + std::string(kAliases[i].name) + " from " + a.from + " at +" +
++                         at_text + " s: '" + text::OneLine(a.text) + "'; was " +
++                         (was.line ? "'" + text::OneLine(was.text) + "' (" + was.from + ")"
++                                   : std::string("the old file or the default"));
++      if (Exists(old_file)) line += std::string(" (") + kAliases[i].file + " present, not used)";
++      Emit(line);
++    } else {
++      Emit("Diag A/B: " + std::string(kAliases[i].name) + " back to " + kAliases[i].file +
++           " or the default at +" + at_text + " s; was '" + text::OneLine(was.text) + "' (" +
++           was.from + ")");
++    }
++  }
++  if (next.notes != c.current.notes)
++    for (const std::string& note : next.notes) Emit("Diag: " + note);
++  for (const std::string& m : next.marks) {
++    Emit("Diag mark " + m + " at +" + at_text + " s (gen " + std::to_string(generation.load()) + ")");
++  }
++  if (next.lines_per_min != c.current.lines_per_min) {
++    Emit("Diag: log lines-per-min " + std::to_string(next.lines_per_min));
++  }
++  c.lines_per_min.store(next.lines_per_min);
++  const bool log_effective = next.log_effective;
++  c.current = std::move(next);
++  if (changed) generation.fetch_add(1);
++  if (changed || !c.loaded) PublishSnapshot(c);
++  if (force_effective || log_effective) Emit(EffectiveLine(c, clock, title));
++}
++
++inline void Reports(Core& c, const Clock& clock) {
++  for (size_t i = 0; i < size_t(Id::kCount); ++i) {
++    Reporter r = c.reporters[i].load(std::memory_order_acquire);
++    if (!r || !Enabled(Id(i))) {
++      c.report_windows[i] = Window();
++      continue;
++    }
++    double window_s = 0;
++    if (Due(Id(i), c.report_windows[i], clock.mono_ns, &window_s)) r(window_s, c.report_windows[i].closed_gen);
++  }
++  if (clock.mono_ns - c.drops_reported_ns >= 60000000000ull) {
++    c.drops_reported_ns = clock.mono_ns;
++    uint32_t sum = 0;
++    std::string parts;
++    for (size_t i = 0; i < size_t(Id::kCount); ++i) {
++      const uint32_t d = c.budget[i].dropped.exchange(0);
++      if (!d) continue;
++      sum += d;
++      parts += (parts.empty() ? "" : ", ") + std::string(kProbes[i].name) + " " + std::to_string(d);
++    }
++    if (sum) Emit("Diag: " + std::to_string(sum) + " lines dropped in the last 60 s (" + parts + ")");
++  }
++}
++
++inline void ClockSelfTest() {
++  std::string out = "Diag: clocks (for thread-cpu, fix 273c): ";
++#if defined(_WIN32)
++  out += "not looked at on this host";
++  Emit(out);
++  return;
++#endif
++  auto one = [&](const char* name, long id) {
++    out += name;
++    if (id < 0) {
++      out += " not defined in this build";
++      return;
++    }
++    struct timespec ts{};
++    errno = 0;
++    if (::clock_gettime(clockid_t(id), &ts) == 0) {
++      char t[48];
++      std::snprintf(t, sizeof(t), " ok (%.1f ms)", double(ts.tv_sec) * 1e3 + double(ts.tv_nsec) / 1e6);
++      out += t;
++    } else {
++      out += " unsupported (errno " + std::to_string(errno) + ")";
++    }
++  };
++#if defined(CLOCK_THREAD_CPUTIME_ID)
++  one("thread CPU clock", long(CLOCK_THREAD_CPUTIME_ID));
++#else
++  one("thread CPU clock", -1);
++#endif
++  out += ", ";
++#if defined(CLOCK_PROCESS_CPUTIME_ID)
++  one("process CPU clock", long(CLOCK_PROCESS_CPUTIME_ID));
++#else
++  one("process CPU clock", -1);
++#endif
++  Emit(out);
++}
++
++inline void SetFiles(Core& c, const std::string& title) {
++  c.global_file.path = c.root + "/diag.txt";
++  c.global_file.label = "diag.txt";
++  if (c.files_title != title) {
++    c.own_file = FileState();
++    c.files_title = title;
++    if (!title.empty()) {
++      c.own_file.label = "diag-" + title + ".txt";
++      c.own_file.path = c.root + "/" + c.own_file.label;
++    }
++  }
++}
++}  // namespace detail
++
++// The diag thread, once a second (and at once after SetTitle). Host checks call it directly.
++inline void Poll(const Clock& clock) {
++  Core& c = core();
++  if (!c.loaded || c.stopped.load()) return;
++  std::lock_guard<std::mutex> lock(c.poll_mu);
++  std::string title;
++  uint32_t title_gen;
++  {
++    std::lock_guard<std::mutex> l(c.mu);
++    title = c.title;
++    title_gen = c.title_gen;
++  }
++  const bool title_changed = title_gen != c.seen_title_gen;
++  c.seen_title_gen = title_gen;
++  detail::SetFiles(c, title);
++  if (detail::Look(c.global_file))
++    for (const std::string& note : c.global_file.parsed.notes) Emit("Diag: " + note);
++  if (!title.empty() && detail::Look(c.own_file))
++    for (const std::string& note : c.own_file.parsed.notes) Emit("Diag: " + note);
++  detail::Apply(c, clock, title, title_changed);
++  detail::Reports(c, clock);
++}
++
++// Synchronous, before the emulator's Setup: reads diag.txt (and diag-<ID>.txt when the title is
++// known) on the calling thread, logs the clocks' self-test and the effective table.
++inline void Load(const char* root, const std::string& title_id, const Clock& clock = Now()) {
++  Core& c = core();
++  {
++    std::lock_guard<std::mutex> lock(c.poll_mu);
++    c.root = root ? root : "";
++    c.start_ns = clock.mono_ns;
++    std::string title;
++    if (text::IsHex8(title_id)) title = text::UpperHex8(title_id);
++    {
++      std::lock_guard<std::mutex> l(c.mu);
++      c.title = title;
++    }
++    detail::SetFiles(c, title);
++    detail::Look(c.global_file);
++    if (!title.empty()) detail::Look(c.own_file);
++    for (const std::string& note : c.global_file.parsed.notes) Emit("Diag: " + note);
++    for (const std::string& note : c.own_file.parsed.notes) Emit("Diag: " + note);
++    detail::ClockSelfTest();
++    detail::Apply(c, clock, title, true);
++    c.loaded = true;
++  }
++}
++
++// xbox360ps5::LoadGameConfigs at each game load and title switch: no I/O here. The title's
++// sections of diag.txt apply at once; diag-<ID>.txt is read by the diag thread right after.
++inline void SetTitle(const std::string& title_id) {
++  Core& c = core();
++  const std::string title = text::IsHex8(title_id) ? text::UpperHex8(title_id) : std::string();
++  {
++    std::lock_guard<std::mutex> lock(c.mu);
++    if (title == c.title) return;
++    c.title = title;
++    ++c.title_gen;
++  }
++  if (c.loaded) {
++    std::unique_lock<std::mutex> lock(c.poll_mu, std::try_to_lock);
++    if (lock.owns_lock()) {
++      detail::SetFiles(c, title);  // the old title's file is forgotten; the new one is not read yet
++      detail::Apply(c, Now(), title, false);
++    }
++  }
++  {
++    std::lock_guard<std::mutex> lock(c.wake_mu);
++    c.wake = true;
++  }
++  c.wake_cv.notify_all();
++}
++
++// Starts the diag thread (detached; it never ends before the process does, except after Stop).
++inline void Start() {
++  Core& c = core();
++  if (c.thread_started.exchange(true)) return;
++  std::thread([] {
++    Core& c = core();
++    while (!c.stopped.load()) {
++      {
++        std::unique_lock<std::mutex> lock(c.wake_mu);
++        c.wake_cv.wait_for(lock, std::chrono::seconds(1), [&c] { return c.wake; });
++        c.wake = false;
++      }
++      if (c.stopped.load()) break;
++      Poll(Now());
++    }
++  }).detach();
++}
++
++namespace testing {
++// Host checks only: forget everything (the old Core is leaked on purpose, as in the process).
++inline void Reset() {
++  CorePointer() = new Core();
++  for (State& s : state) {
++    s.on.store(0);
++    s.sample.store(1);
++    s.snap.store(0);
++    s.words_gen.store(0);
++  }
++  alias_mask.store(0);
++  generation.store(0);
++}
++}  // namespace testing
++
++}  // namespace xbox360ps5::diag
+diff --git a/include/xbox360ps5/event_pulse.hpp b/include/xbox360ps5/event_pulse.hpp
+--- a/include/xbox360ps5/event_pulse.hpp
++++ b/include/xbox360ps5/event_pulse.hpp
+@@ -26,6 +26,7 @@
+ #include <string_view>
+ 
+ #include "xbox360ps5/app_identity.hpp"  // XBOX360PS5_DATA_ROOT
++#include "xbox360ps5/diag_switch.hpp"  // fix 273: an event-pulse line in diag.txt
+ 
+ #if defined(__x86_64__) || defined(_M_X64)
+ #include <x86intrin.h>
+@@ -107,6 +108,16 @@ inline constexpr uint64_t kCheckTicks = uint64_t(1) << 30;
+ // The word of the switch file, or -1 (no file, or no word it knows).
+ inline int ReadFile() {
+   const char* override_path = path_override.load(std::memory_order_acquire);
++  // Fix 273: an event-pulse line in diag.txt or diag-<TITLEID>.txt replaces the file's text
++  // (read as the file is: its first 64 bytes).
++  if (!override_path) {
++    std::string diag_text;
++    uint32_t diag_gen = 0;
++    if (diag::AliasText("event-pulse", &diag_text, nullptr, &diag_gen)) {
++      diag::Capped(diag_text, 64, "event-pulse", diag_gen);
++      return diag_text.empty() ? -1 : ParseSwitch(diag_text);
++    }
++  }
+   const char* const paths[2] = {override_path ? override_path : XBOX360PS5_DATA_ROOT "/event-pulse.txt",
+                                 override_path ? nullptr : "/download0/xbox360ps5/event-pulse.txt"};
+   for (const char* path : paths) {
+diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
+--- a/src/canary_game_main.cpp
++++ b/src/canary_game_main.cpp
+@@ -212,6 +212,7 @@ int PictureState();  // 1: a picture with content was shown; -1: only black for
+ #include "xbox360ps5/guide_quick.hpp"  // fix 115: the guide's quick actions
+ #include "xbox360ps5/tab_bar.hpp"  // fix 115c: the guide's tab bar and its pad
+ #include "xbox360ps5/option_groups.hpp"  // fix 149: the Emulation (advanced) page's notice
++#include "xbox360ps5/diag_switch.hpp"  // fix 273: runtime diagnostics (diag.txt)
+ #include "xbox360ps5/picture_features.hpp"  // fix 213: integer scaling and scanlines
+ #include "xbox360ps5/elevate_probe.hpp"  // fix 186c: optional UID-0 elevation probe (issue #80)
+ #include "xbox360ps5/net_path_io.hpp"  // fix 250: games on a network share (issue #89)
+@@ -2222,7 +2223,16 @@ class HangWatchThread {
+     namespace hw = xbox360ps5::hang_watch;
+     std::string content;
+     bool found = false;
++    // Fix 273: a hang-watch-sync line in diag.txt or diag-<TITLEID>.txt replaces the file's text.
++    std::string diag_text;
++    uint32_t diag_gen = 0;
++    if (xbox360ps5::diag::AliasText("hang-watch-sync", &diag_text, nullptr, &diag_gen)) {
++      xbox360ps5::diag::Capped(diag_text, 64, "hang-watch-sync", diag_gen);
++      content = diag_text;
++      found = true;
++    }
+     for (const char* path : {XBOX360PS5_DATA_ROOT "/hang-watch-sync.txt", "/download0/xbox360ps5/hang-watch-sync.txt"}) {
++      if (found) break;  // fix 273
+       const int fd = ::open(path, O_RDONLY);
+       if (fd < 0) continue;
+       char buffer[64];
+@@ -3237,6 +3247,12 @@ int main(int argc, char** argv) {
+   XELOGW("Compatibility: spinning locks {}, video-memory optimizations {} (both off is the v0.5.5 behaviour)",
+          settings.fast_locks ? "on" : "off", settings.memory_boost ? "on" : "off");
+   XELOGW("Logging: {} (level {}), platform stdout disabled", settings.detailed_logs ? "detailed" : "normal", cvars::log_level);
++  // Fix 273: runtime diagnostics. diag.txt and diag-<TITLEID>.txt in the data root switch
++  // measure-only probes and the old switch files per game while it runs; read here once, then by
++  // the "diag" thread (a stat a second). The lines go to the log through XELOGW; never FlushLog.
++  xbox360ps5::diag::SetSink([](const char* line) { XELOGW("{}", line); });
++  xbox360ps5::diag::Load(XBOX360PS5_DATA_ROOT, settings_title);
++  xbox360ps5::diag::Start();
+   // The settings page for a phone on the same network. Its key is shown on
+   // screen only: it does not go to the logs, which are shared.
+   if (global.web_page && log_ready)
+@@ -5326,6 +5342,7 @@ int main(int argc, char** argv) {
+       // Fix 93c: back from a game, the next process shows the notice again from its first frame.
+       xbox360ps5::leaving_notice::Remember(storage / "leaving-notice.txt", xbox360ps5::leaving_notice::Current(),
+                                            xbox360ps5::leaving_notice::NowMs());
++      xbox360ps5::diag::Stop();  // fix 273: no diag line after the log closes
+       Stage("BOOT restarting the title");
+       {
+         // Fix 93i: the log's writer is given 3 s to write what it holds, then the title restarts
+@@ -5348,6 +5365,7 @@ int main(int argc, char** argv) {
+   }
+   XELOGI("ENGINE EXIT {}", result);
+   xe::ui::controller_keyboard::SetAvailable(false);
++  xbox360ps5::diag::Stop();  // fix 273: no diag line after the log closes
+   xe::ShutdownLogging();
+   return result;
+ }
+diff --git a/src/title_switch.cpp b/src/title_switch.cpp
+--- a/src/title_switch.cpp
++++ b/src/title_switch.cpp
+@@ -3,6 +3,7 @@
+ #include "xbox360ps5/multi_disc.hpp"
+ #include "xbox360ps5/app_identity.hpp"  // fix 46
+ #include "xbox360ps5/user_storage.hpp"  // fix 165
++#include "xbox360ps5/diag_switch.hpp"  // fix 273: the running title for diag-<TITLEID>.txt
+ #include "xenia/base/logging.h"
+ #include "xenia/base/platform.h"
+ #include <cstdio>
+@@ -81,6 +82,9 @@ void SetModuleOverride(const std::string& module) { module_override = module; }
+ std::string TakeModuleOverride() { return std::exchange(module_override, std::string()); }
+ 
+ void LoadGameConfigs(const std::string& title_id) {
++  // Fix 273: diag.txt's [TITLEID] sections and diag-<TITLEID>.txt follow the running title (no
++  // file I/O here; the diag thread reads diag-<TITLEID>.txt at once).
++  xbox360ps5::diag::SetTitle(title_id);
+ #if XE_PLATFORM_PS5
+   const fs::path folders[] = {"/app0/assets/game-configs",
+                               xbox360ps5::user_storage::Root() / "game-configs"};  // fix 165
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -12,6 +12,7 @@
+ #include "xbox360ps5/gpu_diagnostics.hpp"
+ #include "xbox360ps5/memexport_loss.hpp"  // fix 48
+ #include "xbox360ps5/app_identity.hpp"  // fix 46: the title's folder
++#include "xbox360ps5/diag_switch.hpp"  // fix 273: diag.txt lines for the switch files
+ #include "xbox360ps5/readback_keys.hpp"  // fix 91 diagnostic
+ #include "xbox360ps5/resolution_scale.hpp"  // fix 117
+ #include "xbox360ps5/resolution_line.hpp"  // fix 232
+@@ -250,11 +251,18 @@ void Refresh() {
+       from = rp::From(title_id);
+     }
+   }
+-  const char* const path = XBOX360PS5_DATA_ROOT "/readback-deliver.txt";
+-  if (FILE* file = std::fopen(path, "rb")) {
++  // Fix 273: readback-deliver lines in diag.txt or diag-<TITLEID>.txt replace the file's text.
++  std::string diag_text;
++  const char* diag_from = nullptr;
++  uint32_t diag_gen = 0;
++  const bool diag_line = xbox360ps5::diag::AliasText("readback-deliver", &diag_text, &diag_from, &diag_gen);
++  const char* const path = diag_line ? diag_from : XBOX360PS5_DATA_ROOT "/readback-deliver.txt";
++  if (FILE* file = diag_line ? nullptr : std::fopen(path, "rb"); diag_line || file) {
+     char text[512] = {};
+-    const size_t got = std::fread(text, 1, sizeof(text) - 1, file);
+-    std::fclose(file);
++    const size_t got =
++        diag_line ? xbox360ps5::diag::CopyText(diag_text, text, sizeof(text) - 1, "readback-deliver", diag_gen)
++                  : std::fread(text, 1, sizeof(text) - 1, file);
++    if (file) std::fclose(file);
+     // Words separated by blanks; "#" starts a comment to the end of its line.
+     std::vector<std::string> words;
+     std::string word;
+@@ -443,11 +451,18 @@ void Refresh(uint64_t frame, uint64_t reserved) {
+   const char* from = "the default";
+   int not_understood = 0;
+ #if XE_PLATFORM_PS5
+-  const char* const path = XBOX360PS5_DATA_ROOT "/resolve-slots.txt";
+-  if (FILE* file = std::fopen(path, "rb")) {
++  // Fix 273: resolve-slots lines in diag.txt or diag-<TITLEID>.txt replace the file's text.
++  std::string diag_text;
++  const char* diag_from = nullptr;
++  uint32_t diag_gen = 0;
++  const bool diag_line = xbox360ps5::diag::AliasText("resolve-slots", &diag_text, &diag_from, &diag_gen);
++  const char* const path = diag_line ? diag_from : XBOX360PS5_DATA_ROOT "/resolve-slots.txt";
++  if (FILE* file = diag_line ? nullptr : std::fopen(path, "rb"); diag_line || file) {
+     char text[512] = {};
+-    const size_t got = std::fread(text, 1, sizeof(text) - 1, file);
+-    std::fclose(file);
++    const size_t got =
++        diag_line ? xbox360ps5::diag::CopyText(diag_text, text, sizeof(text) - 1, "resolve-slots", diag_gen)
++                  : std::fread(text, 1, sizeof(text) - 1, file);
++    if (file) std::fclose(file);
+     not_understood = rs::ParseSlotSwitch(std::string_view(text, got), next);
+     from = path;
+   }
+@@ -495,11 +510,18 @@ void Refresh(uint64_t frame) {
+   const char* from = "the default";
+   int not_understood = 0;
+ #if XE_PLATFORM_PS5
+-  const char* const path = XBOX360PS5_DATA_ROOT "/memexport-cpu.txt";
+-  if (FILE* file = std::fopen(path, "rb")) {
++  // Fix 273: memexport-cpu lines in diag.txt or diag-<TITLEID>.txt replace the file's text.
++  std::string diag_text;
++  const char* diag_from = nullptr;
++  uint32_t diag_gen = 0;
++  const bool diag_line = xbox360ps5::diag::AliasText("memexport-cpu", &diag_text, &diag_from, &diag_gen);
++  const char* const path = diag_line ? diag_from : XBOX360PS5_DATA_ROOT "/memexport-cpu.txt";
++  if (FILE* file = diag_line ? nullptr : std::fopen(path, "rb"); diag_line || file) {
+     char text[512] = {};
+-    const size_t got = std::fread(text, 1, sizeof(text) - 1, file);
+-    std::fclose(file);
++    const size_t got =
++        diag_line ? xbox360ps5::diag::CopyText(diag_text, text, sizeof(text) - 1, "memexport-cpu", diag_gen)
++                  : std::fread(text, 1, sizeof(text) - 1, file);
++    if (file) std::fclose(file);
+     not_understood = mc::ParseSwitch(std::string_view(text, got), next);
+     from = path;
+   }
+@@ -2023,15 +2045,21 @@ static void Fix216RefreshPlacement(SharedMemory& shared_memory) {
+   ccp::Placement next = ccp::Placement::kFirstReader;
+   int not_understood = 0;
+   bool from_file = false;
+-  const char* const path = XBOX360PS5_DATA_ROOT "/content-checked.txt";
+-  if (FILE* file = std::fopen(path, "rb")) {
++  // Fix 273: content-checked lines in diag.txt or diag-<TITLEID>.txt replace the file's text.
++  std::string diag_text;
++  const char* diag_from = nullptr;
++  uint32_t diag_gen = 0;
++  const bool diag_line = xbox360ps5::diag::AliasText("content-checked", &diag_text, &diag_from, &diag_gen);
++  const char* const path = diag_line ? diag_from : XBOX360PS5_DATA_ROOT "/content-checked.txt";
++  if (FILE* file = diag_line ? nullptr : std::fopen(path, "rb"); diag_line || file) {
+     std::string text;
+     char chunk[512];
+     size_t got;
+-    while ((got = std::fread(chunk, 1, sizeof(chunk), file)) > 0 && text.size() < 4096) {
++    while (file && (got = std::fread(chunk, 1, sizeof(chunk), file)) > 0 && text.size() < 4096) {
+       text.append(chunk, got);
+     }
+-    std::fclose(file);
++    if (file) std::fclose(file);
++    if (diag_line) xbox360ps5::diag::Capped(text = std::move(diag_text), 4096, "content-checked", diag_gen);
+     not_understood = ccp::ParseSwitchFile(text, next);
+     from_file = true;
+   }
+@@ -2070,15 +2098,21 @@ void VulkanCommandProcessor::RefreshAsyncSubmitSettings() {
+   const uint32_t title_id = kernel_state_ ? kernel_state_->title_id() : 0;
+   next.mode = async_submit::ModeFor(cvars::gpu_async_submit, title_id, &from_preset);
+   next.chunk_kib = std::max<uint32_t>(cvars::gpu_async_submit_chunk_kib, 16);
+-  const char* const path = XBOX360PS5_DATA_ROOT "/async-submit.txt";
++  // Fix 273: async-submit lines in diag.txt or diag-<TITLEID>.txt replace the file's text.
++  std::string diag_text;
++  const char* diag_from = nullptr;
++  uint32_t diag_gen = 0;
++  const bool diag_line = xbox360ps5::diag::AliasText("async-submit", &diag_text, &diag_from, &diag_gen);
++  const char* const path = diag_line ? diag_from : XBOX360PS5_DATA_ROOT "/async-submit.txt";
+   int not_understood = 0;
+   bool from_file = false;
+-  if (FILE* file = std::fopen(path, "rb")) {
++  if (FILE* file = diag_line ? nullptr : std::fopen(path, "rb"); diag_line || file) {
+     std::string text;
+     char chunk[1024];
+     size_t got;
+-    while ((got = std::fread(chunk, 1, sizeof(chunk), file)) > 0) text.append(chunk, got);
+-    std::fclose(file);
++    while (file && (got = std::fread(chunk, 1, sizeof(chunk), file)) > 0) text.append(chunk, got);
++    if (file) std::fclose(file);
++    if (diag_line) text = std::move(diag_text);
+     not_understood = async_submit::Parse(text, next);
+     from_file = true;
+   }
+@@ -6981,8 +7015,19 @@ void ReadbackKeysDiagnostic(uint32_t address, uint32_t length, uint32_t format,
+     checked = now;
+     std::string found;
+     long long stamp = -1;
++    // Fix 273: readback-keys lines in diag.txt or diag-<TITLEID>.txt replace the file (one diag
++    // line is one line of the file); a change of them is a new stamp, like a change of the file.
++    std::string diag_text;
++    const char* diag_from = nullptr;
++    uint32_t diag_gen = 0;
++    const bool diag_line = xbox360ps5::diag::AliasText("readback-keys", &diag_text, &diag_from, &diag_gen);
++    if (diag_line) {
++      found = diag_from;
++      stamp = -2 - (long long)diag_gen;
++    }
+     for (const char* path : {XBOX360PS5_DATA_ROOT "/readback-keys.txt",
+                              "/download0/xbox360ps5/readback-keys.txt"}) {
++      if (diag_line) break;
+       struct stat info;
+       if (::stat(path, &info) == 0) {
+         found = path;
+@@ -6994,7 +7039,9 @@ void ReadbackKeysDiagnostic(uint32_t address, uint32_t length, uint32_t format,
+       loaded_from = found;
+       loaded_stamp = stamp;
+       std::string text;
+-      if (!found.empty()) {
++      if (diag_line) {
++        text = std::move(diag_text);
++      } else if (!found.empty()) {
+         if (FILE* file = std::fopen(found.c_str(), "rb")) {
+           char chunk[4096];
+           size_t got;
+@@ -8731,13 +8778,20 @@ void VulkanCommandProcessor::DrawMemoRefresh() {
+     return;
+   }
+   draw_memo_checked_ = now;
+-  const char* const path = XBOX360PS5_DATA_ROOT "/draw-memo.txt";
++  // Fix 273: draw-memo lines in diag.txt or diag-<TITLEID>.txt replace the file's text.
++  std::string diag_text;
++  const char* diag_from = nullptr;
++  uint32_t diag_gen = 0;
++  const bool diag_line = xbox360ps5::diag::AliasText("draw-memo", &diag_text, &diag_from, &diag_gen);
++  const char* const path = diag_line ? diag_from : XBOX360PS5_DATA_ROOT "/draw-memo.txt";
+   dm::Settings next;
+   const char* from = "the default (no file)";
+-  if (FILE* file = std::fopen(path, "rb")) {
++  if (FILE* file = diag_line ? nullptr : std::fopen(path, "rb"); diag_line || file) {
+     char text[512] = {};
+-    const size_t got = std::fread(text, 1, sizeof(text) - 1, file);
+-    std::fclose(file);
++    const size_t got =
++        diag_line ? xbox360ps5::diag::CopyText(diag_text, text, sizeof(text) - 1, "draw-memo", diag_gen)
++                  : std::fread(text, 1, sizeof(text) - 1, file);
++    if (file) std::fclose(file);
+     next = dm::Parse(text, got);
+     from = path;
+   }
+@@ -8796,16 +8850,23 @@ void VulkanCommandProcessor::MemexportBatchRefresh() {
+     return;
+   }
+   mb_checked_ = now;
+-  const char* const path = XBOX360PS5_DATA_ROOT "/memexport-batch.txt";
++  // Fix 273: memexport-batch lines in diag.txt or diag-<TITLEID>.txt replace the file's text.
++  std::string diag_text;
++  const char* diag_from = nullptr;
++  uint32_t diag_gen = 0;
++  const bool diag_line = xbox360ps5::diag::AliasText("memexport-batch", &diag_text, &diag_from, &diag_gen);
++  const char* const path = diag_line ? diag_from : XBOX360PS5_DATA_ROOT "/memexport-batch.txt";
+   mb::Settings next;
+   std::string from;
+   // Fix 246: without the file, the running title's preset (Halo: Reach: on, kick-idle on);
+   // a latch (fix 235) still keeps batching off for the run whatever the source.
+   const uint32_t mb_title = kernel_state_ ? kernel_state_->title_id() : 0;
+-  if (FILE* file = std::fopen(path, "rb")) {
++  if (FILE* file = diag_line ? nullptr : std::fopen(path, "rb"); diag_line || file) {
+     char text[1024] = {};
+-    const size_t got = std::fread(text, 1, sizeof(text) - 1, file);
+-    std::fclose(file);
++    const size_t got =
++        diag_line ? xbox360ps5::diag::CopyText(diag_text, text, sizeof(text) - 1, "memexport-batch", diag_gen)
++                  : std::fread(text, 1, sizeof(text) - 1, file);
++    if (file) std::fclose(file);
+     next = mb::Choose(text, got, path, mb_title, from);
+   } else {
+     next = mb::Choose(nullptr, 0, path, mb_title, from);
+diff --git a/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_gpu_completion_timeline.cc b/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_gpu_completion_timeline.cc
+--- a/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_gpu_completion_timeline.cc
++++ b/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_gpu_completion_timeline.cc
+@@ -15,6 +15,7 @@
+ #include "xbox360ps5/frame_cost.hpp"  // fix 49
+ #include "xbox360ps5/app_identity.hpp"  // fix 244: XBOX360PS5_DATA_ROOT
+ #include "xbox360ps5/fence_wait.hpp"  // fix 244
++#include "xbox360ps5/diag_switch.hpp"  // fix 273: a fence-wait line in diag.txt
+ 
+ #include <chrono>
+ #include <cstdio>
+@@ -54,13 +55,20 @@ const xbox360ps5::fence_wait::Settings& FenceWaitRefresh() {
+     return state.settings;
+   }
+   state.checked = now;
+-  const char* const path = XBOX360PS5_DATA_ROOT "/fence-wait.txt";
++  // Fix 273: fence-wait lines in diag.txt or diag-<TITLEID>.txt replace the file's text.
++  std::string diag_text;
++  const char* diag_from = nullptr;
++  uint32_t diag_gen = 0;
++  const bool diag_line = xbox360ps5::diag::AliasText("fence-wait", &diag_text, &diag_from, &diag_gen);
++  const char* const path = diag_line ? diag_from : XBOX360PS5_DATA_ROOT "/fence-wait.txt";
+   fw::Settings next;
+   const char* from = "the default (no file)";
+-  if (FILE* file = std::fopen(path, "rb")) {
++  if (FILE* file = diag_line ? nullptr : std::fopen(path, "rb"); diag_line || file) {
+     char text[512] = {};
+-    const size_t got = std::fread(text, 1, sizeof(text) - 1, file);
+-    std::fclose(file);
++    const size_t got =
++        diag_line ? xbox360ps5::diag::CopyText(diag_text, text, sizeof(text) - 1, "fence-wait", diag_gen)
++                  : std::fread(text, 1, sizeof(text) - 1, file);
++    if (file) std::fclose(file);
+     next = fw::Parse(text, got);
+     from = path;
+   }
+diff --git a/.deps/xenia-canary/src/xenia/vfs/entry.cc b/.deps/xenia-canary/src/xenia/vfs/entry.cc
+--- a/.deps/xenia-canary/src/xenia/vfs/entry.cc
++++ b/.deps/xenia-canary/src/xenia/vfs/entry.cc
+@@ -24,6 +24,7 @@
+ #include "xenia/base/logging.h"  // fix 150
+ #include "xenia/base/string.h"
+ #include "xbox360ps5/app_identity.hpp"  // fix 150: the title folder
++#include "xbox360ps5/diag_switch.hpp"  // fix 273: a vfs-delete line in diag.txt
+ #include "xenia/vfs/device.h"
+ #include "xenia/vfs/file.h"  // fix 139
+ 
+@@ -149,10 +150,17 @@ bool DeleteInBackground() {
+   if (now - checked.load(std::memory_order_relaxed) >= 1000) {
+     checked.store(now, std::memory_order_relaxed);
+     bool next = true;
+-    if (FILE* file = std::fopen(XBOX360PS5_DATA_ROOT "/vfs-delete.txt", "rb")) {
++    // Fix 273: a vfs-delete line in diag.txt or diag-<TITLEID>.txt replaces the file's text.
++    std::string diag_text;
++    uint32_t diag_gen = 0;
++    const bool diag_line = xbox360ps5::diag::AliasText("vfs-delete", &diag_text, nullptr, &diag_gen);
++    if (FILE* file = diag_line ? nullptr : std::fopen(XBOX360PS5_DATA_ROOT "/vfs-delete.txt", "rb");
++        diag_line || file) {
+       char text[64] = {};
+-      const size_t got = std::fread(text, 1, sizeof(text) - 1, file);
+-      std::fclose(file);
++      const size_t got =
++          diag_line ? xbox360ps5::diag::CopyText(diag_text, text, sizeof(text) - 1, "vfs-delete", diag_gen)
++                    : std::fread(text, 1, sizeof(text) - 1, file);
++      if (file) std::fclose(file);
+       next = std::string(text, got).find("inline") == std::string::npos;
+     }
+     background.store(next, std::memory_order_relaxed);

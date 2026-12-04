@@ -307,6 +307,8 @@ checks=(
   check-draw-targets-skip.cpp      # fix 270
   check-noop-draw.cpp              # fix 271
   check-thread-reclaim.cpp         # fix 272
+  check-diag-switch.cpp            # fix 273
+  check-diag-alias.cpp             # fix 273
   check-memexport-touch-probe.cpp  # fix 277
 )
 declare -A arguments=(
@@ -599,6 +601,8 @@ declare -A fix_of=(
   [check-draw-targets-skip.cpp]=270
   [check-noop-draw.cpp]=271
   [check-thread-reclaim.cpp]=272
+  [check-diag-switch.cpp]=273
+  [check-diag-alias.cpp]=273
   [check-memexport-touch-probe.cpp]=277
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
@@ -799,6 +803,14 @@ if "$python" -I "$repo/tools/check-bf3-preset.py" --tree "$tree"; then
   echo "pass check-bf3-preset.py"
 else
   echo "FAIL check-bf3-preset.py"
+  status=1
+fi
+# Fix 273: the runtime diagnostics' hooks (aliases next to their old reads, lifecycle).
+echo "=== check-diag-sites.py"
+if "$python" -I "$repo/tools/check-diag-sites.py" --tree "$tree"; then
+  echo "pass check-diag-sites.py"
+else
+  echo "FAIL check-diag-sites.py"
   status=1
 fi
 # Fix 31 (Minecraft at ~1 FPS): the core's wait objects and critical sections, built
