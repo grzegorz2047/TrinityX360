@@ -108,7 +108,8 @@ CONTENT_VERSION_RE = re.compile(r'[0-9]{2}\.[0-9]{3}\.[0-9]{3}')
 # package's value. A new release's contentVersion must be higher than all of them.
 SHIPPED_CONTENT_VERSIONS = {'1.0.3': '00.001.000', '1.0.4': '01.004.000', '1.0.4.1': '01.004.001',
                             '1.0.4.2': '01.004.002', '1.0.5': '01.005.000',
-                            '1.0.6': '01.006.000', '1.0.7': '01.007.000'}
+                            '1.0.6': '01.006.000', '1.0.7': '01.007.000',
+                            '1.0.8': '01.008.000'}
 # A test build's label (BUILD_VERSION 1.0.3_candidate_N). A bare "candidate_" is not enough:
 # Mesa's own strings contain it (intersection_candidate_aabb_opaque, candidate_infos).
 CANDIDATE_LABEL_RE = re.compile(rb'[0-9]+\.[0-9]+\.[0-9]+_candidate')
