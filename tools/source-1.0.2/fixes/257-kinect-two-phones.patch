@@ -1,0 +1,728 @@
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc
+--- a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc
+@@ -48,6 +48,7 @@
+ #include "xbox360ps5/page_watch.hpp"  // fix 156h
+ #include "xbox360ps5/nui_identity.hpp"  // fix 156l
+ #include "xbox360ps5/nui_choice.hpp"  // fix 156s
++#include "xbox360ps5/kinect_two_phones.hpp"  // fix 257
+ #include "xenia/kernel/kernel_state.h"
+ #include "xenia/kernel/kinect_title.h"
+ #include "xenia/kernel/user_module.h"
+@@ -1128,6 +1129,20 @@ uint32_t VirtualPlayerSlot(KernelState* kernel_state) {
+   return xbox360ps5::nui_identity::ProfileSlot(bound, SignedInMask(kernel_state));
+ }
+ 
++// Fix 257 (xbox360ps5/kinect_two_phones.hpp): player 2 from a second phone, in slot 1 of the
++// skeleton frames. Its tracking ID while it is in the frames (0: none) and who it is, a guest.
++std::atomic<uint32_t> g_p2_live_id{0};
++std::atomic<uint32_t> g_p2_last_id{0};  // the newest ID player 2 had (0: never)
++// A body of player 2's, now or before: its IDs are kFirstTrackingId up to the newest.
++bool SecondPlayerId(uint32_t tracking_id) {
++  const uint32_t last = g_p2_last_id.load();
++  return last && tracking_id >= xbox360ps5::kinect_two_phones::kFirstTrackingId && tracking_id <= last;
++}
++std::mutex g_p2_mutex;  // the identity below
++xbox360ps5::kinect_two_phones::Identity g_p2_who;
++xbox360ps5::motion::SkeletonIdentity g_p2_identity = xbox360ps5::kinect_two_phones::NewIdentity();  // under g_skeleton_source.mutex
++xbox360ps5::motion::LogBudget<xbox360ps5::motion::kIdentifyLogLines> g_p2_lines;
++
+ // NuiIdentityIdentify(tracking_id, flags, callback, context), bound in place of the title's.
+ void IdentityIdentifyHandler(cpu::ppc::PPCContext* ppc_context, KernelState* kernel_state) {
+   const uint32_t tracking_id = uint32_t(ppc_context->r[3]);
+@@ -1141,6 +1156,22 @@ void IdentityIdentifyHandler(cpu::ppc::PPCContext* ppc_context, KernelState* ker
+   }
+   const auto layout =
+       xbox360ps5::nui_identity::Layout(xbox360ps5::nui_identity::bound_layout.load());
++  // Fix 257: player 2 is identified as a guest, on its own state.
++  if (tracking_id && tracking_id == g_p2_live_id.load()) {
++    const uint32_t p2_result = xbox360ps5::kinect_two_phones::requests.Identify(
++        tracking_id, flags, callback, context,
++        xbox360ps5::motion::enabled.load() ? tracking_id : 0,
++        xbox360ps5::nui_identity::AllowedFlags(layout));  // its own queue, not player 1's
++    ppc_context->r[3] = p2_result;
++    {
++      std::lock_guard lock(g_p2_mutex);
++      if (g_p2_who.tracking_id == tracking_id) g_p2_who.asked = true;
++    }
++    if (g_p2_lines.fetch_add(1) < 16)
++      XELOGW("Virtual Kinect: the title identifies player 2's body {:08X} (flags {:X}, callback "
++             "{:08X}) -> {:08X} (fix 257)", tracking_id, flags, callback, p2_result);
++    return;
++  }
+   const uint32_t result = xbox360ps5::nui_identity::Identify(
+       tracking_id, flags, callback, context, xbox360ps5::motion::enabled.load() ? live : 0,
+       xbox360ps5::nui_identity::AllowedFlags(layout));  // fix 156q
+@@ -1171,6 +1202,53 @@ void IdentityEnrollmentHandler(cpu::ppc::PPCContext* ppc_context, KernelState* k
+            index, info.user_index, info.flags, info.result);
+ }
+ 
++// Fix 257: player 2 has no profile; its answer is a guest's (result 0, kGuestEnrollment, profile
++// not matched), on its own state. False for any other body.
++bool SecondPlayerAnswered(KernelState* ks, const xbox360ps5::nui_identity::Request& r,
++                          uint32_t message) {
++  if (!SecondPlayerId(r.tracking_id)) return false;
++  auto* thread = cpu::ThreadState::Get();
++  const auto layout =
++      xbox360ps5::nui_identity::Layout(xbox360ps5::nui_identity::bound_layout.load());
++  uint8_t* m = ks->memory()->TranslateVirtual<uint8_t*>(message);
++  uint64_t args[] = {r.context, message};
++  xbox360ps5::nui_identity::Answer guest;
++  guest.enrollment = xbox360ps5::kinect_two_phones::kGuestEnrollment;
++  guest.matched = false;
++  xbox360ps5::nui_identity::WriteFrameProcessed(m, r.tracking_id, layout);
++  ks->processor()->Execute(thread, r.callback, args, 2);
++  xbox360ps5::nui_identity::WriteComplete(m, r.tracking_id, guest, layout);
++  ks->processor()->Execute(thread, r.callback, args, 2);
++  {
++    std::lock_guard lock(g_p2_mutex);
++    if (g_p2_who.tracking_id == r.tracking_id) g_p2_who.answered = true;
++  }
++  if (g_p2_lines.fetch_add(1) < 16)
++    XELOGW("Virtual Kinect: player 2's body {:08X} identified as a guest: result {:08X}, "
++           "enrollment {:X}, profile matched false (fix 257)", r.tracking_id, guest.result,
++           guest.enrollment);
++  return true;
++}
++
++// Fix 257: player 2's identify requests (its own queue, kinect_two_phones.hpp), answered as a
++// guest on the title's thread, as DeliverIdentityAnswers answers player 1's.
++void DeliverSecondPlayerAnswers(KernelState* kernel_state) {
++  auto requests = xbox360ps5::kinect_two_phones::requests.TakeDue();
++  if (requests.empty()) return;
++  auto* thread = cpu::ThreadState::Get();
++  Memory* memory = kernel_state->memory();
++  const uint32_t message =
++      thread ? memory->SystemHeapAlloc(uint32_t(xbox360ps5::nui_identity::kMessageBytes)) : 0;
++  if (!message) {
++    XELOGW("Virtual Kinect: {} identify answer(s) for player 2 dropped (no guest thread or "
++           "memory) (fix 257)", requests.size());
++    return;
++  }
++  for (const auto& r : requests)
++    if (IsGuestRangeMapped(memory, r.callback, 4, false)) SecondPlayerAnswered(kernel_state, r, message);
++  memory->SystemHeapFree(message);
++}
++
+ // The answers to the title's identify requests, on its own thread (the skeleton frame's
+ // caller): "frame processed", then "complete" with the signed-in profile's enrollment. Fix 156n:
+ // kAnswerDelayFrames skeleton frames after the request (nui_identity.hpp).
+@@ -1213,6 +1291,42 @@ void DeliverIdentityAnswers(KernelState* kernel_state, uint32_t user_index) {
+   memory->SystemHeapFree(message);
+ }
+ 
++// Fix 257: player 2 in slot 1 of the frame WriteSkeletonFrame wrote: the second phone's pose,
++// normalised and in its lane, its own tracking ID and guest identity. Nothing without a second
++// phone (the slot stays as WriteSkeletonFrame left it). Called under g_skeleton_source.mutex.
++void WriteSecondPlayer(uint8_t* frame, bool identify_bound) {
++  namespace k2 = xbox360ps5::kinect_two_phones;
++  const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++                             std::chrono::steady_clock::now().time_since_epoch())
++                             .count();
++  const xbox360ps5::motion::Frame pose = k2::Pose();
++  const uint32_t before = g_p2_live_id.load();
++  if (!pose.tracked && !before && !g_p2_identity.tracked) return;
++  const uint32_t tracking_id = g_p2_identity.Update(pose);
++  k2::FramePair pair{};
++  {
++    std::lock_guard lock(g_p2_mutex);
++    k2::See(g_p2_who, tracking_id, now_ms);
++    pair = k2::ForFrame(identify_bound, g_p2_who, now_ms);
++  }
++  g_p2_live_id = tracking_id;
++  if (tracking_id) g_p2_last_id = tracking_id;
++  xbox360ps5::motion::WriteSkeletonBody(frame, k2::kSlot, pose, tracking_id, pair.enrollment,
++                                        pair.user_index);
++  static uint32_t last_enrollment = 0;
++  if (tracking_id && (tracking_id != before || pair.enrollment != last_enrollment) &&
++      g_p2_lines.fetch_add(1) < 16) {
++    float x, y, z;
++    xbox360ps5::motion::SkeletonSpace(pose.joints[1], x, y, z);
++    XELOGW("Virtual Kinect: player 2's body {:08X} is in slot {} as enrollment {:X}, user {:X}, "
++           "at x {:+.2f} m, {:.2f} m from the sensor (phone session {:08X}) (fix 257)",
++           tracking_id, k2::kSlot, pair.enrollment, pair.user_index, x, z, pose.session);
++  } else if (!tracking_id && before && g_p2_lines.fetch_add(1) < 16) {
++    XELOGW("Virtual Kinect: player 2's body {:08X} is gone (fix 257)", before);
++  }
++  if (tracking_id) last_enrollment = pair.enrollment;
++}
++
+ X_HRESULT SkeletonGetNextFrame(KernelState* kernel_state, uint32_t wait_ms,
+                                uint32_t frame_ptr) {
+   using clock = std::chrono::steady_clock;
+@@ -1252,6 +1366,12 @@ X_HRESULT SkeletonGetNextFrame(KernelState* kernel_state, uint32_t wait_ms,
+   }
+   if (!xbox360ps5::motion::enabled.load()) return kSkeletonNotConnected;
+   source.delivered_period = period;
++  {
++    // Fix 257 (phone_slots.hpp): which phone is which player, as it changes.
++    xbox360ps5::motion::SlotEvent slot_event;
++    while (xbox360ps5::motion::TakeSlotEvent(slot_event))
++      XELOGW("{}", xbox360ps5::motion::SlotEventLine(slot_event));
++  }
+   // Fix 57: the phone's body brought to an adult's size, arms rebuilt (body_scale.hpp).
+   // Fix 107: while the phone has no body, L3 + R3 held brings the last one back
+   // (motion_emergency.hpp); the phone's body takes over in the same session.
+@@ -1396,6 +1516,7 @@ X_HRESULT SkeletonGetNextFrame(KernelState* kernel_state, uint32_t wait_ms,
+       memory->TranslateVirtual(frame_ptr), pose, frame_number,
+       uint64_t(frame_number) * kSkeletonPeriodMs,
+       tracking_id, identity.enrollment, identity.user_index);
++  WriteSecondPlayer(memory->TranslateVirtual(frame_ptr), bound_identify);  // fix 257
+   ++xbox360ps5::motion::guest_skeleton_frames;
+   if (pose.tracked) {
+     ++xbox360ps5::motion::guest_skeleton_bodies;
+@@ -1423,6 +1544,7 @@ X_HRESULT SkeletonGetNextFrame(KernelState* kernel_state, uint32_t wait_ms,
+       ++xbox360ps5::motion::nui_identity_notifications;
+     }
+   }
++  DeliverSecondPlayerAnswers(kernel_state);  // fix 257: player 2's, as a guest
+   // Fix 156l: the title's identify requests, answered for the body it just got.
+   DeliverIdentityAnswers(kernel_state, binding.user_index);
+   return X_E_SUCCESS;
+@@ -1486,6 +1608,15 @@ void LogPlayerChoice(cpu::ppc::PPCContext* ppc_context, KernelState* kernel_stat
+     std::lock_guard lock(xbox360ps5::motion::nui_mutex);
+     body = xbox360ps5::motion::nui_binding.tracking_id;
+   }
++  if (const uint32_t second = g_p2_live_id.load()) {  // fix 257: both players' bodies
++    XELOGW("Virtual Kinect: player choice: the title {} (mode {}, IDs {:08X} {:08X}); the "
++           "library {} (ready {}, tracking {}, system path {}, tracked {:08X} {:08X}); our bodies "
++           "{:08X} {:08X} (fix 156s, 257)",
++           has_consumer ? "picks" : "(no consumer in r31)", mode, pick0, pick1,
++           has_library ? "keeps" : "(not found)", ready, enabled, system,
++           nc::TrackingId(id0, base), nc::TrackingId(id1, base), body, second);
++    return;
++  }
+   XELOGW("Virtual Kinect: player choice: the title {} (mode {}, IDs {:08X} {:08X}); the "
+          "library {} (ready {}, tracking {}, system path {}, tracked {:08X} {:08X}); our body "
+          "{:08X} (fix 156s)",
+@@ -1792,6 +1923,7 @@ void ShutdownCameraDevice() {
+     g_skeleton_source.delivered_period = 0;
+     g_depth_frame_number = 0;  // fix 156i
+     g_skeleton_source.identity = {};
++    g_p2_identity = xbox360ps5::kinect_two_phones::NewIdentity();  // fix 257
+     g_skeleton_source.notified_callback = 0;
+     g_skeleton_source.notified_tracking_id = 0;
+     g_skeleton_source.notified_user = xbox360ps5::motion::kUserIndexNone;
+@@ -1800,6 +1932,14 @@ void ShutdownCameraDevice() {
+   g_skeleton_return = 0;
+   xbox360ps5::motion::ResetGameHands();
+   xbox360ps5::motion::ResetBodyScale();
++  xbox360ps5::kinect_two_phones::ResetPose();  // fix 257: player 2's averages and requests
++  xbox360ps5::kinect_two_phones::requests.Clear();
++  g_p2_live_id = 0;
++  g_p2_last_id = 0;
++  {
++    std::lock_guard lock(g_p2_mutex);
++    g_p2_who = {};
++  }
+   xbox360ps5::motion::motion_recorder.Reset();
+   xbox360ps5::motion::guest_skeleton_bound = false;
+   xbox360ps5::motion::guest_skeleton_frames = 0;
+diff --git a/include/xbox360ps5/kinect_two_phones.hpp b/include/xbox360ps5/kinect_two_phones.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/kinect_two_phones.hpp
+@@ -0,0 +1,140 @@
++// SPDX-License-Identifier: MIT
++// Fix 257 (#111, two players with two phones; research/design-v108/kinect-2-players.md, Plan A):
++// player 2, from a second phone (phone_slots.hpp gives each phone session its player).
++// Player 1 is unchanged: every existing reader (Snapshot, NormalizedSnapshot, the hands, the
++// identity of fixes 156l-156w and 169, the emergency pose, the recorder) still sees only player 1.
++// Player 2 is added to the skeleton frames in slot 1 and to the depth silhouette:
++//  - its pose brought to an adult's size on its own averages (fix 57, body_scale.hpp, per phone);
++//  - kLaneMetres to the side of player 1 (each phone centres its own player at x = 0), as the
++//    ghost probe of fix 183 placed its second body, which Kinect Sports, Season Two and Dance
++//    Central 3 tracked (1.0.10-work-fix183-ghost, 2026-12-04);
++//  - its own tracking IDs, kFirstTrackingId and up, a new one for each new body (a new phone
++//    session, or a body back later than fix 169's grace); player 1's count from 1, so the two
++//    never meet;
++//  - a guest: no profile. In a title whose identify is answered by the console (156l/156u):
++//    "call identify" (enrollment -1, no user) until the title asked about player 2 and got the
++//    guest answer (result 0, enrollment kGuestEnrollment, profile not matched), or, when it never
++//    asks, for kAskWithinMs; then the guest pair kGuestEnrollment / kUserIndexNone. Its state is
++//    its own: player 1's 156t timers and request queue are not touched (Requests below). Any
++//    other title: enrollment -1, no user.
++// With one phone nothing here writes anything: slot 1 stays empty, as before.
++#pragma once
++#include <cstdint>
++#include <mutex>
++#include <vector>
++
++#include "xbox360ps5/body_scale.hpp"
++#include "xbox360ps5/motion_input.hpp"
++#include "xbox360ps5/nui_identity.hpp"
++#include "xbox360ps5/virtual_skeleton.hpp"
++
++namespace xbox360ps5::kinect_two_phones {
++
++constexpr uint32_t kSlot = 1;                       // the frame's skeleton slot of player 2
++constexpr float kLaneMetres = 1.1f;                 // phone x: +1.1 m (183's offset-m default)
++constexpr uint32_t kFirstTrackingId = 0x00000F01;   // 183's ghost ID; then F02, F03...
++constexpr uint32_t kGuestEnrollment = 0xFFFFFFFE;
++constexpr uint32_t kEnrollmentCallIdentify = 0xFFFFFFFF, kUserIndexNone = 0xFE;
++constexpr int64_t kAskWithinMs = 20000;             // as 156t's kAskWithinMs
++
++// Moved `offset_m` to the side in the phone's space (+x to the right of the picture), every joint
++// the phone sent (the spine joint, which stands for the body's position, too).
++inline motion::Frame Shifted(motion::Frame pose, float offset_m) {
++  for (auto& joint : pose.joints)
++    if (joint.confidence > 0.0f) joint.x += offset_m;
++  return pose;
++}
++
++// Player 2's pose as the games get it: normalised on its own averages (once per new frame) and in
++// its lane. Untracked without a second phone.
++inline std::mutex pose_mutex;
++inline motion::BodyScaleState body_scale;
++inline motion::Frame NormalizedPose(const motion::Frame& pose) {
++  std::lock_guard lock(pose_mutex);
++  if (!pose.tracked) return pose;
++  if (pose.session != body_scale.session || pose.sequence != body_scale.sequence) {
++    motion::ObserveBody(body_scale, pose);
++    body_scale.sequence = pose.sequence;
++    body_scale.last_in = pose;
++    body_scale.last_out = motion::NormalizeBody(body_scale, pose, &body_scale.factor);
++    motion::KeepDepthSides(body_scale, body_scale.last_out);
++    body_scale.last_out = Shifted(body_scale.last_out, kLaneMetres);
++  }
++  return body_scale.last_out;
++}
++inline motion::Frame Pose() { return NormalizedPose(motion::SecondSnapshot()); }
++inline void ResetPose() {
++  std::lock_guard lock(pose_mutex);
++  body_scale = {};
++}
++
++// Player 2's tracking IDs: fix 169's rules (a body back within the grace in its session keeps
++// its ID), counted from kFirstTrackingId.
++inline motion::SkeletonIdentity NewIdentity() {
++  motion::SkeletonIdentity identity;
++  identity.tracking_id = kFirstTrackingId - 1;
++  return identity;
++}
++
++// Who player 2 is in the frames; a new body (a new tracking ID) starts again.
++struct Identity {
++  uint32_t tracking_id = 0;
++  bool asked = false;     // the title asked to identify this body
++  bool answered = false;  // and got the guest answer
++  int64_t first_seen_ms = -1;
++};
++inline void See(Identity& id, uint32_t tracking_id, int64_t now_ms) {
++  if (!tracking_id) return;
++  if (id.tracking_id != tracking_id) id = {tracking_id, false, false, now_ms};
++}
++struct FramePair {
++  uint32_t enrollment, user_index;
++};
++inline FramePair ForFrame(bool identify_bound, const Identity& id, int64_t now_ms) {
++  if (!identify_bound) return {kEnrollmentCallIdentify, kUserIndexNone};
++  const bool fallback = !id.asked && id.first_seen_ms >= 0 && now_ms - id.first_seen_ms >= kAskWithinMs;
++  if (id.answered || fallback) return {kGuestEnrollment, kUserIndexNone};
++  return {kEnrollmentCallIdentify, kUserIndexNone};
++}
++
++// Player 2's NuiIdentityIdentify requests: the library's checks in its order, as
++// nui_identity::Identify does for player 1, on their own queue (player 1's "asked" of 156t and its
++// answers stay player 1's), answered kAnswerDelayFrames skeleton frames later as a guest.
++class Requests {
++ public:
++  uint32_t Identify(uint32_t tracking_id, uint32_t flags, uint32_t callback, uint32_t context,
++                    uint32_t live_tracking_id, uint32_t allowed_flags) {
++    if (flags & ~allowed_flags) return nui_identity::kInvalidArgument;
++    if (!tracking_id || tracking_id != live_tracking_id) return nui_identity::kBodyNotTracked;
++    if (!callback) return nui_identity::kInvalidArgument;
++    std::lock_guard lock(mutex_);
++    for (const auto& r : pending_)
++      if (r.tracking_id == tracking_id && r.callback == callback && r.context == context)
++        return nui_identity::kPending;  // already on its way
++    if (pending_.size() >= nui_identity::kMaxPending) pending_.erase(pending_.begin());
++    pending_.push_back({tracking_id, callback, context});
++    return nui_identity::kPending;
++  }
++  // Once per skeleton frame the title gets: the requests whose delay has run out.
++  std::vector<nui_identity::Request> TakeDue() {
++    std::lock_guard lock(mutex_);
++    std::vector<nui_identity::Request> due, keep;
++    for (auto& r : pending_) {
++      if (r.frames_left > 0) --r.frames_left;
++      (r.frames_left == 0 ? due : keep).push_back(r);
++    }
++    pending_.swap(keep);
++    return due;
++  }
++  void Clear() {
++    std::lock_guard lock(mutex_);
++    pending_.clear();
++  }
++
++ private:
++  std::mutex mutex_;
++  std::vector<nui_identity::Request> pending_;
++};
++inline Requests requests;
++
++}  // namespace xbox360ps5::kinect_two_phones
+diff --git a/include/xbox360ps5/motion_input.hpp b/include/xbox360ps5/motion_input.hpp
+--- a/include/xbox360ps5/motion_input.hpp
++++ b/include/xbox360ps5/motion_input.hpp
+@@ -12,6 +12,7 @@
+ #include <string>
+ #include <string_view>
+ #include "xbox360ps5/camera_picture.hpp"  // fix 119: picture_wanted in the status
++#include "xbox360ps5/phone_slots.hpp"  // fix 257: a phone session is a player
+ namespace xbox360ps5::motion {
+ struct Joint { float x = 0, y = 0, z = 0, confidence = 0; };
+ struct Frame {
+@@ -39,6 +40,12 @@ inline std::atomic<uint64_t> guest_skeleton_frames{0}, guest_skeleton_bodies{0};
+ inline std::mutex mutex;
+ inline Frame latest;
+ inline uint64_t packets = 0;
++// Fix 257 (#111, phone_slots.hpp): a second phone is player 2. `latest` stays player 1's (slot 0)
++// for every existing reader; `second` is player 2's newest frame (slot 1).
++inline Frame second;
++inline uint64_t second_packets = 0;
++inline PhoneSlots phone_slots;
++inline std::atomic<uint64_t> refused_third_phone{0};
+ // Fix 99b (1.0.5-work-fix99b2, Kinect Sports): the frames the console refused, by reason, and the
+ // accepted frames without a body. On 1.0.5-work-fix99b the hands vanished: packets stopped at 2016
+ // while the phone still detected, and nothing said whether the phone stopped sending or the
+@@ -49,14 +56,17 @@ inline void SetEnabled(bool value) {
+   if (enabled.load() == value) return;
+   std::lock_guard lock(mutex);
+   latest = {}; packets = 0; enabled = value;
++  second = {}; second_packets = 0; phone_slots.Clear();  // fix 257
+   if (!value) guest_camera_open=false;
+ }
+-enum class Result { accepted, disabled, malformed, replay };
++enum class Result { accepted, disabled, malformed, replay, players_full };  // fix 257: players_full
+ inline uint32_t U32(const char* p) {
+   const auto* b = reinterpret_cast<const unsigned char*>(p);
+   return uint32_t(b[0]) | uint32_t(b[1]) << 8 | uint32_t(b[2]) << 16 | uint32_t(b[3]) << 24;
+ }
+-inline Result Receive(std::string_view bytes) {
++// Fix 257: `slot_out` (when given) gets the frame's player slot: 0, 1, or -1 (refused).
++inline Result Receive(std::string_view bytes, int* slot_out = nullptr) {
++  if (slot_out) *slot_out = -1;
+   if (!enabled.load()) { ++refused_disabled; return Result::disabled; }
+   if (bytes.size() != 336 || bytes.substr(0, 4) != "XMP1") { ++refused_malformed; return Result::malformed; }
+   Frame frame;
+@@ -80,6 +90,17 @@ inline Result Receive(std::string_view bytes) {
+   frame.received = std::chrono::steady_clock::now();
+   std::lock_guard lock(mutex);
+   if (!enabled.load()) { ++refused_disabled; return Result::disabled; }
++  // Fix 257: the phone's player (phone_slots.hpp); player 2's frames go to `second`.
++  const int slot = phone_slots.Assign(
++      frame.session, std::chrono::duration_cast<std::chrono::milliseconds>(frame.received.time_since_epoch()).count());
++  if (slot_out) *slot_out = slot;
++  if (slot < 0) { ++refused_third_phone; return Result::players_full; }
++  if (slot == 1) {
++    if (frame.session == second.session && frame.sequence <= second.sequence) { ++refused_replay; return Result::replay; }
++    second = frame; ++second_packets;
++    return Result::accepted;
++  }
++  if (second.session == frame.session) second = {};  // fix 257: player 2's phone moved up to player 1
+   if (frame.session == latest.session && frame.sequence <= latest.sequence) { ++refused_replay; return Result::replay; }
+   if (!frame.tracked) {
+     ++frames_without_body;
+@@ -133,6 +154,24 @@ inline Frame Snapshot() {
+   if (std::chrono::steady_clock::now() - frame.received > std::chrono::milliseconds(500)) frame.tracked = false;
+   return frame;
+ }
++// Fix 257: player 2's frame (slot 1), as Snapshot() has player 1's; untracked without a second
++// phone, or when its phone has sent nothing for 500 ms.
++inline Frame SecondSnapshot() {
++  if (!enabled.load()) return {};
++  std::lock_guard lock(mutex);
++  auto frame = second;
++  if (std::chrono::steady_clock::now() - frame.received > std::chrono::milliseconds(500)) frame.tracked = false;
++  return frame;
++}
++// Fix 257: the events of phone_slots for the game's log (one at a time).
++inline bool TakeSlotEvent(SlotEvent& event) {
++  std::lock_guard lock(mutex);
++  return phone_slots.TakeEvent(event);
++}
++// Fix 257: ",\"player\":N" in the answer to a frame (N = slot + 1), for the page's "Player N".
++inline std::string PlayerJson(int slot) {
++  return slot < 0 ? std::string() : ",\"player\":" + std::to_string(slot + 1);
++}
+ // The newest accepted frame as it came (Snapshot drops a body older than 500 ms): its age (-1 with
+ // none yet), sequence and whether it held a body.
+ struct LastFrame { int64_t age_ms = -1; uint32_t sequence = 0; bool body = false; };
+@@ -182,6 +221,9 @@ inline std::string Status() {
+     ",\"game_running\":" + (game_running.load() ? "true" : "false") + ",\"waiting_for\":\"" + WaitingFor() + "\"" +
+     ",\"tracked\":" + (enabled.load() && latest.tracked && age >= 0 && age <= 500 ? "true" : "false") +
+     ",\"packets\":" + std::to_string(packets) + ",\"sequence\":" + std::to_string(latest.sequence) +
++    ",\"phones\":" + std::to_string(phone_slots.Holders(SteadyMs())) +  // fix 257
++    ",\"second_packets\":" + std::to_string(second_packets) +
++    ",\"refused_third_phone\":" + std::to_string(refused_third_phone.load()) +
+     ",\"age_ms\":" + std::to_string(age) + ",\"guest_sensor_ready\":false,\"guest_camera_open\":" + (guest_camera_open.load() ? "true" : "false") +
+     ",\"guest_depth_frames\":" + std::to_string(guest_depth_frames.load()) +
+     ",\"guest_color_frames\":" + std::to_string(guest_color_frames.load()) +
+diff --git a/include/xbox360ps5/phone_slots.hpp b/include/xbox360ps5/phone_slots.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/phone_slots.hpp
+@@ -0,0 +1,126 @@
++// SPDX-License-Identifier: MIT
++// Fix 257 (#111, two players with two phones; research/design-v108/kinect-2-players.md, Plan A):
++// which player a phone is. Every phone page has its own motion session (a random number per
++// pairing), so a session is a player:
++//  - a session that sends while no other phone holds player 1 is player 1 (slot 0), as one phone
++//    has always been;
++//  - a second session, while player 1's phone still sends, is player 2 (slot 1);
++//  - a phone keeps its player for as long as it sends, and kSlotGraceMs after its last frame
++//    (a running camera sends about 30 frames a second, with or without a body);
++//  - when player 1's phone has sent nothing for kSlotGraceMs and player 2's still sends, player
++//    2's phone becomes player 1 (one phone left is player 1: a page reloaded within the grace
++//    came back as player 2 and moves up);
++//  - a third phone, while both players' phones send, is refused.
++// Events (joined, moved up, left, refused) are kept for the game's log, which writes them.
++#pragma once
++#include <cstdint>
++#include <cstdio>
++#include <string>
++
++namespace xbox360ps5::motion {
++
++constexpr uint32_t kPhoneSlots = 2;
++constexpr int64_t kSlotGraceMs = 2000;  // as kIdentityGraceMs (virtual_skeleton.hpp, fix 169)
++constexpr uint32_t kMaxSlotEvents = 16, kMaxRefusedLines = 8;
++
++struct SlotEvent {
++  enum Kind : uint8_t { joined, moved_up, left, refused };
++  Kind kind = joined;
++  uint32_t session = 0, slot = 0, phones = 0;  // phones: holding a player after the event
++};
++
++class PhoneSlots {
++ public:
++  // The slot of a frame from `session` received at now_ms: 0 (player 1) or 1 (player 2); -1 when
++  // two other phones hold both players.
++  int Assign(uint32_t session, int64_t now_ms) {
++    for (uint32_t s = 0; s < kPhoneSlots; ++s)
++      if (slots_[s].session && !Live(slots_[s], now_ms)) {
++        const uint32_t gone = slots_[s].session;
++        slots_[s] = {};
++        Push({SlotEvent::left, gone, s, Holders(now_ms)});
++      }
++    if (!slots_[0].session && slots_[1].session) {
++      slots_[0] = slots_[1];
++      slots_[1] = {};
++      Push({SlotEvent::moved_up, slots_[0].session, 0, Holders(now_ms)});
++    }
++    for (uint32_t s = 0; s < kPhoneSlots; ++s)
++      if (slots_[s].session == session) {
++        if (now_ms > slots_[s].last_ms) slots_[s].last_ms = now_ms;
++        return int(s);
++      }
++    for (uint32_t s = 0; s < kPhoneSlots; ++s)
++      if (!slots_[s].session) {
++        slots_[s] = {session, now_ms};
++        Push({SlotEvent::joined, session, s, Holders(now_ms)});
++        return int(s);
++      }
++    if (refused_lines_ < kMaxRefusedLines && session != last_refused_) {
++      ++refused_lines_;
++      last_refused_ = session;
++      Push({SlotEvent::refused, session, 0, Holders(now_ms)});
++    }
++    return -1;
++  }
++  // The phones holding a player at now_ms (0, 1 or 2).
++  uint32_t Holders(int64_t now_ms) const {
++    uint32_t n = 0;
++    for (const Holder& h : slots_) n += Live(h, now_ms) ? 1 : 0;
++    return n;
++  }
++  uint32_t Session(uint32_t slot) const { return slot < kPhoneSlots ? slots_[slot].session : 0; }
++  bool TakeEvent(SlotEvent& event) {
++    if (!count_) return false;
++    event = events_[0];
++    for (uint32_t n = 1; n < count_; ++n) events_[n - 1] = events_[n];
++    --count_;
++    return true;
++  }
++  void Clear() { *this = PhoneSlots{}; }
++
++ private:
++  struct Holder {
++    uint32_t session = 0;
++    int64_t last_ms = 0;
++  };
++  static bool Live(const Holder& h, int64_t now_ms) { return h.session && now_ms - h.last_ms <= kSlotGraceMs; }
++  void Push(const SlotEvent& event) {
++    if (count_ < kMaxSlotEvents) events_[count_++] = event;
++  }
++  Holder slots_[kPhoneSlots];
++  SlotEvent events_[kMaxSlotEvents];
++  uint32_t count_ = 0, refused_lines_ = 0, last_refused_ = 0;
++};
++
++// The game's log line for an event.
++inline std::string SlotEventLine(const SlotEvent& e) {
++  char text[240];
++  switch (e.kind) {
++    case SlotEvent::joined:
++      std::snprintf(text, sizeof(text),
++                    "Virtual Kinect: phone session %08X -> player %u (slot %u); %u phone(s) send players now (fix 257)",
++                    e.session, e.slot + 1, e.slot, e.phones);
++      break;
++    case SlotEvent::moved_up:
++      std::snprintf(text, sizeof(text),
++                    "Virtual Kinect: phone session %08X -> player 1 (slot 0): player 1's phone sent nothing for "
++                    "%lld ms (fix 257)",
++                    e.session, (long long)kSlotGraceMs);
++      break;
++    case SlotEvent::left:
++      std::snprintf(text, sizeof(text),
++                    "Virtual Kinect: phone session %08X left player %u (slot %u): nothing for %lld ms; %u phone(s) "
++                    "send players now (fix 257)",
++                    e.session, e.slot + 1, e.slot, (long long)kSlotGraceMs, e.phones);
++      break;
++    case SlotEvent::refused:
++      std::snprintf(text, sizeof(text),
++                    "Virtual Kinect: phone session %08X refused: two phones already send players 1 and 2 (fix 257)",
++                    e.session);
++      break;
++  }
++  return text;
++}
++
++}  // namespace xbox360ps5::motion
+diff --git a/include/xbox360ps5/virtual_depth_camera.hpp b/include/xbox360ps5/virtual_depth_camera.hpp
+--- a/include/xbox360ps5/virtual_depth_camera.hpp
++++ b/include/xbox360ps5/virtual_depth_camera.hpp
+@@ -8,6 +8,7 @@
+ #include "xbox360ps5/motion_emergency.hpp"  // fix 107: the emergency body, as the skeleton has it
+ #include "xbox360ps5/camera_picture.hpp"  // fix 119: the phone's picture as the colour stream
+ #include "xbox360ps5/camera_figure.hpp"  // fix 185: the player's figure without it
++#include "xbox360ps5/kinect_two_phones.hpp"  // fix 257: player 2 in the silhouette
+ #include "xbox360ps5/usb_kinect.hpp"
+ #include "xbox360ps5/factory_calibration.hpp"
+ #include <algorithm>
+@@ -31,6 +32,11 @@ class VirtualDepthCamera {
+   }
+   static void Render(const Frame& pose, std::vector<uint16_t>& depth) {
+     depth.assign(640*480,2047);
++    Draw(pose,depth);
++  }
++  // Fix 257: one body into the silhouette (player 2, kinect_two_phones.hpp, is drawn after player
++  // 1's); the nearer surface wins.
++  static void Draw(const Frame& pose, std::vector<uint16_t>& depth) {
+     if (!pose.tracked) return;
+     struct Point{float x,y,z,confidence;};
+     std::array<Point,20> points{};
+@@ -68,7 +74,9 @@ class VirtualDepthCamera {
+   uint32_t CopyDepthFrame(uint32_t after,std::vector<uint8_t>& out){
+     if (sensor_.active()) return sensor_.CopyDepth(after,out);
+     const auto sequence=Sequence();if(sequence==after)return 0;
+-    Render(emergency_pose.Overlay(NormalizedSnapshot()),depth_);Pack(depth_,out);return sequence;
++    Render(emergency_pose.Overlay(NormalizedSnapshot()),depth_);
++    Draw(kinect_two_phones::Pose(),depth_);  // fix 257: player 2
++    Pack(depth_,out);return sequence;
+   }
+   uint32_t CopyColorFrame(uint32_t after,std::vector<uint8_t>& out){
+     if (sensor_.active()) return sensor_.CopyColor(after,out);
+diff --git a/include/xbox360ps5/virtual_skeleton.hpp b/include/xbox360ps5/virtual_skeleton.hpp
+--- a/include/xbox360ps5/virtual_skeleton.hpp
++++ b/include/xbox360ps5/virtual_skeleton.hpp
+@@ -83,6 +83,25 @@ inline void SkeletonSpace(const Joint& joint, float& x, float& y, float& z) {
+   y = joint.y + kHipHeight - kSensorHeight;
+   z = std::clamp(kBodyDistance - joint.z, 0.8f, 4.0f);
+ }
++// A body's position and joints (fix 257: one writer for both players' slots).
++inline void WriteSkeletonJoints(uint8_t* body, const Frame& pose) {
++  float x, y, z;
++  // The library reports the centre of the body; the spine joint stands for it.
++  SkeletonSpace(pose.joints[1], x, y, z);
++  StoreVector(body + 0x10, x, y, z, 1);
++  for (uint32_t n = 0; n < kJointCount; ++n) {
++    // Absent joints keep the zeroed position (including W) and NOT_TRACKED
++    // state. Do not transform missing input into a plausible sensor point.
++    if (pose.joints[n].confidence == 0.0f) continue;
++    SkeletonSpace(pose.joints[n], x, y, z);
++    StoreVector(body + 0x20 + n * 16, x, y, z, 1);
++    // A joint the camera does not see well stays in the skeleton as inferred,
++    // as the sensor does for a hidden limb.
++    StoreU32(body + 0x160 + n * 4,
++             pose.joints[n].confidence >= 0.5f ? kJointTracked : kJointInferred);
++  }
++}
++
+ // Fills one frame. `tracking_id` names the body for as long as it is followed;
+ // 0 writes a frame without a body.
+ inline void WriteSkeletonFrame(uint8_t* frame, const Frame& pose,
+@@ -110,21 +129,28 @@ inline void WriteSkeletonFrame(uint8_t* frame, const Frame& pose,
+     StoreU32(body + 0x08, enrollment);
+     StoreU32(body + 0x0C, user_index);
+   }
+-  float x, y, z;
+-  // The library reports the centre of the body; the spine joint stands for it.
+-  SkeletonSpace(pose.joints[1], x, y, z);
+-  StoreVector(body + 0x10, x, y, z, 1);
+-  for (uint32_t n = 0; n < kJointCount; ++n) {
+-    // Absent joints keep the zeroed position (including W) and NOT_TRACKED
+-    // state. Do not transform missing input into a plausible sensor point.
+-    if (pose.joints[n].confidence == 0.0f) continue;
+-    SkeletonSpace(pose.joints[n], x, y, z);
+-    StoreVector(body + 0x20 + n * 16, x, y, z, 1);
+-    // A joint the camera does not see well stays in the skeleton as inferred,
+-    // as the sensor does for a hidden limb.
+-    StoreU32(body + 0x160 + n * 4,
+-             pose.joints[n].confidence >= 0.5f ? kJointTracked : kJointInferred);
++  WriteSkeletonJoints(body, pose);
++}
++
++// Fix 257 (kinect_two_phones.hpp): player 2's body in `slot` of a frame WriteSkeletonFrame wrote,
++// with the enrollment and user index as given: the guest pair 0xFFFFFFFE / 0xFE is written as it
++// is (WriteSkeletonFrame's "enrollment < 8" rule would turn it back into "call identify"). An
++// untracked pose (or tracking id 0) leaves the slot empty.
++inline void WriteSkeletonBody(uint8_t* frame, uint32_t slot, const Frame& pose,
++                              uint32_t tracking_id, uint32_t enrollment, uint32_t user_index) {
++  if (slot >= kSkeletonCount) return;
++  uint8_t* body = frame + kSkeletonDataOffset + slot * kSkeletonDataBytes;
++  std::memset(body, 0, kSkeletonDataBytes);
++  if (!pose.tracked || !tracking_id) {
++    StoreU32(body + 0x08, kEnrollmentUnknown);
++    StoreU32(body + 0x0C, kUserIndexNone);
++    return;
+   }
++  StoreU32(body + 0x00, kSkeletonTracked);
++  StoreU32(body + 0x04, tracking_id);
++  StoreU32(body + 0x08, enrollment);
++  StoreU32(body + 0x0C, user_index);
++  WriteSkeletonJoints(body, pose);
+ }
+ 
+ // Finds NuiSkeletonGetNextFrame in a title's code by what only that function
+diff --git a/port/phone_camera_tls.cpp b/port/phone_camera_tls.cpp
+--- a/port/phone_camera_tls.cpp
++++ b/port/phone_camera_tls.cpp
+@@ -372,12 +372,22 @@ std::string Route(const std::string& method, std::string target, const std::stri
+     return Response("204 No Content", "text/plain", "");
+   }
+   if (method == "POST" && target == "/api/motion/frame") {
+-    const auto result = motion::Receive(body);
++    int slot = -1;  // fix 257: the phone's player (phone_slots.hpp)
++    const auto result = motion::Receive(body, &slot);
+     // Fix 107: a pad re-centre waiting for the phone rides on the answer.
+     // Fix 119: and whether the console wants the camera picture.
+-    if (result == motion::Result::accepted)
+-      return Response("200 OK", "application/json", "{\"ok\":true" + motion::RecentreJson(motion::SteadyMs()) +
++    // Fix 257: and which player the phone is; the re-centre and the picture are player 1's only.
++    if (result == motion::Result::accepted && slot == 1)
++      return Response("200 OK", "application/json",
++                      "{\"ok\":true" + motion::PlayerJson(slot) + motion::PictureJson(false) + "}");
++    if (result == motion::Result::accepted) {
++      std::string answer = std::string("{\"ok\":true" + motion::RecentreJson(motion::SteadyMs()) +
+                       motion::PictureJson(motion::picture_wanted.load()) + "}");
++      answer.insert(answer.size() - 1, motion::PlayerJson(slot));  // fix 257: ,"player":1
++      return Response("200 OK", "application/json", answer);
++    }
++    if (result == motion::Result::players_full)  // fix 257: a third phone
++      return Response("409 Conflict", "application/json", "{\"error\":\"players_full\"}");
+     return Response(result == motion::Result::malformed ? "400 Bad Request" : "409 Conflict", "application/json",
+                     result == motion::Result::disabled ? "{\"error\":\"disabled\"}" : "{\"error\":\"invalid motion frame\"}");
+   }
