@@ -277,6 +277,7 @@ checks=(
   check-memexport-kick-idle.cpp    # fix 243
   check-fence-wait.cpp             # fix 244
   check-halo-preset.cpp            # fix 246
+  check-coher-probe.cpp            # fix 267 (TEST ONLY)
   check-vulkan-tess-control-points.cpp # fix 224b
   check-kernel-upstream-small.cpp  # fix 225
   check-xam-net-upstream-small.cpp # fix 226
@@ -575,6 +576,7 @@ declare -A fix_of=(
   [check-memexport-kick-idle.cpp]=243
   [check-fence-wait.cpp]=244
   [check-halo-preset.cpp]=246
+  [check-coher-probe.cpp]=267
   [check-smb-protocol.cpp]=250
   [check-net-share-store.cpp]=250
   [check-net-read-ahead.cpp]=250

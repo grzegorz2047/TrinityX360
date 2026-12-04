@@ -1,0 +1,247 @@
+diff --git a/include/xbox360ps5/memexport_coher_probe.hpp b/include/xbox360ps5/memexport_coher_probe.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/memexport_coher_probe.hpp
+@@ -0,0 +1,158 @@
++// TEST ONLY (fix 267): never part of a candidate or a release; lives only on a test branch.
++// SPDX-License-Identifier: MIT
++// Fix 267 of the source rebuild (tools/source-1.0.2/fixes/267-coher-probe.patch): counts what
++// the COHER_STATUS_HOST handshakes (CommandProcessor::MakeCoherent) name, against fix 235's
++// pending exported bytes, without changing anything.
++//
++// Halo: Reach on 1.0.10-work-fix265-probe: fix 235 closed its periods 2112-2143 times in 30 s,
++// every one at COHER ("closes 2143 (COHER 2143)"), about 3 a frame, each with a wait for the
++// GPU (memexport 359 ms/s). MakeCoherent calls OnMemexportSyncPoint(kCoher) without the range
++// COHER_BASE_HOST/COHER_SIZE_HOST names, so it always closes. A filter that closes only when the
++// range meets pending bytes would keep periods open; this probe measures whether it could.
++// Xenia reads base and size as bytes; the R6xx documentation counts CP_COHER_BASE/SIZE in
++// 256-byte units, so both readings are counted.
++// No Xenia headers: tools/check-coher-probe.cpp drives it.
++#pragma once
++#include <algorithm>
++#include <cstdint>
++#include <cstdio>
++#include <string>
++
++#include "xbox360ps5/memexport_batch.hpp"
++
++#if defined(XBOX360PS5_VERSION)
++static_assert(!xbox360ps5::memexport_batch::ShippingLabel(XBOX360PS5_VERSION),
++              "fix 267 is a test-only probe: remove it from candidate and release builds");
++#endif
++
++namespace xbox360ps5 {
++namespace coher_probe {
++
++inline constexpr uint64_t kPhysicalBytes = uint64_t(1) << 29;  // 512 MiB of physical memory
++
++enum SizeBucket : uint32_t { kZero = 0, kUpTo4K, kUpTo64K, kUpTo1M, kUpTo16M, kOver16M, kWhole, kBuckets };
++inline const char* BucketName(uint32_t b) {
++  static const char* const names[] = {"0", "<=4 KiB", "4-64 KiB", "64 KiB-1 MiB", "1-16 MiB",
++                                      ">16 MiB", "whole memory"};
++  return b < kBuckets ? names[b] : "?";
++}
++// The byte size a COHER names, read as bytes; "whole memory" from 511 MiB up (0xFFFFFFFF too).
++inline SizeBucket BucketOf(uint64_t bytes) {
++  if (!bytes) return kZero;
++  if (bytes >= kPhysicalBytes - (uint64_t(1) << 20)) return kWhole;
++  if (bytes <= 4096) return kUpTo4K;
++  if (bytes <= 65536) return kUpTo64K;
++  if (bytes <= (uint64_t(1) << 20)) return kUpTo1M;
++  if (bytes <= (uint64_t(16) << 20)) return kUpTo16M;
++  return kOver16M;
++}
++
++struct Range {
++  uint32_t start = 0, length = 0;  // physical, clamped to 512 MiB
++};
++inline Range Clamp(uint64_t start, uint64_t bytes) {
++  Range r;
++  r.start = uint32_t(start & (kPhysicalBytes - 1));
++  const uint64_t room = kPhysicalBytes - r.start;
++  r.length = uint32_t(std::min<uint64_t>(bytes, room));
++  return r;
++}
++inline Range AsBytes(uint32_t base, uint32_t size) { return Clamp(base, size); }
++inline Range As256(uint32_t base, uint32_t size) {
++  return Clamp(uint64_t(base) << 8, uint64_t(size) << 8);
++}
++
++// Action bits of COHER_STATUS_HOST the guest asked for.
++enum Action : uint32_t { kNone = 0, kTc, kVc, kVcTc, kActions };
++
++struct Top {
++  uint32_t base = 0, size = 0;
++  uint64_t count = 0;
++};
++inline constexpr int kTops = 6;
++
++struct Stats {
++  uint64_t cohers = 0;        // handshakes seen (status set)
++  uint64_t with_pending = 0;  // of them with fix 235 bytes pending: closes today
++  uint64_t meet_bytes = 0, meet_256 = 0;  // of those, the range meets pending bytes
++  uint64_t buckets[kBuckets] = {};
++  uint64_t actions[kActions] = {};
++  Top tops[kTops];
++  uint64_t other_ranges = 0;  // handshakes whose (base, size) found no top slot
++  // Closes an overlap filter would have skipped: pending but no overlap.
++  uint64_t SkipBytes() const { return with_pending - meet_bytes; }
++  uint64_t Skip256() const { return with_pending - meet_256; }
++};
++
++// One handshake. overlaps(start, length) asks fix 235's batch (Batch::Overlaps).
++template <class Overlaps>
++inline void Note(Stats& s, uint32_t base, uint32_t size, Action action, bool pending,
++                 Overlaps overlaps) {
++  ++s.cohers;
++  ++s.buckets[BucketOf(size)];
++  ++s.actions[action < kActions ? action : kNone];
++  int slot = -1;
++  for (int i = 0; i < kTops; ++i) {
++    if (s.tops[i].count && s.tops[i].base == base && s.tops[i].size == size) {
++      slot = i;
++      break;
++    }
++    if (!s.tops[i].count && slot < 0) slot = i;
++  }
++  if (slot >= 0 && !s.tops[slot].count) {
++    s.tops[slot].base = base;
++    s.tops[slot].size = size;
++  }
++  if (slot >= 0) {
++    ++s.tops[slot].count;
++  } else {
++    ++s.other_ranges;
++  }
++  if (!pending) return;
++  ++s.with_pending;
++  const Range b = AsBytes(base, size);
++  const Range u = As256(base, size);
++  if (b.length && overlaps(b.start, b.length)) ++s.meet_bytes;
++  if (u.length && overlaps(u.start, u.length)) ++s.meet_256;
++}
++
++inline std::string Line(const Stats& s, double window_s) {
++  std::string sizes;
++  for (uint32_t b = 0; b < kBuckets; ++b) {
++    char part[48];
++    std::snprintf(part, sizeof(part), "%s%s %llu", b ? ", " : "", BucketName(b),
++                  (unsigned long long)s.buckets[b]);
++    sizes += part;
++  }
++  Top tops[kTops];
++  std::copy(s.tops, s.tops + kTops, tops);
++  std::sort(tops, tops + kTops, [](const Top& a, const Top& b) { return a.count > b.count; });
++  std::string top;
++  for (const Top& t : tops) {
++    if (!t.count) continue;
++    char part[48];
++    std::snprintf(part, sizeof(part), "%s%08X/%08X x%llu", top.empty() ? "" : ", ", t.base, t.size,
++                  (unsigned long long)t.count);
++    top += part;
++  }
++  if (top.empty()) top = "none";
++  char text[900];
++  std::snprintf(
++      text, sizeof(text),
++      "Memexport COHER probe (fix 267, TEST ONLY), last %.0f s: %llu COHERs (%.1f/s), %llu with "
++      "fix 235 bytes pending (closes today); sizes as bytes: %s; actions: none %llu, TC %llu, VC "
++      "%llu, VC|TC %llu; meet pending bytes: %llu as bytes, %llu as 256-byte units; an overlap "
++      "filter would skip %llu (bytes) / %llu (units) of the %llu closes; ranges (base/size): %s; "
++      "%llu others",
++      window_s, (unsigned long long)s.cohers, window_s > 0 ? double(s.cohers) / window_s : 0.0,
++      (unsigned long long)s.with_pending, sizes.c_str(), (unsigned long long)s.actions[kNone],
++      (unsigned long long)s.actions[kTc], (unsigned long long)s.actions[kVc],
++      (unsigned long long)s.actions[kVcTc], (unsigned long long)s.meet_bytes,
++      (unsigned long long)s.meet_256, (unsigned long long)s.SkipBytes(),
++      (unsigned long long)s.Skip256(), (unsigned long long)s.with_pending, top.c_str(),
++      (unsigned long long)s.other_ranges);
++  return text;
++}
++
++}  // namespace coher_probe
++}  // namespace xbox360ps5
+diff --git a/.deps/xenia-canary/src/xenia/gpu/command_processor.h b/.deps/xenia-canary/src/xenia/gpu/command_processor.h
+--- a/.deps/xenia-canary/src/xenia/gpu/command_processor.h
++++ b/.deps/xenia-canary/src/xenia/gpu/command_processor.h
+@@ -27,6 +27,7 @@
+ #include "xenia/gpu/trace_writer.h"
+ #include "xenia/gpu/xenos.h"
+ #include "xbox360ps5/memexport_batch.hpp"  // fix 235
++#include "xbox360ps5/memexport_coher_probe.hpp"  // fix 267 (TEST ONLY)
+ #include "xenia/gpu/xenos_zpd_report.h"
+ #include "xenia/kernel/xthread.h"
+ #include "xenia/memory.h"
+@@ -318,6 +319,10 @@ class CommandProcessor {
+   // and length, 0 for none). Batched memory exports reach guest memory first. GPU thread.
+   virtual void OnMemexportSyncPoint(uint32_t cause, uint32_t address = 0,
+                                     uint32_t length = 0) {}
++  // Xbox360PS5, fix 267 (TEST ONLY, xbox360ps5/memexport_coher_probe.hpp): the range and the
++  // action bits (1 TC, 2 VC, 3 both) of a COHER_STATUS_HOST handshake, counted before fix 235's
++  // close at it. Changes nothing. GPU thread.
++  virtual void OnCoherProbe(uint32_t base, uint32_t size, uint32_t action) {}
+   virtual void PrepareForWait();
+   virtual void ReturnFromWait();
+ #if XE_PLATFORM_PS5
+diff --git a/.deps/xenia-canary/src/xenia/gpu/command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/command_processor.cc
+@@ -995,6 +995,9 @@ void CommandProcessor::MakeCoherent() {
+            base_host + size_host, size_host, action);
+ 
+   // Mark coherent.
++  // Fix 267 (TEST ONLY): what the handshake names, counted before fix 235's close.
++  OnCoherProbe(base_host, size_host,
++               (status_host.tc_action_ena ? 1u : 0u) | (status_host.vc_action_ena ? 2u : 0u));
+   OnMemexportSyncPoint(xbox360ps5::memexport_batch::kCoher);  // fix 235: the guest polls this
+   regs_volatile[XE_GPU_REG_COHER_STATUS_HOST] = 0;
+ }
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+@@ -599,6 +599,7 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   // per sync period (one readback at the close instead of one per exporting draw).
+   void OnMemexportSyncPoint(uint32_t cause, uint32_t address = 0,
+                             uint32_t length = 0) override;
++  void OnCoherProbe(uint32_t base, uint32_t size, uint32_t action) override;  // fix 267
+   void FlushMemexportBatch(uint32_t cause);
+   void MemexportBatchRefresh();
+   bool MemexportBatchBuffer();
+@@ -1283,6 +1284,7 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   uint32_t mb_exports_in_submission_ = 0;
+   uint64_t mb_submission_end_ns_ = 0;
+   xbox360ps5::memexport_batch::KickGate mb_kick_gate_;  // fix 243: "kick-idle on"
++  xbox360ps5::coher_probe::Stats mb_coher_probe_;  // fix 267 (TEST ONLY)
+   // verify N: the period's guest bytes when they became pending, per-export after copies.
+   VkBuffer mb_verify_buffer_ = VK_NULL_HANDLE;
+   VkDeviceMemory mb_verify_memory_ = VK_NULL_HANDLE;
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -8174,6 +8174,14 @@ void VulkanCommandProcessor::OnMemexportSyncPoint(uint32_t cause,
+   }
+ }
+ 
++// Fix 267 (TEST ONLY): a COHER handshake against the bytes pending now (the same test as the
++// close: nothing pending or a close running means no close today).
++void VulkanCommandProcessor::OnCoherProbe(uint32_t base, uint32_t size, uint32_t action) {
++  namespace cp = xbox360ps5::coher_probe;
++  cp::Note(mb_coher_probe_, base, size, cp::Action(action), !mb_batch_.empty() && !mb_closing_,
++           [this](uint32_t start, uint32_t length) { return mb_batch_.Overlaps(start, length); });
++}
++
+ void VulkanCommandProcessor::MemexportBatchLatch(const char* why,
+                                                  uint32_t address) {
+   if (mb_latch_.Trip(why, address)) {
+@@ -8611,6 +8619,11 @@ void VulkanCommandProcessor::MemexportBatchRefresh() {
+     }
+     mb_kick_gate_.polls = mb_kick_gate_.deferred = mb_kick_gate_.kicks = 0;
+     mb_kick_gate_.kicked_waiting_ns = 0;
++    // Fix 267 (TEST ONLY): the COHER probe's line, while it saw any handshake.
++    if (mb_coher_probe_.cohers) {
++      XELOGW("{}", xbox360ps5::coher_probe::Line(mb_coher_probe_, window));
++    }
++    mb_coher_probe_ = xbox360ps5::coher_probe::Stats();
+     mb_stats_ = mb::Stats();
+     mb_summary_ = now;
+   }
