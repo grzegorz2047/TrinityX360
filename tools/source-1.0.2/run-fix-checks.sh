@@ -299,6 +299,9 @@ checks=(
   check-net-private-files.cpp      # fix 255
   check-kinect-tuner.cpp           # fix 256
   check-mem-guest-offsets.cpp      # fix 263
+  check-gpu-ring-reinit.cpp        # fix 274
+  check-user-apc-kapc.cpp          # fix 275
+  check-firmware-return.cpp        # fix 276
   check-draw-memo.cpp              # fix 268
   check-texture-set-memo.cpp       # fix 269
   check-draw-targets-skip.cpp      # fix 270
@@ -588,6 +591,9 @@ declare -A fix_of=(
   [check-net-private-files.cpp]=255
   [check-kinect-tuner.cpp]=256
   [check-mem-guest-offsets.cpp]=263
+  [check-gpu-ring-reinit.cpp]=274
+  [check-user-apc-kapc.cpp]=275
+  [check-firmware-return.cpp]=276
   [check-draw-memo.cpp]=268
   [check-texture-set-memo.cpp]=269
   [check-draw-targets-skip.cpp]=270
