@@ -345,6 +345,7 @@ Keeps\stextures\ssharp\son\sfloors\sand\swalls\sseen\sat\san\sangle.\sGame's\sow
 Keyboard = Tastatur
 Keys\srefused\s(no\sfingerprint\smatches):\s%u = Abgelehnte\sSchlüssel\s(kein\sFingerabdruck\spasst):\s%u
 Keys\ssaved:\s%u\sof\s%u.\sRestart\sthe\sgame\sto\suse\sthem. = Gespeicherte\sSchlüssel:\s%u\svon\s%u.\sStarte\sdas\sSpiel\sneu,\sum\ssie\szu\sverwenden.
+Kinect\sTuner\sis\snot\sneeded:\sthe\sphone\sis\sthis\sgame's\sKinect.\sAdjust\sthe\scamera\son\sthe\sphone\spage. = Der\sKinect\sTuner\swird\snicht\sgebraucht:\sDas\sHandy\sist\sdie\sKinect\sdieses\sSpiels.\sStelle\sdie\sKamera\sauf\sder\sHandy-Seite\sein.
 Kinect\sgame = Kinect-Spiel
 L1\s/\sR1\s\s\sFilter = L1\s/\sR1\s\s\sFilter
 L1\s/\sR1\sshow\sthis\sgame's\spatches\sand\ssettings. = L1\s/\sR1\szeigen\sdie\sPatches\sund\sEinstellungen\sdieses\sSpiels.

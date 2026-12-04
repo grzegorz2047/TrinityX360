@@ -345,6 +345,7 @@ Keeps\stextures\ssharp\son\sfloors\sand\swalls\sseen\sat\san\sangle.\sGame's\sow
 Keyboard = キーボード
 Keys\srefused\s(no\sfingerprint\smatches):\s%u = 拒否されたキー（一致する指紋なし）：%u
 Keys\ssaved:\s%u\sof\s%u.\sRestart\sthe\sgame\sto\suse\sthem. = 保存されたキー：%u\s/\s%u。使うにはゲームを再起動してください。
+Kinect\sTuner\sis\snot\sneeded:\sthe\sphone\sis\sthis\sgame's\sKinect.\sAdjust\sthe\scamera\son\sthe\sphone\spage. = Kinect\sTuner\sは不要です。このゲームではスマホがKinectです。カメラはスマホのページで調整してください。
 Kinect\sgame = Kinect\sゲーム
 L1\s/\sR1\s\s\sFilter = L1\s/\sR1\s\s\sフィルター
 L1\s/\sR1\sshow\sthis\sgame's\spatches\sand\ssettings. = L1\s/\sR1\sでこのゲームのパッチと設定を表示します。

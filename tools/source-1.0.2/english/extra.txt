@@ -558,6 +558,9 @@ Games on a NAS or a PC (SMB network share): add the share on the settings page, 
 Network share: %s = Compartilhamento de rede: %s
 # Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
 Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = Aperte Triângulo de novo em até 3 s para esquecer este compartilhamento de rede (endereço, usuário e senha). Nada é apagado no compartilhamento.
+
+# Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
+Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = O Kinect Tuner não é necessário: o celular é o Kinect deste jogo. Ajuste a câmera na página do celular.
 [added pt]
 Console storage = Armazenamento da consola
 Internal storage = Armazenamento interno
@@ -927,6 +930,9 @@ Games on a NAS or a PC (SMB network share): add the share on the settings page, 
 Network share: %s = Partilha de rede: %s
 # Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
 Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = Prima Triângulo de novo em 3 s para esquecer esta partilha de rede (endereço, utilizador e palavra-passe). Nada é apagado na partilha.
+
+# Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
+Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = O Kinect Tuner não é necessário: o telemóvel é o Kinect deste jogo. Ajuste a câmara na página do telemóvel.
 [added es]
 Console storage = Almacenamiento de la consola
 Internal storage = Almacenamiento interno
@@ -1296,6 +1302,9 @@ Games on a NAS or a PC (SMB network share): add the share on the settings page, 
 Network share: %s = Recurso compartido de red: %s
 # Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
 Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = Pulsa Triángulo otra vez en 3 s para olvidar este recurso compartido de red (dirección, usuario y contraseña). No se borra nada en el recurso.
+
+# Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
+Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = No hace falta el Kinect Tuner: el móvil es el Kinect de este juego. Ajusta la cámara en la página del móvil.
 [added es-419]
 Console storage = Almacenamiento de la consola
 Internal storage = Almacenamiento interno
@@ -1665,6 +1674,9 @@ Games on a NAS or a PC (SMB network share): add the share on the settings page, 
 Network share: %s = Carpeta compartida de red: %s
 # Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
 Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = Presiona Triángulo otra vez en 3 s para olvidar esta carpeta compartida de red (dirección, usuario y contraseña). No se borra nada en la carpeta compartida.
+
+# Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
+Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = No se necesita el Kinect Tuner: el celular es el Kinect de este juego. Ajusta la cámara en la página del celular.
 [added de]
 Console storage = Konsolenspeicher
 Internal storage = Interner Speicher
@@ -2034,6 +2046,9 @@ Games on a NAS or a PC (SMB network share): add the share on the settings page, 
 Network share: %s = Netzwerkfreigabe: %s
 # Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
 Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = Drücke innerhalb von 3 s erneut Dreieck, um diese Netzwerkfreigabe (Adresse, Benutzer und Passwort) zu vergessen. Auf der Freigabe wird nichts gelöscht.
+
+# Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
+Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = Der Kinect Tuner wird nicht gebraucht: Das Handy ist die Kinect dieses Spiels. Stelle die Kamera auf der Handy-Seite ein.
 [added fr]
 Console storage = Stockage de la console
 Internal storage = Stockage interne
@@ -2403,6 +2418,9 @@ Games on a NAS or a PC (SMB network share): add the share on the settings page, 
 Network share: %s = Partage réseau : %s
 # Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
 Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = Appuyez de nouveau sur Triangle dans les 3 s pour oublier ce partage réseau (adresse, utilisateur et mot de passe). Rien n'est supprimé sur le partage.
+
+# Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
+Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = Le Kinect Tuner n'est pas nécessaire : le téléphone est le Kinect de ce jeu. Réglez la caméra sur la page du téléphone.
 [added it]
 Console storage = Memoria della console
 Internal storage = Memoria interna
@@ -2772,6 +2790,9 @@ Games on a NAS or a PC (SMB network share): add the share on the settings page, 
 Network share: %s = Condivisione di rete: %s
 # Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
 Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = Premi di nuovo Triangolo entro 3 s per dimenticare questa condivisione di rete (indirizzo, utente e password). Sulla condivisione non viene eliminato nulla.
+
+# Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
+Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = Il Kinect Tuner non serve: il telefono è il Kinect di questo gioco. Regola la fotocamera nella pagina del telefono.
 [added ja]
 Console storage = 本体ストレージ
 Internal storage = 内部ストレージ
@@ -3141,6 +3162,9 @@ Games on a NAS or a PC (SMB network share): add the share on the settings page, 
 Network share: %s = ネットワーク共有：%s
 # Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
 Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = 3秒以内にもう一度△を押すと、このネットワーク共有（アドレス、ユーザー、パスワード）を削除します。共有上のファイルは削除されません。
+
+# Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
+Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = Kinect Tuner は不要です。このゲームではスマホがKinectです。カメラはスマホのページで調整してください。
 [added ko]
 Console storage = 본체 저장 공간
 Internal storage = 내부 저장 공간
@@ -3510,6 +3534,9 @@ Games on a NAS or a PC (SMB network share): add the share on the settings page, 
 Network share: %s = 네트워크 공유: %s
 # Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
 Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = 3초 안에 △를 다시 누르면 이 네트워크 공유(주소, 사용자, 비밀번호)를 잊습니다. 공유의 내용은 삭제되지 않습니다.
+
+# Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
+Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = Kinect Tuner는 필요 없습니다. 이 게임에서는 휴대폰이 Kinect입니다. 카메라는 휴대폰 페이지에서 조정하세요.
 [added nl]
 Console storage = Consoleopslag
 Internal storage = Interne opslag
@@ -3879,6 +3906,9 @@ Games on a NAS or a PC (SMB network share): add the share on the settings page, 
 Network share: %s = Netwerkshare: %s
 # Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
 Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = Druk binnen 3 s nogmaals op Driehoek om deze netwerkshare te vergeten (adres, gebruiker en wachtwoord). Er wordt niets op de share verwijderd.
+
+# Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
+Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = De Kinect Tuner is niet nodig: de telefoon is de Kinect van deze game. Stel de camera in op de telefoonpagina.
 [added pl]
 Console storage = Pamięć konsoli
 Internal storage = Pamięć wewnętrzna
@@ -4248,6 +4278,9 @@ Games on a NAS or a PC (SMB network share): add the share on the settings page, 
 Network share: %s = Udział sieciowy: %s
 # Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
 Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = Naciśnij ponownie Trójkąt w ciągu 3 s, aby zapomnieć ten udział sieciowy (adres, użytkownika i hasło). W udziale nic nie zostanie usunięte.
+
+# Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
+Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = Kinect Tuner nie jest potrzebny: telefon jest Kinectem tej gry. Ustaw kamerę na stronie w telefonie.
 [added ru]
 Console storage = Память консоли
 Internal storage = Внутренняя память
@@ -4617,6 +4650,9 @@ Games on a NAS or a PC (SMB network share): add the share on the settings page, 
 Network share: %s = Сетевая папка: %s
 # Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
 Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = Нажмите «Треугольник» ещё раз в течение 3 с, чтобы забыть эту сетевую папку (адрес, пользователя и пароль). В самой папке ничего не удаляется.
+
+# Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
+Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = Kinect Tuner не нужен: в этой игре Kinect — это телефон. Настройте камеру на странице в телефоне.
 [added tr]
 Console storage = Konsol depolama alanı
 Internal storage = Dahili depolama
@@ -4986,6 +5022,9 @@ Games on a NAS or a PC (SMB network share): add the share on the settings page, 
 Network share: %s = Ağ paylaşımı: %s
 # Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
 Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = Bu ağ paylaşımını (adres, kullanıcı ve parola) unutmak için 3 sn içinde Üçgen'e tekrar basın. Paylaşımda hiçbir şey silinmez.
+
+# Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
+Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = Kinect Tuner gerekmez: bu oyunda Kinect telefondur. Kamerayı telefon sayfasından ayarlayın.
 [added zh-Hans]
 Console storage = 主机存储空间
 Internal storage = 内部存储空间
@@ -5355,6 +5394,9 @@ Games on a NAS or a PC (SMB network share): add the share on the settings page, 
 Network share: %s = 网络共享：%s
 # Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
 Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = 请在 3 秒内再次按三角键以移除此网络共享（地址、用户名和密码）。共享上的内容不会被删除。
+
+# Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
+Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = 无需 Kinect Tuner：此游戏的 Kinect 就是手机。请在手机页面上调整相机。
 [added zh-Hant]
 Console storage = 主機儲存空間
 Internal storage = 內部儲存空間
@@ -5723,3 +5765,6 @@ Games on a NAS or a PC (SMB network share): add the share on the settings page, 
 Network share: %s = 網路共用：%s
 # Fix 255 (issue #89): forgetting a network share on the TV asks for a second Triangle.
 Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted. = 請在 3 秒內再按一次三角鍵以移除此網路共用（位址、使用者名稱和密碼）。共用上的內容不會被刪除。
+
+# Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
+Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = 不需要 Kinect Tuner：此遊戲的 Kinect 就是手機。請在手機頁面上調整相機。

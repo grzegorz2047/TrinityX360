@@ -455,6 +455,7 @@ also listed here.
 | 254e (`254e-smb-read-ahead-tune`) | games on a share read ahead only as far as the game has been reading (seen with GTA IV over Wi-Fi: two thirds of the traffic was read ahead and never used), and the reads the game waits for go before read-ahead in the helper. |
 | 254f (`254f-smb-peak-rate-retry`) | long reads from a share keep the link's speed after a quiet spell (read-ahead follows the best recent rate, not the current one), and a share that drops out for a while (a Wi-Fi cut) is asked again until it is back instead of failing the game's read after a few seconds. |
 | 255 (`255-smb-private-files`) | the network shares' file (it holds their passwords) never goes into a bug report, a logs or saves ZIP or a download from the settings page; forgetting a share in Settings > Game folders takes a second Triangle within 3 s. |
+| 256 (`256-kinect-tuner`) | issue #110: in a game the phone serves as its Kinect (a Kinect-only game, or one with "Phone as Kinect (optional Kinect)" on, such as Child of Eden), opening the Kinect Tuner (Child of Eden: RS) no longer shows the "NUI Troubleshooter: there is a problem with NUI (Kinect)" error that held the game until OK. While Camera motion is on and the game's camera is open, the call is answered as a tuner that opened and closed at once, and one notification per game start says the phone page is where the camera is adjusted. Without the phone as Kinect nothing changes. |
 
 ## Comparison with the official executable
 
