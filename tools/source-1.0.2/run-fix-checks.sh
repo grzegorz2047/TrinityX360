@@ -299,6 +299,9 @@ checks=(
   check-net-private-files.cpp      # fix 255
   check-kinect-tuner.cpp           # fix 256
   check-mem-guest-offsets.cpp      # fix 263
+  check-gpu-ring-reinit.cpp        # fix 274
+  check-user-apc-kapc.cpp          # fix 275
+  check-firmware-return.cpp        # fix 276
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -582,6 +585,9 @@ declare -A fix_of=(
   [check-net-private-files.cpp]=255
   [check-kinect-tuner.cpp]=256
   [check-mem-guest-offsets.cpp]=263
+  [check-gpu-ring-reinit.cpp]=274
+  [check-user-apc-kapc.cpp]=275
+  [check-firmware-return.cpp]=276
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
 # line in build/fix-checks/<check>.includes for compile-one.sh.
