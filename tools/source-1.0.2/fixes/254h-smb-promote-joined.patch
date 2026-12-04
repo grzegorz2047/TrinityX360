@@ -1,0 +1,184 @@
+diff --git a/include/xbox360ps5/net_fs.hpp b/include/xbox360ps5/net_fs.hpp
+index 54aa9f2..6be0e9e 100644
+--- a/include/xbox360ps5/net_fs.hpp
++++ b/include/xbox360ps5/net_fs.hpp
+@@ -17,7 +17,8 @@
+ // - the window is fetched in the background as contiguous requests of up to 1 MiB; the guest only
+ //   waits for a block that is neither in the pool nor already asked for, and a read of a block
+ //   already in flight waits for that answer instead of asking again; the blocks a read waits for
+-//   go to the helper marked urgent (fix 254e), and it sends them before queued read-ahead;
++//   go to the helper marked urgent (fix 254e), and it sends them before queued read-ahead; a read
++//   that waits for a block already asked for as read-ahead moves that request up front (fix 254h);
+ // - a read that continues no stream fetches only its own blocks;
+ // - the pool is bounded (64 MiB by default); blocks in use or in flight are never evicted.
+ // A read gives up after 20 s (a share that went away) and fails with ETIMEDOUT instead of hanging
+@@ -52,6 +53,7 @@
+ #define XBOX360PS5_NETFS_DEMAND_PIN 1  // fix 254c, for its host check
+ #define XBOX360PS5_NETFS_READ_AHEAD_TUNED 1  // fix 254e, for its host checks
+ #define XBOX360PS5_NETFS_PEAK_RATE 1  // fix 254f, for its host checks
++#define XBOX360PS5_NETFS_PROMOTE 1  // fix 254h, for its host checks
+ 
+ namespace xbox360ps5::net_fs {
+ 
+@@ -79,6 +81,14 @@ class Link {
+   // `done` runs exactly once, on the link's thread or (on an immediate failure) inline.
+   // `urgent` (fix 254e): a guest read waits for it; read-ahead is not urgent.
+   virtual void Read(uint32_t handle, uint64_t offset, uint32_t length, bool urgent, ReadDone done) = 0;
++  // Fix 254h: a guest read now waits for these bytes, asked for earlier as read-ahead; the helper
++  // moves the read-ahead requests that cover them in front of its other queued read-ahead. No answer
++  // is awaited (a helper from before 254h refuses the unknown request, which changes nothing).
++  virtual void Promote(uint32_t handle, uint64_t offset, uint32_t length) {
++    (void)handle;
++    (void)offset;
++    (void)length;
++  }
+   // Changes whenever the helper connection is replaced: handles and mounts from before are void.
+   virtual uint64_t Generation() const = 0;
+ };
+@@ -100,6 +110,10 @@ struct Config {
+   double ahead_in_flight_seconds = 0.5;
+   size_t min_ahead_in_flight = 2 * 1024 * 1024;
+   int streams = 4;
++  // Fix 254h: a guest read that waits for a block asked for as read-ahead moves that request up
++  // front at the helper (Link::Promote). Without it the read waited behind every read-ahead queued
++  // before it: up to ~2 s in GTA IV's long reads when the Wi-Fi slowed (1.0.9_candidate_2).
++  bool promote_joined = true;
+   double window_seconds = 0.25;
+   std::chrono::milliseconds read_timeout{20000};
+   std::chrono::milliseconds slow_notice{2000};
+@@ -132,6 +146,8 @@ struct Stats {
+   uint64_t asked_again = 0;  // fix 254b: blocks asked for again after no answer
+   uint64_t streams = 0;      // fix 254e: sequential streams that read ahead (two reads or more)
+   uint64_t cold_waits = 0;   // fix 254f: waits of reads that had to ask for a block themselves
++  uint64_t ahead_wait_max_ns = 0;  // fix 254h: the longest wait of a read that asked for nothing itself
++  uint64_t promotes = 0;           // fix 254h: read-ahead requests a waiting read moved up front
+ };
+ 
+ inline std::string FormatReport(const Stats& s, double seconds) {
+@@ -140,10 +156,13 @@ inline std::string FormatReport(const Stats& s, double seconds) {
+   const double ready = s.guest_bytes ? 100.0 * double(s.ready_bytes) / double(s.guest_bytes) : 100.0;
+   const double avg_ms = s.waits ? double(s.wait_ns) / double(s.waits) / 1e6 : 0.0;
+   std::snprintf(line, sizeof(line),
+-                "Network share: read %.0f MiB (%.0f%% without waiting), guest waits %llu (avg %.1f ms, max %.0f ms; %llu asked for their own blocks), "
++                "Network share: read %.0f MiB (%.0f%% without waiting), guest waits %llu (avg %.1f ms, max %.0f ms; %llu asked for their own blocks; "
++                "%llu waited for read-ahead, max %.0f ms; read-ahead moved up front %llu times), "
+                 "network %.0f MiB at %.1f MiB/s, read ahead but unused %.0f MiB, retries %llu, failures %llu, asked again %llu, streams %llu",
+                 double(s.guest_bytes) / kMiB, ready, static_cast<unsigned long long>(s.waits), avg_ms,
+-                double(s.wait_max_ns) / 1e6, static_cast<unsigned long long>(s.cold_waits), double(s.net_bytes) / kMiB,
++                double(s.wait_max_ns) / 1e6, static_cast<unsigned long long>(s.cold_waits),
++                static_cast<unsigned long long>(s.waits - std::min(s.waits, s.cold_waits)), double(s.ahead_wait_max_ns) / 1e6,
++                static_cast<unsigned long long>(s.promotes), double(s.net_bytes) / kMiB,
+                 seconds > 0 ? double(s.net_bytes) / kMiB / seconds : 0.0, double(s.unused_bytes) / kMiB,
+                 static_cast<unsigned long long>(s.retries), static_cast<unsigned long long>(s.failures),
+                 static_cast<unsigned long long>(s.asked_again), static_cast<unsigned long long>(s.streams));
+@@ -424,6 +443,7 @@ class NetFs {
+     uint64_t tick = 0;
+     bool ahead = false;  // fetched by read-ahead
+     bool used = false;   // a guest read copied from it
++    bool promoted = false;  // fix 254h: a waiting read moved its request up front
+     Clock::time_point asked{};  // fix 254b: when its request went out
+   };
+   struct Key {
+@@ -624,6 +644,7 @@ class NetFs {
+         b.data.clear();
+         b.tick = ++tick_;
+         b.asked = Clock::now();
++        b.promoted = true;  // fix 254h: asked for again as an urgent read
+         in_flight_bytes_ += config_.block;
+         if (run.count && run.first + run.count == index && run.count < per_request) {
+           ++run.count;
+@@ -648,6 +669,7 @@ class NetFs {
+         Block& b = blocks_[key];
+         b.state = BlockState::kPending;
+         b.ahead = ahead;
++        b.promoted = !ahead;  // fix 254h: only read-ahead can be moved up front
+         b.tick = ++tick_;
+         b.asked = Clock::now();  // fix 254b
+         pool_bytes_ += config_.block;
+@@ -812,6 +834,22 @@ class NetFs {
+       }
+       PlanLocked(*file, first, last, false, &requests);
+       cold = cold || !requests.empty();  // fix 254f: this read asked for blocks itself
++      // Fix 254h: the blocks of this read still on their way as read-ahead are moved up front.
++      std::vector<Request> promotes;
++      if (config_.promote_joined) {
++        for (uint64_t i = first; i <= last; ++i) {
++          auto found = blocks_.find(Key{file->uid_, i});
++          if (found == blocks_.end()) continue;
++          Block& b = found->second;
++          if (b.state != BlockState::kPending || !b.ahead || b.promoted || b.asked == Clock::time_point{}) continue;
++          b.promoted = true;
++          if (!promotes.empty() && promotes.back().first + promotes.back().count == i)
++            ++promotes.back().count;
++          else
++            promotes.push_back({file->handle_, i, 1, true});
++        }
++        stats_.promotes += promotes.size();
++      }
+       // The rest, made by the plan, pinned before anything else is planned: making room for
+       // read-ahead must never evict a block this read is about to copy.
+       for (uint64_t i = first; i <= last; ++i) {
+@@ -831,8 +869,12 @@ class NetFs {
+         const bool low = (first_missing - (last + 1)) * block < std::max<uint64_t>(window / 2, block);
+         if (ahead_last >= first_missing && low) PlanLocked(*file, first_missing, ahead_last, true, &requests);
+       }
+-      if (!requests.empty()) {
++      if (!requests.empty() || !promotes.empty()) {
+         lock.unlock();
++        for (const auto& p : promotes) {  // fix 254h
++          const uint64_t at = p.first * block;
++          link_->Promote(p.handle, at, uint32_t(std::min<uint64_t>(p.count * block, file->size_ - at)));
++        }
+         Issue(file, requests);
+         lock.lock();
+       }
+@@ -965,6 +1007,7 @@ class NetFs {
+       const uint64_t ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(finished - started).count());
+       ++stats_.waits;
+       if (cold) ++stats_.cold_waits;  // fix 254f
++      else stats_.ahead_wait_max_ns = std::max(stats_.ahead_wait_max_ns, ns);  // fix 254h
+       stats_.wait_ns += ns;
+       stats_.wait_max_ns = std::max(stats_.wait_max_ns, ns);
+     } else {
+diff --git a/include/xbox360ps5/net_fs_link.hpp b/include/xbox360ps5/net_fs_link.hpp
+index 31afe06..1cf90ef 100644
+--- a/include/xbox360ps5/net_fs_link.hpp
++++ b/include/xbox360ps5/net_fs_link.hpp
+@@ -268,6 +268,17 @@ class HelperLink : public Link {
+          /*connect=*/true, urgent ? uint16_t(TXSM_FLAG_URGENT) : uint16_t(0));  // fix 254e
+   }
+ 
++  // Fix 254h: moves the queued read-ahead covering these bytes up front; no answer is awaited (a
++  // helper from before 254h answers TXSM_EPROTO, which nobody waits for).
++  void Promote(uint32_t handle, uint64_t offset, uint32_t length) override {
++    uint8_t payload[16];
++    txsm_cursor c = txsm_cursor_make(payload, sizeof(payload));
++    txsm_put_u32(&c, handle);
++    txsm_put_u64(&c, offset);
++    txsm_put_u32(&c, length);
++    Send(TXSM_PROMOTE, payload, sizeof(payload), nullptr, /*connect=*/false);
++  }
++
+   // Asks a running helper to exit (the launcher's "restart helper"; host checks).
+   void Shutdown() {
+     std::vector<uint8_t> answer;
+diff --git a/include/xbox360ps5/smb_protocol.h b/include/xbox360ps5/smb_protocol.h
+index 2f8cce8..715b023 100644
+--- a/include/xbox360ps5/smb_protocol.h
++++ b/include/xbox360ps5/smb_protocol.h
+@@ -45,6 +45,7 @@
+ #define TXSM_MAX_STRING 1024u
+ #define TXSM_MAX_LIST 8192u
+ #define TXSM_FLAG_URGENT 0x0001u /* READ only (fix 254e) */
++#define TXSM_HAS_PROMOTE 1 /* fix 254h: TXSM_PROMOTE below (host checks test for it) */
+ 
+ enum txsm_type {
+   TXSM_HELLO = 1,
+@@ -57,6 +58,7 @@ enum txsm_type {
+   TXSM_CLOSE = 8,
+   TXSM_PING = 9,
+   TXSM_SHUTDOWN = 10,
++  TXSM_PROMOTE = 11, /* fix 254h: u32 handle, u64 offset, u32 length; queued read-ahead up front */
+   TXSM_LOG = 0x40,
+   TXSM_ANSWER = 0x8000
+ };

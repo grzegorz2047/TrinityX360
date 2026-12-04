@@ -133,6 +133,17 @@ int main(int argc, char** argv) {
 
   std::string message;
   CHECK(fs.Connect("nas", &message) == TXSM_OK);
+  {
+    // Fix 254g: the helper's build string carries the version label it was built with
+    // (check-smb-helper-samba.sh builds it with SMB_HELPER_VERSION=9.9.9-check-254g).
+    std::lock_guard<std::mutex> lock(log_mutex);
+    bool labelled = false;
+    for (const std::string& line : log)
+      labelled = labelled || (line.find("Network share: helper connected (smb-helper libsmb2-") == 0 &&
+                              line.find("(TrinityX360 v9.9.9-check-254g, fix 251)") != std::string::npos);
+    std::printf("  helper build string with the version label: %s\n", labelled ? "yes" : "no");
+    CHECK(labelled);
+  }
   const int32_t wrong_status = fs.Connect("wrongpass", &message);
   std::printf("  wrong password: %s (%s)\n", txsm_status_text(wrong_status), message.c_str());
   CHECK(wrong_status == TXSM_EAUTH);
@@ -265,6 +276,48 @@ int main(int argc, char** argv) {
     std::printf("  urgent read answered as %d of 41 (bad answers %d)\n", urgent_at + 1, bad);
     CHECK(answered == 41 && bad == 0);
     CHECK(urgent_at >= 0 && urgent_at < 20);
+    lock.unlock();
+    link->Close(handle);
+  }
+#endif
+
+  // Fix 254h: a read-ahead read the game then waits for is moved up front with PROMOTE. 40 reads of
+  // 1 MiB without the flag, then PROMOTE of 256 KiB inside the last one: a helper without it answers
+  // that read last; ours answers it among the first half, with the right bytes.
+#ifdef XBOX360PS5_NETFS_PROMOTE
+  {
+    uint32_t handle = 0;
+    uint64_t size = 0, mtime = 0;
+    std::string mount_message;
+    CHECK(link->Mount(99, good, &mount_message) == TXSM_OK);
+    CHECK(link->Open(99, "game.iso", &handle, &size, &mtime) == TXSM_OK);
+    const auto want = Slurp(root + "/game.iso");
+    std::mutex order_mutex;
+    std::condition_variable order_cv;
+    int answered = 0, promoted_at = -1, bad = 0;
+    bool promoted_bytes_ok = false;
+    for (int i = 0; i < 40; ++i) {
+      const uint64_t offset = uint64_t(i) << 20;
+      link->Read(handle, offset, 1u << 20, false, [&, i, offset](int32_t status, std::vector<uint8_t>&& data) {
+        std::lock_guard<std::mutex> lock(order_mutex);
+        if (status != TXSM_OK || data.size() != (1u << 20)) ++bad;
+        if (i == 39) {
+          promoted_at = answered;
+          promoted_bytes_ok = data.size() == (1u << 20) && want.size() >= offset + data.size() &&
+                              std::memcmp(data.data(), want.data() + offset, data.size()) == 0;
+        }
+        ++answered;
+        order_cv.notify_all();
+      });
+    }
+    link->Promote(handle, (39ull << 20) + 512 * 1024, 256u * 1024);
+    std::unique_lock<std::mutex> lock(order_mutex);
+    order_cv.wait_for(lock, std::chrono::seconds(60), [&] { return answered == 40; });
+    std::printf("  promoted read answered as %d of 40 (bad answers %d, bytes %s)\n", promoted_at + 1, bad,
+                promoted_bytes_ok ? "right" : "WRONG");
+    CHECK(answered == 40 && bad == 0);
+    CHECK(promoted_at >= 0 && promoted_at < 20);
+    CHECK(promoted_bytes_ok);
     lock.unlock();
     link->Close(handle);
   }
