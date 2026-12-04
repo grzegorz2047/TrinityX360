@@ -345,6 +345,7 @@ Keeps\stextures\ssharp\son\sfloors\sand\swalls\sseen\sat\san\sangle.\sGame's\sow
 Keyboard = Toetsenbord
 Keys\srefused\s(no\sfingerprint\smatches):\s%u = Geweigerde\ssleutels\s(geen\svingerafdruk\skomt\sovereen):\s%u
 Keys\ssaved:\s%u\sof\s%u.\sRestart\sthe\sgame\sto\suse\sthem. = Opgeslagen\ssleutels:\s%u\svan\s%u.\sStart\sde\sgame\sopnieuw\som\sze\ste\sgebruiken.
+Kinect\sTuner\sis\snot\sneeded:\sthe\sphone\sis\sthis\sgame's\sKinect.\sAdjust\sthe\scamera\son\sthe\sphone\spage. = De\sKinect\sTuner\sis\sniet\snodig:\sde\stelefoon\sis\sde\sKinect\svan\sdeze\sgame.\sStel\sde\scamera\sin\sop\sde\stelefoonpagina.
 Kinect\sgame = Kinect-game
 L1\s/\sR1\s\s\sFilter = L1\s/\sR1\s\s\sFilter
 L1\s/\sR1\sshow\sthis\sgame's\spatches\sand\ssettings. = L1\s/\sR1\stonen\sde\spatches\sen\sinstellingen\svan\sdeze\sgame.

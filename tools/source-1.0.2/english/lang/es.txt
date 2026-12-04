@@ -335,6 +335,7 @@ Keeps\stextures\ssharp\son\sfloors\sand\swalls\sseen\sat\san\sangle.\sGame's\sow
 Keyboard = Teclado
 Keys\srefused\s(no\sfingerprint\smatches):\s%u = Claves\srechazadas\s(ninguna\shuella\scoincide):\s%u
 Keys\ssaved:\s%u\sof\s%u.\sRestart\sthe\sgame\sto\suse\sthem. = Claves\sguardadas:\s%u\sde\s%u.\sReinicia\sel\sjuego\spara\susarlas.
+Kinect\sTuner\sis\snot\sneeded:\sthe\sphone\sis\sthis\sgame's\sKinect.\sAdjust\sthe\scamera\son\sthe\sphone\spage. = No\shace\sfalta\sel\sKinect\sTuner:\sel\smóvil\ses\sel\sKinect\sde\seste\sjuego.\sAjusta\sla\scámara\sen\sla\spágina\sdel\smóvil.
 Kinect\sgame = Juego\sde\sKinect
 L1\s/\sR1\s\s\sFilter = L1\s/\sR1\s\s\sFiltro
 L1\s/\sR1\sshow\sthis\sgame's\spatches\sand\ssettings. = L1\s/\sR1\smuestran\slos\sparches\sy\slos\sajustes\sde\seste\sjuego.

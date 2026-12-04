@@ -345,6 +345,7 @@ Keeps\stextures\ssharp\son\sfloors\sand\swalls\sseen\sat\san\sangle.\sGame's\sow
 Keyboard = 鍵盤
 Keys\srefused\s(no\sfingerprint\smatches):\s%u = 遭拒絕的金鑰（沒有相符的指紋）：%u
 Keys\ssaved:\s%u\sof\s%u.\sRestart\sthe\sgame\sto\suse\sthem. = 已儲存的金鑰：%u\s/\s%u。重新啟動遊戲後生效。
+Kinect\sTuner\sis\snot\sneeded:\sthe\sphone\sis\sthis\sgame's\sKinect.\sAdjust\sthe\scamera\son\sthe\sphone\spage. = 不需要\sKinect\sTuner：此遊戲的\sKinect\s就是手機。請在手機頁面上調整相機。
 Kinect\sgame = Kinect\s遊戲
 L1\s/\sR1\s\s\sFilter = L1\s/\sR1\s\s\s篩選
 L1\s/\sR1\sshow\sthis\sgame's\spatches\sand\ssettings. = L1\s/\sR1\s顯示此遊戲的修補程式和設定。

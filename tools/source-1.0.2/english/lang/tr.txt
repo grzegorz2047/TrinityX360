@@ -345,6 +345,7 @@ Keeps\stextures\ssharp\son\sfloors\sand\swalls\sseen\sat\san\sangle.\sGame's\sow
 Keyboard = Klavye
 Keys\srefused\s(no\sfingerprint\smatches):\s%u = Reddedilen\sanahtarlar\s(eşleşen\sparmak\sizi\syok):\s%u
 Keys\ssaved:\s%u\sof\s%u.\sRestart\sthe\sgame\sto\suse\sthem. = Kaydedilen\sanahtarlar:\s%u\s/\s%u.\sKullanmak\siçin\soyunu\syeniden\sbaşlatın.
+Kinect\sTuner\sis\snot\sneeded:\sthe\sphone\sis\sthis\sgame's\sKinect.\sAdjust\sthe\scamera\son\sthe\sphone\spage. = Kinect\sTuner\sgerekmez:\sbu\soyunda\sKinect\stelefondur.\sKamerayı\stelefon\ssayfasından\sayarlayın.
 Kinect\sgame = Kinect\soyunu
 L1\s/\sR1\s\s\sFilter = L1\s/\sR1\s\s\sFiltre
 L1\s/\sR1\sshow\sthis\sgame's\spatches\sand\ssettings. = L1\s/\sR1\sbu\soyunun\syamalarını\sve\sayarlarını\sgösterir.
