@@ -464,6 +464,7 @@ also listed here.
 | 276 (`276-hal-return-to-firmware`) | a game that turns the console off, restarts it or returns to the dashboard through the kernel's HalReturnToFirmware now goes back to the TrinityX360 library, saving the shader cache on the way, as a normal exit to the dashboard does; before, the app ended abruptly with a crash report. If the return to the library is refused, the app closes cleanly. |
 | 272 (`272-thread-reclaim`) | issue #112: games that start many short background tasks while they load (Deca Sports Freedom) no longer run out of room for new ones and stop on a loading screen for good. |
 | 273 (`273-runtime-diag`) | diagnostics can be switched on and off while a game runs, from `diag.txt` in the app's data folder, so a problem can be measured without a special test build. Off by default; nothing changes for players who have no such file. |
+| 273b (`273b-diag-web-census`) | more diagnostics that can be switched on from `diag.txt` while a game runs (GPU call times, thread counts, a thread measurement), and the file can be written from the settings page. Off by default. |
 | 277 (`277-memexport-touch-probe`) | a measure-only probe for games whose memory exports fix 235 batches (Halo: Reach): after each batch is delivered, does the game's CPU touch that memory before the next one, how soon, and from where in its code. Off unless `memexport-touch.txt` says `on`; changes nothing the game sees | host-checked (`tools/check-memexport-touch-probe.cpp`) |
 
 ## Comparison with the official executable

@@ -309,6 +309,9 @@ checks=(
   check-thread-reclaim.cpp         # fix 272
   check-diag-switch.cpp            # fix 273
   check-diag-alias.cpp             # fix 273
+  check-diag-web.cpp               # fix 273b
+  check-thread-census.cpp          # fix 273b
+  check-diag-gpu-api.cpp           # fix 273b
   check-memexport-touch-probe.cpp  # fix 277
 )
 declare -A arguments=(
@@ -603,6 +606,9 @@ declare -A fix_of=(
   [check-thread-reclaim.cpp]=272
   [check-diag-switch.cpp]=273
   [check-diag-alias.cpp]=273
+  [check-diag-web.cpp]=273b
+  [check-thread-census.cpp]=273b
+  [check-diag-gpu-api.cpp]=273b
   [check-memexport-touch-probe.cpp]=277
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
@@ -811,6 +817,14 @@ if "$python" -I "$repo/tools/check-diag-sites.py" --tree "$tree"; then
   echo "pass check-diag-sites.py"
 else
   echo "FAIL check-diag-sites.py"
+  status=1
+fi
+# Fix 273b: tools/diag.py (the coordinator's client for /api/diag) against a local stand-in.
+echo "=== check-diag-py.py"
+if "$python" -I "$repo/tools/check-diag-py.py"; then
+  echo "pass check-diag-py.py"
+else
+  echo "FAIL check-diag-py.py"
   status=1
 fi
 # Fix 31 (Minecraft at ~1 FPS): the core's wait objects and critical sections, built
