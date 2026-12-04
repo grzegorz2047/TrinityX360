@@ -95,8 +95,12 @@ void CheckTree() {
          "GoesToLog drops debug lines once the capture's are spent");
   size_t at = 0, takes = 0;
   while ((at = log.find("!xbox360ps5::hang_watch::TakeCaptureDebugLine()", at)) != std::string::npos) {
-    const size_t append = log.find("logger_->AppendLine(", at);
-    if (append != std::string::npos && append - at < 200) ++takes;
+    // Fix 266: the logger is entered through its slot (logger_slot_.Enter()) between the two.
+    size_t append = log.find("logger_->AppendLine(", at);
+    const size_t entered = log.find("logger->AppendLine(", at);
+    if (entered != std::string::npos && (append == std::string::npos || entered < append)) append = entered;
+    const size_t limit = log.find("logger_slot_.Enter();", at) < append ? 600 : 200;
+    if (append != std::string::npos && append - at < limit) ++takes;
     ++at;
   }
   Expect(takes == 2, "both AppendLogLine take a capture line right before appending");
