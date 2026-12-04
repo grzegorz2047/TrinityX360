@@ -292,6 +292,7 @@ on:
       - 'tools/check-circle-exit.cpp'
       - 'tools/check-kinect-optional.cpp'
       - 'tools/check-kinect-tuner.cpp'
+      - 'tools/check-mem-guest-offsets.cpp'
       - 'tools/check-power-guard.cpp'
       - 'tools/check-memexport-batch.cpp'
       - 'tools/check-memexport-kick-idle.cpp'

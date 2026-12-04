@@ -458,6 +458,7 @@ also listed here.
 | 254h (`254h-smb-promote-joined`) | a game read that waits for data the app already asked the share for in advance now has that data sent first, so loading from a share over Wi-Fi stalls less when the connection slows. |
 | 255 (`255-smb-private-files`) | the network shares' file (it holds their passwords) never goes into a bug report, a logs or saves ZIP or a download from the settings page; forgetting a share in Settings > Game folders takes a second Triangle within 3 s. |
 | 256 (`256-kinect-tuner`) | issue #110: in a game the phone serves as its Kinect (a Kinect-only game, or one with "Phone as Kinect (optional Kinect)" on, such as Child of Eden), opening the Kinect Tuner (Child of Eden: RS) no longer shows the "NUI Troubleshooter: there is a problem with NUI (Kinect)" error that held the game until OK. While Camera motion is on and the game's camera is open, the call is answered as a tuner that opened and closed at once, and one notification per game start says the phone page is where the camera is adjusted. Without the phone as Kinect nothing changes. |
+| 263 (`263-mem-guest-offsets`) | about 1.8 GiB more memory for every game at every resolution: the parts of the Xbox 360 memory map the emulator never uses no longer take console memory at startup (the guest memory takes 2800 MiB instead of 4608), which leaves more room for 2x resolution. |
 
 ## Comparison with the official executable
 
