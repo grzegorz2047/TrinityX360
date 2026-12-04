@@ -1,0 +1,522 @@
+diff --git a/platform/ps5/exception_handler.cpp b/platform/ps5/exception_handler.cpp
+--- a/platform/ps5/exception_handler.cpp
++++ b/platform/ps5/exception_handler.cpp
+@@ -14,6 +14,7 @@
+ namespace xbox360ps5 { extern std::atomic<unsigned long long> fault_count; }
+ #include "xbox360ps5/crash_report.hpp"  // fix 65: FaultDepth, FaultLine, ReportFatalSignal
+ namespace xe::memory { bool DescribeHostPage(const void* address, char* out, size_t size); }  // fix 65
++namespace xe::memory { bool BackOnFault(const void* address, bool write); }  // fix 264
+ namespace xe {
+ namespace {
+ struct Entry {
+@@ -136,6 +137,9 @@ void callback(int number, siginfo_t* info, void* raw_context) {
+         std::memcpy(xmm + n * sizeof(vec128_t), &host.xmm_registers[n], sizeof(vec128_t));
+     return;
+   }
++  // Fix 264: guest memory used before a commit (the other ports map it whole) gets its memory
++  // in platform/ps5/memory_ps5.cpp, and the access is retried.
++  if (number == SIGSEGV && info && xe::memory::BackOnFault(info->si_addr, mc.mc_err & 2)) return;
+   {  // Fix 65: what no handler took, with the emulator's state of that page, before the report.
+     char detail[256];
+     xe::memory::DescribeHostPage(info ? info->si_addr : nullptr, detail, sizeof(detail));
+diff --git a/platform/ps5/memory_ps5.cpp b/platform/ps5/memory_ps5.cpp
+--- a/platform/ps5/memory_ps5.cpp
++++ b/platform/ps5/memory_ps5.cpp
+@@ -16,6 +16,7 @@
+ #include <ctime>
+ #include <map>
+ #include <mutex>
++#include <pthread.h>
+ #include <vector>
+ extern "C" {
+ int32_t sceKernelAllocateDirectMemory(int64_t, int64_t, size_t, size_t, int, int64_t*);
+@@ -26,6 +27,7 @@ int32_t sceKernelMprotect(const void*, size_t, int);
+ int32_t sceKernelReserveVirtualRange(void**, size_t, int, size_t);
+ int32_t sceKernelMunmap(void*, size_t);
+ int32_t sceKernelVirtualQuery(const void*, int, void*, size_t);
++int32_t sceKernelAvailableDirectMemorySize(int64_t, int64_t, size_t, int64_t*, size_t*);  // fix 264
+ }
+ // Counters for a performance measurement (read by the title's guide): calls to
+ // Protect, kernel protection calls they made, and the time inside those.
+@@ -51,12 +53,31 @@ constexpr uintptr_t kAnywhereStart = 0x1400000000ull, kAnywhereEnd = 0x200000000
+ // nothing: the guest mapping (memory.cc, 0x11FFFFFFF bytes) has 1808 MiB of
+ // them (0x7F000000-0x7FFFFFFF and 0x90000000-0xFFFFFFFF). Views of the same
+ // offsets still map the same pages. An AllocFixed object is one piece.
++// Fix 264: an object the emulator only reserves is "lazy": a file mapping made
++// with commit false (memory.cc's guest memory, the JIT code cache) and an
++// AllocFixed(kReserve) (the JIT indirection table), the reserve/commit contract
++// the other ports keep (Windows: SEC_RESERVE). It gets a piece only when a
++// commit reaches its offsets (AllocFixed(kCommit), or a protection that opens
++// pages, as AllocateHostRange gives 4 KiB guest pages), in whole 1 MiB units
++// (64 KiB ones would mean up to 16 times the kernel mappings), zeroed, and the
++// piece is mapped into every view of the object. Kernel pages of a view with
++// no piece yet stay reserved address space (host kUnbacked). A touch of one
++// whose recorded access allows it (a use before a commit, which the other ports
++// let through: their views are mapped whole) is backed by the fault transport
++// through BackOnFault, with a line.
+ struct Piece { int64_t start; size_t bytes; };
+-struct Object { size_t bytes; std::map<size_t, Piece> pieces; };
++struct Object {
++  size_t bytes;
++  std::map<size_t, Piece> pieces;
++  bool lazy = false;
++  std::vector<uintptr_t> views;  // Fix 264: the bases of its views.
++};
+ struct View {
+   size_t size; int handle; bool owns_object;
++  size_t offset;  // Fix 264: in its object.
++  bool lazy;      // Fix 264: its object is lazy.
+   std::vector<uint8_t> access;  // Per 4 KiB guest page.
+-  std::vector<uint8_t> host;    // Protection in effect per kernel page.
++  std::vector<uint8_t> host;    // Protection in effect per kernel page (kUnbacked: no memory).
+   // A protection asked for whole kernel pages (the emulator's write watches
+   // come this way) holds until the next one: a commit or a release of one
+   // guest page beside it must not open the kernel page again, or writes to
+@@ -64,7 +85,24 @@ struct View {
+   // video flashed green). kNoHold: the union of the guest pages applies.
+   std::vector<uint8_t> hold;
+ };
++constexpr size_t kLazyUnit = 0x100000;
++constexpr uint8_t kUnbacked = 0xFE;
+ std::mutex guard;
++// Fix 264: the thread holding `guard` (BackOnFault must not wait for it on that
++// thread). An id, not a thread_local: thread_local storage is emulated on this
++// target and may allocate on its first use, which a fault handler must not do.
++std::atomic<uintptr_t> guard_owner{0};
++uintptr_t Self() {
++  const pthread_t self = pthread_self();
++  uintptr_t id = 0;
++  std::memcpy(&id, &self, sizeof(self) < sizeof(id) ? sizeof(self) : sizeof(id));
++  return id;
++}
++struct Locked {
++  std::lock_guard<std::mutex> lock{guard};
++  Locked() { guard_owner.store(Self(), std::memory_order_relaxed); }
++  ~Locked() { guard_owner.store(0, std::memory_order_relaxed); }
++};
+ std::map<int, Object> objects;
+ std::map<uintptr_t, View> views;
+ int next_handle = 1;
+@@ -163,23 +201,39 @@ bool MapDirect(int64_t start, uintptr_t at, size_t bytes) {
+   }
+   return true;
+ }
+-// Fix 263: the file mappings' pieces held now, for the log.
+-size_t file_backed = 0;
+-void NoteBacked(size_t offset, size_t bytes, size_t object_bytes) {
++// Fix 263: the file mappings' pieces held now, for the log; fix 264: and the
++// lazy reservations' (AllocFixed(kReserve)).
++size_t file_backed = 0, reserve_backed = 0;
++void NoteBacked(size_t offset, size_t bytes, size_t object_bytes, bool file) {
+   static std::atomic<unsigned> notes{0};
+   if (notes.fetch_add(1, std::memory_order_relaxed) >= 32) return;
+   char text[192];
+-  std::snprintf(text, sizeof(text),
+-                "MEMORY backed offsets %llx-%llx of a %llx-byte file mapping (%llu MiB for file mappings)",
++  std::snprintf(text, sizeof(text), "MEMORY backed offsets %llx-%llx of a %llx-byte %s (%llu MiB for %s)",
+                 static_cast<unsigned long long>(offset), static_cast<unsigned long long>(offset + bytes),
+-                static_cast<unsigned long long>(object_bytes),
+-                static_cast<unsigned long long>(file_backed >> 20));
++                static_cast<unsigned long long>(object_bytes), file ? "file mapping" : "reservation",
++                static_cast<unsigned long long>((file ? file_backed : reserve_backed) >> 20),
++                file ? "file mappings" : "reservations");
+   xbox360ps5::StageLight(text);  // Fix 263b, as Note's lines.
+ }
++// Fix 264: a commit refused for want of direct memory. The commit fails (as a
++// commit beyond the page file does on Windows): the guest's allocation fails.
++void NoteRefused(uintptr_t address, size_t bytes) {
++  static std::atomic<unsigned> notes{0};
++  if (notes.fetch_add(1, std::memory_order_relaxed) >= 20) return;
++  int64_t at = 0;
++  size_t free_bytes = 0;
++  sceKernelAvailableDirectMemorySize(0, sceKernelGetDirectMemorySize(), kUnit, &at, &free_bytes);
++  char text[192];
++  std::snprintf(text, sizeof(text),
++                "MEMORY commit refused: no direct memory for %llx bytes at %llx (%llu MiB free); the allocation fails",
++                static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(address),
++                static_cast<unsigned long long>(free_bytes >> 20));
++  xbox360ps5::StageLight(text);
++}
+ // Gives every offset in [offset, offset + bytes) a piece. A new piece runs from
+-// the 64 KiB unit of the first offset without one to the end of the range's
+-// last unit, or to the next piece, and is zeroed through a mapping of its own.
+-bool Back(Object& object, size_t offset, size_t bytes) {
++// the `unit` of the first offset without one to the end of the range's last
++// unit, or to the next piece, and is zeroed through a mapping of its own.
++bool Back(Object& object, size_t offset, size_t bytes, size_t unit, bool file) {
+   for (size_t at = offset; at < offset + bytes;) {
+     const auto next = object.pieces.upper_bound(at);
+     if (next != object.pieces.begin()) {
+@@ -187,8 +241,9 @@ bool Back(Object& object, size_t offset, size_t bytes) {
+       const size_t held_end = held->first + held->second.bytes;
+       if (at < held_end) { at = held_end; continue; }
+     }
+-    const size_t first = at / kUnit * kUnit;
+-    size_t end = std::min(RoundUp(offset + bytes, kUnit), object.bytes);
++    size_t first = at / unit * unit;
++    if (next != object.pieces.begin()) first = std::max(first, std::prev(next)->first + std::prev(next)->second.bytes);
++    size_t end = std::min(RoundUp(offset + bytes, unit), object.bytes);
+     if (next != object.pieces.end()) end = std::min(end, next->first);
+     Piece piece{};
+     if (!AllocatePiece(end - first, piece)) return false;
+@@ -201,32 +256,14 @@ bool Back(Object& object, size_t offset, size_t bytes) {
+     std::memset(whole, 0, piece.bytes);
+     sceKernelMunmap(whole, piece.bytes);
+     object.pieces.emplace(first, piece);
+-    file_backed += piece.bytes;
+-    NoteBacked(first, piece.bytes, object.bytes);
++    (file ? file_backed : reserve_backed) += piece.bytes;
++    NoteBacked(first, piece.bytes, object.bytes, file);
+     at = end;
+   }
+   return true;
+ }
+-// Maps offsets [offset, offset + bytes) of an object at `wanted` (anywhere
+-// when zero), a piece at a time, after backing the offsets without one.
+-void* MapObject(Object& object, size_t offset, uintptr_t wanted, size_t bytes) {
+-  if (!Back(object, offset, bytes)) return nullptr;
+-  void* reserved = Reserve(wanted, bytes);
+-  if (!reserved) return nullptr;
+-  const uintptr_t base = reinterpret_cast<uintptr_t>(reserved);
+-  for (size_t at = offset; at < offset + bytes;) {
+-    const auto piece = std::prev(object.pieces.upper_bound(at));
+-    const size_t length = std::min(offset + bytes, piece->first + piece->second.bytes) - at;
+-    if (!MapDirect(piece->second.start + static_cast<int64_t>(at - piece->first), base + (at - offset),
+-                   length)) {
+-      sceKernelMunmap(reserved, bytes);
+-      return nullptr;
+-    }
+-    at += length;
+-  }
+-  return reserved;
+-}
+-// Applies the union of the guest pages' access to the kernel pages of a range.
++// Applies the union of the guest pages' access to the kernel pages of a range
++// (fix 264: those with memory; the others stay reserved address space).
+ bool Apply(uintptr_t base, View& view, size_t first_guest, size_t guest_count) {
+   const size_t first = first_guest / kPerPage, last = (first_guest + guest_count - 1) / kPerPage;
+   bool good = true;
+@@ -238,16 +275,16 @@ bool Apply(uintptr_t base, View& view, size_t first_guest, size_t guest_count) {
+       return bits;
+     };
+     const uint8_t bits = wanted(page);
+-    if (view.host[page] == bits) { ++page; continue; }
++    if (view.host[page] == bits || view.host[page] == kUnbacked) { ++page; continue; }
+     size_t end = page + 1;
+     if (xbox360ps5::gpu_diag::enabled.load(std::memory_order_relaxed)) {
+       // Already-correct pages do not split an otherwise identical target
+       // protection. Include them only when bridging to another changed page;
+       // do not expand beyond the requested range or include an unchanged tail.
+-      for (size_t scan = end; scan <= last && wanted(scan) == bits; ++scan)
++      for (size_t scan = end; scan <= last && wanted(scan) == bits && view.host[scan] != kUnbacked; ++scan)
+         if (view.host[scan] != bits) end = scan + 1;
+     } else {
+-      while (end <= last && view.host[end] != bits && wanted(end) == bits) ++end;
++      while (end <= last && view.host[end] != bits && view.host[end] != kUnbacked && wanted(end) == bits) ++end;
+     }
+     // Binary release patch group 2: the two clock_gettime calls around every
+     // mprotect were system calls of their own, as many as the protections. They
+@@ -270,10 +307,74 @@ bool Apply(uintptr_t base, View& view, size_t first_guest, size_t guest_count) {
+   }
+   return good;
+ }
+-bool SetAccess(uintptr_t address, size_t length, PageAccess access, PageAccess* previous, bool hold = false) {
++// Maps the object's pieces over offsets [lo, hi) into the kernel pages of a view
++// that have no memory yet, one kernel mapping per run inside a piece, and then
++// (when `apply`) gives them the view's protection.
++bool MapMissing(uintptr_t base, View& view, const Object& object, size_t lo, size_t hi, bool apply = true) {
++  lo = std::max(lo, view.offset);
++  hi = std::min(hi, view.offset + view.size);
++  if (lo >= hi) return true;
++  const size_t first = (lo - view.offset) / kPage, end_page = (hi - view.offset + kPage - 1) / kPage;
++  bool good = true, mapped = false;
++  for (size_t page = first; page < end_page;) {
++    const size_t at = view.offset + page * kPage;
++    const auto next = object.pieces.upper_bound(at);
++    if (view.host[page] != kUnbacked || next == object.pieces.begin()) { ++page; continue; }
++    const auto piece = std::prev(next);
++    const size_t piece_end = piece->first + piece->second.bytes;
++    if (at >= piece_end) { ++page; continue; }
++    size_t stop = page + 1;
++    while (stop < end_page && view.host[stop] == kUnbacked && view.offset + stop * kPage < piece_end) ++stop;
++    if (MapDirect(piece->second.start + static_cast<int64_t>(at - piece->first), base + page * kPage,
++                  (stop - page) * kPage)) {
++      std::fill(view.host.begin() + page, view.host.begin() + stop, static_cast<uint8_t>(kReadWrite));
++      mapped = true;
++    } else {
++      good = false;
++    }
++    page = stop;
++  }
++  if (mapped && apply) good = Apply(base, view, first * kPerPage, (end_page - first) * kPerPage) && good;
++  return good;
++}
++// Fix 264: the memory for [address, address + length) of a lazy view: the
++// offsets get pieces (zeroed), and each piece reached is mapped whole into every
++// view of the object. False when direct memory ran out (written once per
++// refusal, up to 20).
++bool Commit(std::map<uintptr_t, View>::iterator i, uintptr_t address, size_t length) {
++  View& view = i->second;
++  if (!view.lazy || !length) return true;
++  const size_t first = (address - i->first) / kPage;
++  const size_t end_page = (address - i->first + length + kPage - 1) / kPage;
++  if (std::find(view.host.begin() + first, view.host.begin() + end_page, kUnbacked) ==
++      view.host.begin() + end_page) return true;
++  const auto object = objects.find(view.handle);
++  if (object == objects.end()) return false;
++  Object& owner = object->second;
++  size_t lo = view.offset + first * kPage, hi = view.offset + end_page * kPage;
++  const bool backed = Back(owner, lo, hi - lo, kLazyUnit, !view.owns_object);
++  // Whole pieces: one kernel mapping each per view, now rather than one per later commit.
++  auto at_lo = owner.pieces.upper_bound(lo);
++  if (at_lo != owner.pieces.begin() && lo < std::prev(at_lo)->first + std::prev(at_lo)->second.bytes)
++    lo = std::prev(at_lo)->first;
++  auto at_hi = owner.pieces.upper_bound(hi - 1);
++  if (at_hi != owner.pieces.begin() && hi - 1 < std::prev(at_hi)->first + std::prev(at_hi)->second.bytes)
++    hi = std::prev(at_hi)->first + std::prev(at_hi)->second.bytes;
++  bool mapped = true;
++  for (const uintptr_t base : owner.views) {
++    const auto other = views.find(base);
++    if (other != views.end()) mapped = MapMissing(base, other->second, owner, lo, hi) && mapped;
++  }
++  if (!backed) NoteRefused(address, length);
++  return backed && mapped;
++}
++bool SetAccess(uintptr_t address, size_t length, PageAccess access, PageAccess* previous, bool hold = false,
++               bool commit = true) {
+   if (!length) return false;
+   auto i = Containing(address, length);
+   if (i == views.end()) return false;
++  // Fix 264: opening pages of a lazy view commits them.
++  if (commit && access != PageAccess::kNoAccess && !Commit(i, address, length)) return false;
+   const size_t first = (address - i->first) / kGuestPage;
+   const size_t count = (address - i->first + length + kGuestPage - 1) / kGuestPage - first;
+   if (previous) *previous = static_cast<PageAccess>(i->second.access[first]);
+@@ -285,12 +386,20 @@ bool SetAccess(uintptr_t address, size_t length, PageAccess access, PageAccess*
+               hold ? static_cast<uint8_t>(access) : kNoHold);
+   return Apply(i->first, i->second, first, count);
+ }
+-void* AddView(void* mapped, size_t bytes, int handle, bool owns, PageAccess access) {
+-  View view{bytes, handle, owns, std::vector<uint8_t>(bytes / kGuestPage, static_cast<uint8_t>(access)),
+-            std::vector<uint8_t>(bytes / kPage, kReadWrite), std::vector<uint8_t>(bytes / kPage, kNoHold)};
+-  auto i = views.emplace(reinterpret_cast<uintptr_t>(mapped), std::move(view)).first;
+-  Apply(i->first, i->second, 0, bytes / kGuestPage);
+-  return mapped;
++// A view over reserved address space at `base`, no memory mapped yet (fix 264:
++// MapMissing maps the pieces there are).
++std::map<uintptr_t, View>::iterator AddView(void* base, size_t bytes, int handle, bool owns, PageAccess access,
++                                            size_t offset, bool lazy) {
++  View view{bytes, handle, owns, offset, lazy,
++            std::vector<uint8_t>(bytes / kGuestPage, static_cast<uint8_t>(access)),
++            std::vector<uint8_t>(bytes / kPage, kUnbacked), std::vector<uint8_t>(bytes / kPage, kNoHold)};
++  return views.emplace(reinterpret_cast<uintptr_t>(base), std::move(view)).first;
++}
++void ForgetView(int handle, uintptr_t base) {
++  const auto object = objects.find(handle);
++  if (object == objects.end()) return;
++  auto& list = object->second.views;
++  list.erase(std::remove(list.begin(), list.end(), base), list.end());
+ }
+ }
+ 
+@@ -298,16 +407,19 @@ size_t page_size() { return kPage; }
+ size_t allocation_granularity() { return kPage; }
+ bool IsWritableExecutableMemorySupported() { return true; }
+ 
+-FileMappingHandle CreateFileMappingHandle(const std::filesystem::path&, size_t length, PageAccess, bool) {
+-  std::lock_guard lock(guard);
++FileMappingHandle CreateFileMappingHandle(const std::filesystem::path&, size_t length, PageAccess, bool commit) {
++  Locked lock;
+   // Fix 263: no direct memory yet; MapFileView backs (and zeroes, as a new
+-  // file's pages are) the offsets its views reach.
++  // file's pages are) the offsets its views reach. Fix 264: without `commit`,
++  // only the offsets a commit reaches.
+   if (!length) return kFileMappingHandleInvalid;
+-  objects.emplace(next_handle, Object{RoundUp(length, kUnit), {}});
++  Object object{RoundUp(length, kUnit), {}};
++  object.lazy = !commit;
++  objects.emplace(next_handle, std::move(object));
+   return next_handle++;
+ }
+ void CloseFileMappingHandle(FileMappingHandle handle, const std::filesystem::path&) {
+-  std::lock_guard lock(guard);
++  Locked lock;
+   auto i = objects.find(handle);
+   if (i == objects.end()) return;
+   for (const auto& [offset, piece] : i->second.pieces) file_backed -= piece.bytes;
+@@ -315,45 +427,78 @@ void CloseFileMappingHandle(FileMappingHandle handle, const std::filesystem::pat
+   objects.erase(i);
+ }
+ void* MapFileView(FileMappingHandle handle, void* address, size_t length, PageAccess access, size_t offset) {
+-  std::lock_guard lock(guard);
++  Locked lock;
+   const auto object = objects.find(handle);
+   const size_t bytes = RoundUp(length, kPage);
+   const uintptr_t wanted = reinterpret_cast<uintptr_t>(address);
+   if (object == objects.end() || !bytes || wanted % kPage || offset % kPage ||
+       offset > object->second.bytes || bytes > object->second.bytes - offset) return nullptr;
+-  void* mapped = MapObject(object->second, offset, wanted, bytes);
+-  return mapped ? AddView(mapped, bytes, handle, false, access) : nullptr;
++  Object& owner = object->second;
++  if (!owner.lazy && !Back(owner, offset, bytes, kUnit, true)) return nullptr;
++  void* reserved = Reserve(wanted, bytes);
++  if (!reserved) return nullptr;
++  auto i = AddView(reserved, bytes, handle, false, access, offset, owner.lazy);
++  owner.views.push_back(i->first);
++  if (!MapMissing(i->first, i->second, owner, offset, offset + bytes) && !owner.lazy) {
++    ForgetView(handle, i->first);
++    views.erase(i);
++    sceKernelMunmap(reserved, bytes);
++    return nullptr;
++  }
++  return reserved;
+ }
+ bool UnmapFileView(FileMappingHandle handle, void* address, size_t length) {
+-  std::lock_guard lock(guard);
++  Locked lock;
+   auto i = views.find(reinterpret_cast<uintptr_t>(address));
+   if (i == views.end() || i->second.handle != handle || i->second.size != RoundUp(length, kPage)) return false;
+   if (sceKernelMunmap(address, i->second.size)) return false;
++  ForgetView(handle, i->first);
+   views.erase(i);
+   return true;
+ }
+ void* AllocFixed(void* address, size_t length, AllocationType type, PageAccess access) {
+-  std::lock_guard lock(guard);
++  Locked lock;
+   const uintptr_t wanted = reinterpret_cast<uintptr_t>(address);
+   if (type == AllocationType::kCommit)
+     return address && SetAccess(wanted, length, access, nullptr) ? address : nullptr;
+   const size_t bytes = RoundUp(length, kPage);
+   if (!bytes || wanted % kPage) return nullptr;
++  // Fix 264: a reservation gets memory as commits reach it; the rest at once.
++  const bool lazy = type == AllocationType::kReserve;
+   Object object{};
+-  if (!CreateObject(bytes, object)) return nullptr;
+-  void* mapped = MapObject(object, 0, wanted, bytes);
+-  if (!mapped) {
++  if (lazy) {
++    object.bytes = RoundUp(bytes, kUnit);
++    object.lazy = true;
++  } else if (!CreateObject(bytes, object)) {
++    return nullptr;
++  }
++  void* reserved = Reserve(wanted, bytes);
++  if (!reserved) {
+     ReleaseObject(object);
+     Note("alloc-fixed", wanted, bytes, -1);
+     return nullptr;
+   }
+-  std::memset(mapped, 0, bytes);
+-  objects.emplace(next_handle, std::move(object));
+-  return AddView(mapped, bytes, next_handle++, true,
+-                 type == AllocationType::kReserve ? PageAccess::kNoAccess : access);
++  const int handle = next_handle++;
++  Object& owner = objects.emplace(handle, std::move(object)).first->second;
++  auto i = AddView(reserved, bytes, handle, true, lazy ? PageAccess::kNoAccess : access, 0, lazy);
++  owner.views.push_back(i->first);
++  if (!lazy) {
++    // Mapped read-write and zeroed, then given its protection.
++    if (!MapMissing(i->first, i->second, owner, 0, bytes, false)) {
++      views.erase(i);
++      sceKernelMunmap(reserved, bytes);
++      ReleaseObject(owner);
++      objects.erase(handle);
++      Note("alloc-fixed", wanted, bytes, -1);
++      return nullptr;
++    }
++    std::memset(reserved, 0, bytes);
++    Apply(i->first, i->second, 0, bytes / kGuestPage);
++  }
++  return reserved;
+ }
+ bool DeallocFixed(void* address, size_t length, DeallocationType type) {
+-  std::lock_guard lock(guard);
++  Locked lock;
+   const uintptr_t at = reinterpret_cast<uintptr_t>(address);
+   if (type == DeallocationType::kDecommit) {
+     if (at % kGuestPage || !length) return false;
+@@ -368,8 +513,14 @@ bool DeallocFixed(void* address, size_t length, DeallocationType type) {
+     const size_t first = (at - i->first) / kPage, last = (at - i->first + bytes - 1) / kPage;
+     const uint8_t first_hold = view.hold[first], last_hold = view.hold[last];
+     view.hold[first] = view.hold[last] = kNoHold;
+-    if (!SetAccess(at, bytes, PageAccess::kReadWrite, nullptr)) return false;
+-    std::memset(address, 0, bytes);
++    // Fix 264: opened without a commit; only kernel pages with memory hold bytes to zero.
++    if (!SetAccess(at, bytes, PageAccess::kReadWrite, nullptr, false, false)) return false;
++    for (size_t page = first; page <= last; ++page) {
++      if (view.host[page] == kUnbacked) continue;
++      const uintptr_t from = std::max(at, i->first + page * kPage);
++      const uintptr_t to = std::min(at + bytes, i->first + (page + 1) * kPage);
++      std::memset(reinterpret_cast<void*>(from), 0, to - from);
++    }
+     const bool good = SetAccess(at, bytes, PageAccess::kNoAccess, nullptr);
+     if ((at - i->first) % kPage) view.hold[first] = first_hold;
+     if ((at - i->first + bytes) % kPage) view.hold[last] = last_hold;
+@@ -383,12 +534,42 @@ bool DeallocFixed(void* address, size_t length, DeallocationType type) {
+   if (sceKernelMunmap(address, i->second.size)) return false;
+   const auto object = objects.find(i->second.handle);
+   if (object != objects.end()) {
++    if (object->second.lazy)
++      for (const auto& [offset, piece] : object->second.pieces) reserve_backed -= piece.bytes;
+     ReleaseObject(object->second);
+     objects.erase(object);
+   }
+   views.erase(i);
+   return true;
+ }
++// Fix 264: the fault transport (platform/ps5/exception_handler.cpp) asks this
++// for an access fault no handler took. A kernel page of a lazy view with no
++// memory, whose 4 KiB page's recorded access allows the access (a use before
++// a commit), gets its memory as a commit would give it, the access is retried,
++// and the first 20 are written. Not on the thread holding the memory lock: the
++// layer itself must not touch such a page, and the fault is reported.
++bool BackOnFault(const void* address, bool write) {
++  if (guard_owner.load(std::memory_order_relaxed) == Self()) return false;
++  Locked lock;
++  const uintptr_t at = reinterpret_cast<uintptr_t>(address);
++  auto i = Containing(at, 1);
++  if (i == views.end() || !i->second.lazy) return false;
++  View& view = i->second;
++  const size_t page = (at - i->first) / kPage;
++  const uint8_t access = view.access[(at - i->first) / kGuestPage];
++  if (view.host[page] != kUnbacked || !(access & (write ? 2 : 1))) return false;
++  const bool good = Commit(i, i->first + page * kPage, kPage) && view.host[page] != kUnbacked;
++  static std::atomic<unsigned> notes{0};
++  if (notes.fetch_add(1, std::memory_order_relaxed) < 20) {
++    char text[192];
++    std::snprintf(text, sizeof(text), "MEMORY %s at %llx (offset %llx), used before a commit: %s",
++                  write ? "write" : "read", static_cast<unsigned long long>(at),
++                  static_cast<unsigned long long>(view.offset + (at - i->first)),
++                  good ? "backed, retried" : "no memory, reported");
++    xbox360ps5::StageLight(text);
++  }
++  return good;
++}
+ // Fix 65: what the emulator holds for the kernel page of a faulting address, for the fault lines
+ // of platform/ps5/exception_handler.cpp. Called from the fault handler: the lock is only tried
+ // (the faulting thread may hold it), and the text is made by hand.
+@@ -412,7 +593,8 @@ bool DescribeHostPage(const void* address, char* out, size_t size) {
+   put("view 0x"); hex(i->first); put("+0x"); hex(at - i->first);
+   put(": its 4 KiB pages in this kernel page ");
+   for (size_t g = 0; g < kPerPage; ++g) hex(view.access[page * kPerPage + g]);
+-  put(" (this one "); hex(view.access[guest]); put("), kernel page "); hex(view.host[page]);
++  put(" (this one "); hex(view.access[guest]); put("), kernel page ");
++  if (view.host[page] == kUnbacked) put("without memory (no commit reached it, fix 264)"); else hex(view.host[page]);
+   put(", hold ");
+   if (view.hold[page] == kNoHold) put("none"); else hex(view.hold[page]);
+   out[used] = 0;
+@@ -420,11 +602,11 @@ bool DescribeHostPage(const void* address, char* out, size_t size) {
+ }
+ bool Protect(void* address, size_t length, PageAccess access, PageAccess* previous) {
+   ++xbox360ps5::protect_calls;
+-  std::lock_guard lock(guard);
++  Locked lock;
+   return SetAccess(reinterpret_cast<uintptr_t>(address), length, access, previous, true);
+ }
+ bool QueryProtect(void* address, size_t& length, PageAccess& access) {
+-  std::lock_guard lock(guard);
++  Locked lock;
+   const uintptr_t at = reinterpret_cast<uintptr_t>(address);
+   auto i = Containing(at, 1);
+   if (i == views.end()) return false;
