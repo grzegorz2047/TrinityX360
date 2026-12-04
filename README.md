@@ -37,7 +37,7 @@ folder. On its first start it copies your PS5X360 saves once (see
 
 The earlier releases of this fork, `v1.0.2-opt` and `v1.0.2-opt-r2`, were the official v1.0.2
 executable with binary patches. They are superseded: every patch they carried (and the ones made
-after r2) is now a source change in v1.0.3. See [tools/binary-release](https://github.com/grzegorz2047/TrinityX360/blob/v1.0.8/tools/binary-release/README.md).
+after r2) is now a source change in v1.0.3. See [tools/binary-release](https://github.com/grzegorz2047/TrinityX360/blob/v1.0.9/tools/binary-release/README.md).
 
 **Games run, but compatibility varies.** Expect crashes, visual errors and uneven performance in
 some titles. There is no promise of full-library compatibility or 60 FPS.
@@ -69,34 +69,28 @@ so the fork, PS5X360Reloaded until v1.0.5, needed a name of its own. What change
 - The repository is now `github.com/grzegorz2047/TrinityX360`; the old address,
   `github.com/grzegorz2047/PS5X360Reloaded`, redirects there.
 
-## v1.0.8
+## v1.0.9
 
-The latest release. The home screen shows **TrinityX360 v1.0.8**. It installs over v1.0.7 like an
+The latest release. The home screen shows **TrinityX360 v1.0.9**. It installs over v1.0.8 like an
 update; your settings stay in `/data/homebrew/PPSA83600`. The full notes, with what was confirmed
 on the console and what only by host tests, are in
-[docs/release-notes/v1.0.8.md](https://github.com/grzegorz2047/TrinityX360/blob/v1.0.8/docs/release-notes/v1.0.8.md);
+[docs/release-notes/v1.0.9.md](https://github.com/grzegorz2047/TrinityX360/blob/v1.0.9/docs/release-notes/v1.0.9.md);
 the notes of earlier versions are on the [releases page](https://github.com/grzegorz2047/TrinityX360/releases).
 
-- **Games:** The Sims 3 averages about 30 FPS at 2x under "Automatic"; Halo: Reach runs faster
-  in heavy fights and draws the faces in its campaign cutscenes; Tekken Tag Tournament 2 no
-  longer crashes at start and plays to a fight; Culdcept Saga no longer closes at start now and then.
-- **Kinect:** Kinect Sports: Season Two keeps its cache in memory at 1x; in about 3.5 minutes of
-  Ski on our console it held a steady 30 FPS without the freezes, with root off; games where Kinect is optional, such as Child of Eden,
-  can use the phone ("Phone as Kinect (optional Kinect)", not yet tried in such a game); the
-  phone's camera pictures are queued instead of skipped.
-- **Library and web page:** favorites and a "Requires Kinect" filter, play time and the last
-  played date, multi-disc Games on Demand games as one entry (not yet tried on the console), and
-  Circle twice closes the app;
-  from a phone or PC you can download your saves as a .zip, upload covers and game patches (patch
-  upload not yet tried on the console), and open the boot log; old logs are cleaned up.
-- **Settings and picture:** new DualSense aiming options (right stick anti-deadzone and response
-  curve, L1/R1 and L2/R2 swap, hair triggers), "Integer scaling" and "Scanlines", the resolution
-  under the FPS counter, 4K output with the newer PS5 graphics driver, and "Keep the console awake
-  while TrinityX360 is open" (on by default).
+- **Halo: Reach** runs faster in its heaviest scenes: 20 FPS in our heaviest test spot at 1x,
+  where v1.0.8's code ran at about 15, and 30 FPS in light scenes. The settings are built in for
+  this game only; nothing needs to be set. Heavy fights still run at about 14–20 FPS.
+- **Games on a network share (SMB)** ([#89](https://github.com/grzegorz2047/TrinityX360/issues/89)):
+  disc images, GOD/STFS packages and extracted games kept on a PC or a NAS (SMB 2 or 3) appear in
+  the library and start from there. Shares are added on the web settings page, in its "Network"
+  tab. A payload loader (elfldr, for example etaHEN's) must be running. Tested on our console with
+  GTA IV from a Windows 11 laptop over Wi-Fi, at about 7–11 MiB/s while driving; a Wi-Fi drop
+  pauses the game until the connection comes back. See
+  [Games on a network share (SMB)](docs/INSTALLATION.md#games-on-a-network-share-smb-v109).
 - **Still open:** rest mode with the app open can freeze the console when the app is closed
   or the PS5 restarted afterwards ([#96](https://github.com/grzegorz2047/TrinityX360/issues/96)): close the app before
-  rest mode. Before you update, read "Upgrading from v1.0.7" in the notes (old logs are deleted on
-  the first start).
+  rest mode. Before you update, read "Upgrading from v1.0.8" in the notes (delete any Halo test
+  files you were given).
 
 ## Installation
 
@@ -208,7 +202,7 @@ folder's name, so nothing needs moving there.
 **Forwarders.** Forwarder Manager tiles made for the `PS5X360` target start the official app
 (`PPSA50011`). For TrinityX360, a tile needs the target `PPSA83600`: choose the **Generic**
 target and enter `PPSA83600`, or change `"target"` in the tile's `forwarder.json`. Steps in
-[docs/FORWARDER.md](https://github.com/grzegorz2047/TrinityX360/blob/v1.0.8/docs/FORWARDER.md).
+[docs/FORWARDER.md](https://github.com/grzegorz2047/TrinityX360/blob/v1.0.9/docs/FORWARDER.md).
 
 **Kinect tracker.** The official `kinect-tracker.elf` sends its frames with the web-settings key
 from `/data/homebrew/PPSA50011`. TrinityX360 also accepts that key (read only) for tracker
@@ -218,7 +212,7 @@ fork has run once.
 
 ## Game status on the console
 
-Results on a PS5. The rows marked *v1.0.8*, *v1.0.7* or *v1.0.6* were checked on that version's test builds; most others
+Results on a PS5. The rows marked *v1.0.9*, *v1.0.8*, *v1.0.7* or *v1.0.6* were checked on that version's test builds; most others
 come from `1.0.3_candidate_N` test builds (source builds labelled that way on the home screen).
 Rows marked *binary build* were measured on the official v1.0.2 executable with this fork's
 binary patches and not again on a source build. FPS values come from the
@@ -238,7 +232,7 @@ emulator's own logs.
 | Fable III (`4D5308D6`) | about 22–24 FPS (*binary build*) | r2 preset, config and optional patches, unchanged in v1.0.3. |
 | Ninja Gaiden II (`544307D5`) | closes about 30 s after the intro videos | [#11](https://github.com/grzegorz2047/TrinityX360/issues/11) |
 | Dragon Ball Z for Kinect (`4E4D084E`) | works with the emulated Kinect camera (*v1.0.6*) | Steady 30 FPS with a test relay (`candidate_49`); still works with the updated player identification. |
-| Grand Theft Auto IV (`545407F2`) | 43–58 FPS at 2x under "Automatic" (*v1.0.6*) | The pauses that grew while driving are gone in test runs at 1x. Optional "Draw Distance +25%" and "+50%" patches. |
+| Grand Theft Auto IV (`545407F2`) | 43–58 FPS at 2x under "Automatic" (*v1.0.6*) | The pauses that grew while driving are gone in test runs at 1x. Optional "Draw Distance +25%" and "+50%" patches. In v1.0.9 the disc image also played from a network share on a Windows 11 laptop over Wi-Fi. |
 | Grand Theft Auto V (`545408A7`) | steady 30 FPS, the game's own cap, at 1x (*v1.0.6*) | Installs from "Disc 1 (Install)"; the built-in "Audio freeze fix (prologue)" patch gets it past the prologue. In v1.0.7 it no longer closes after a few minutes of driving. In v1.0.8 Disc 2 played for about 7 minutes. |
 | Dance Central 3 (`373307D9`) | plays, 45–59 FPS (*v1.0.6*) | On the first start it asks for the game's music keys (QR code); a full song after a restart. |
 | Kinect Sports (`4D5308C9`) | plays at 1x, 45–59 FPS (*v1.0.6*) | Replays recorded without stutter. |
@@ -246,7 +240,7 @@ emulator's own logs.
 | Fighters Uncaged (`5553084E`) | reaches Training, about 60 FPS (*v1.0.6*) | Gets past player identification with the signed-in profile. |
 | Zumba Fitness Core | finds the player and plays (*v1.0.7*) | Recognises the signed-in player and goes into the game ([#68](https://github.com/grzegorz2047/TrinityX360/issues/68)). |
 | Virtua Tennis 3 | no freeze during replays (*v1.0.6*) | About 25 minutes over two sessions. |
-| Halo: Reach (`4D53085B`) | about 29–30 FPS at 1x under "Automatic" (*v1.0.8*) | The campaign cutscene faces are drawn; the heaviest fights still drop to about 17–18 FPS. At 2x chosen by hand the picture can still fill with noise after a while ([#91](https://github.com/grzegorz2047/TrinityX360/issues/91); 2x not tried with v1.0.8). |
+| Halo: Reach (`4D53085B`) | 30 FPS in light scenes, 20 FPS in the heaviest test spot at 1x (*v1.0.9*) | Built-in settings for this game since v1.0.9 (about 15 FPS in that spot with v1.0.8's code); fights at about 14–20 FPS. The campaign cutscene faces are drawn (*v1.0.8*). At 2x chosen by hand the picture can still fill with noise after a while ([#91](https://github.com/grzegorz2047/TrinityX360/issues/91); 2x not tried with v1.0.9). |
 | Culdcept Saga (`424107DD`) | no more crash at start in our tests (*v1.0.8*); the on-screen keyboard opens at "Name" (*v1.0.7*) | 9 starts in a row and later ones without a crash (about 1 start in 5 crashed before); only the keyboard was checked, not the rest of the Create Cepter screen. |
 | Harry Potter for Kinect (`57520826`) | menu and the Year 1 Charms class (*v1.0.7*) | Needs "Camera motion (research)" on; spoken spells and voice commands do not work ([#76](https://github.com/grzegorz2047/TrinityX360/issues/76)). |
 | The Sims 3 | about 30 FPS at 2x under "Automatic" (*v1.0.8*) | Free play on a test build: faces and picture fine, no hangs, saving works. |
@@ -284,7 +278,7 @@ made with Forwarder Manager, with the target title id `PPSA83600` (its `PS5X360`
 the official app). Close TrinityX360 before using a tile: arguments only reach a new
 TrinityX360 process. When the forwarder launcher is already running, ShadowMountPlus may
 refuse the start (`0x80940033`, [drakmor/ShadowMountPlus#196](https://github.com/drakmor/ShadowMountPlus/issues/196)).
-Setup and workarounds: [docs/FORWARDER.md](https://github.com/grzegorz2047/TrinityX360/blob/v1.0.8/docs/FORWARDER.md).
+Setup and workarounds: [docs/FORWARDER.md](https://github.com/grzegorz2047/TrinityX360/blob/v1.0.9/docs/FORWARDER.md).
 
 ## Organize your games
 
@@ -333,7 +327,7 @@ the touchpad as Xbox BACK instead, change **Settings → Touchpad click**; the g
 ## What TrinityX360 includes
 
 - A home screen and cover library for extracted games (XEX), ISO images and GOD/STFS packages,
-  with folders and filters.
+  with folders and filters; games can also stay on a PC or NAS share (SMB, needs a payload loader).
 - **DLC and title updates**, installed from the game's sheet or automatically when you press Play;
   **games with several discs**. See [DLC, updates and discs](docs/GAME-CONTENT.md).
 - Per-game settings and community Xenia Canary patches, matched to the game's executable version.
@@ -370,17 +364,17 @@ written. The included log downloader can create a ZIP to share.
 | Branch | Contents |
 | --- | --- |
 | [`source-1.0.2-patches`](https://github.com/grzegorz2047/TrinityX360/tree/source-1.0.2-patches) | Development: the assembly and build scripts of the source rebuild, the reconstructed files and every fix (`tools/source-1.0.2/fixes`). Fixes are made on `fix/*` branches and merged here. |
-| [`release/source-1.0.8`](https://github.com/grzegorz2047/TrinityX360/tree/release/source-1.0.8) | The release commit of v1.0.8 (each version has its own `release/source-X.Y.Z`). A push builds the draft release (`release-source.yml`). |
+| [`release/source-1.0.9`](https://github.com/grzegorz2047/TrinityX360/tree/release/source-1.0.9) | The release commit of v1.0.9 (each version has its own `release/source-X.Y.Z`). A push builds the draft release (`release-source.yml`). |
 | [`main`](https://github.com/grzegorz2047/TrinityX360/tree/main) | The default branch: its landing page, the repository's older C++ (v0.5.7-fix.1, not used by the releases) and a copy of `build-source-1.0.2.yml` for the *Run workflow* button. The tools of the superseded binary releases (`tools/binary-release`) are on the source branches above. |
 
 ## Building from source
 
-The v1.0.2 sources are not one tree: [`tools/source-1.0.2/assemble.py`](https://github.com/grzegorz2047/TrinityX360/blob/v1.0.8/tools/source-1.0.2/assemble.py)
+The v1.0.2 sources are not one tree: [`tools/source-1.0.2/assemble.py`](https://github.com/grzegorz2047/TrinityX360/blob/v1.0.9/tools/source-1.0.2/assemble.py)
 downloads the author's source packages (`0.5.9-fix1`, `0.6.0`, `1.0.0`, `1.0.2`, pinned by
 SHA-256) and the Xenia Canary netplay core (`AdrianCassar/xenia-canary` `d2cf527aa`), layers them,
 adds the reconstructed headers and applies the fixes. What came from where, and what is missing,
-is in [docs/SOURCE-1.0.2.md](https://github.com/grzegorz2047/TrinityX360/blob/v1.0.8/docs/SOURCE-1.0.2.md); the fixes are listed in
-[tools/source-1.0.2/fixes](https://github.com/grzegorz2047/TrinityX360/blob/v1.0.8/tools/source-1.0.2/fixes/README.md).
+is in [docs/SOURCE-1.0.2.md](https://github.com/grzegorz2047/TrinityX360/blob/v1.0.9/docs/SOURCE-1.0.2.md); the fixes are listed in
+[tools/source-1.0.2/fixes](https://github.com/grzegorz2047/TrinityX360/blob/v1.0.9/tools/source-1.0.2/fixes/README.md).
 
 **Host checks** (no PS5 toolchain; needs Python 3 and clang 18):
 
