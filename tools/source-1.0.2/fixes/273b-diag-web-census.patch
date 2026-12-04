@@ -1,0 +1,914 @@
+diff --git a/include/xbox360ps5/diag_web.hpp b/include/xbox360ps5/diag_web.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/diag_web.hpp
+@@ -0,0 +1,187 @@
++// SPDX-License-Identifier: MIT
++// Fix 273b (tools/source-1.0.2/fixes/273b-diag-web-census.patch): /api/diag on the settings page's
++// server (platform/ps5/web_settings.cpp), so diag.txt can be read and written without FTP.
++//
++//   GET  /api/diag                      the running title, both files' text, every probe and
++//                                       switch alias with its state and source (StatusJson)
++//   POST /api/diag  scope=&text=...     writes diag.txt (scope empty) or diag-<ID>.txt (scope = 8
++//                                       hex digits) atomically (<file>.tmp, then rename); an
++//                                       empty text deletes the file (the leftovers' reset)
++//
++// POST needs a non-empty key in the X-Key header (as /api/upload and /api/shares). Bodies up to
++// kMaxBody (the 16 KiB text, URL-encoded); longer ones get 413 and nothing is written.
++// No Xenia includes: tools/check-diag-web.cpp builds it as it is.
++#pragma once
++
++#include <unistd.h>
++
++#include <algorithm>
++#include <cstdio>
++#include <ctime>
++#include <mutex>
++#include <string>
++#include <string_view>
++
++#include "xbox360ps5/diag_switch.hpp"
++
++namespace xbox360ps5::diag_web {
++
++inline constexpr size_t kMaxText = diag::kMaxFile;  // a file's text, decoded
++inline constexpr size_t kMaxBody = 3 * kMaxText;    // the request body (URL-encoded)
++
++// Printable ASCII, tab, CR and LF only, and at most kMaxText bytes.
++enum class Check { kOk, kTooLong, kBadCharacter };
++inline Check ValidText(std::string_view text) {
++  if (text.size() > kMaxText) return Check::kTooLong;
++  for (const unsigned char c : text)
++    if (!((c >= 0x20 && c < 0x7F) || c == '\t' || c == '\r' || c == '\n')) return Check::kBadCharacter;
++  return Check::kOk;
++}
++
++// "" -> diag.txt; 8 hex digits (any case) -> diag-<UPPER>.txt; anything else: false.
++inline bool ScopeFile(std::string_view scope, std::string* name) {
++  if (scope.empty()) {
++    *name = "diag.txt";
++    return true;
++  }
++  if (!diag::text::IsHex8(scope)) return false;
++  *name = "diag-" + diag::text::UpperHex8(scope) + ".txt";
++  return true;
++}
++
++inline std::string Json(std::string_view text) {
++  std::string out = "\"";
++  for (const unsigned char c : text) {
++    if (c == '"' || c == '\\') {
++      out += '\\';
++      out += char(c);
++    } else if (c == '\n') {
++      out += "\\n";
++    } else if (c == '\r') {
++      out += "\\r";
++    } else if (c == '\t') {
++      out += "\\t";
++    } else if (c < 0x20 || c >= 0x7F) {
++      char t[8];
++      std::snprintf(t, sizeof(t), "\\u%04x", unsigned(c));
++      out += t;
++    } else {
++      out += char(c);
++    }
++  }
++  return out + "\"";
++}
++
++// A file's text (at most kMaxText bytes); false when it cannot be opened.
++inline bool ReadText(const std::string& path, std::string* text) {
++  FILE* file = std::fopen(path.c_str(), "rb");
++  if (!file) return false;
++  text->clear();
++  char chunk[4096];
++  size_t got;
++  while ((got = std::fread(chunk, 1, sizeof(chunk), file)) > 0 && text->size() < kMaxText)
++    text->append(chunk, std::min(got, kMaxText - text->size()));
++  std::fclose(file);
++  return true;
++}
++
++// The POST: 200 written or deleted, 400 bad scope or characters, 413 too long, 500 not written.
++// *file gets the file's name, *what a short word for the answer and the log.
++inline int Write(const std::string& root, std::string_view scope, std::string_view text,
++                 std::string* file, std::string* what) {
++  if (!ScopeFile(scope, file)) {
++    *what = "scope";
++    return 400;
++  }
++  const Check check = ValidText(text);
++  if (check == Check::kTooLong) {
++    *what = "too long";
++    return 413;
++  }
++  if (check == Check::kBadCharacter) {
++    *what = "characters";
++    return 400;
++  }
++  const std::string path = root + "/" + *file;
++  if (text.empty()) {
++    const bool gone = ::unlink(path.c_str()) == 0;
++    *what = gone ? "deleted" : "absent";
++    return 200;
++  }
++  const std::string temporary = path + ".tmp";
++  FILE* out = std::fopen(temporary.c_str(), "wb");
++  if (!out) {
++    *what = "not written";
++    return 500;
++  }
++  const bool written = std::fwrite(text.data(), 1, text.size(), out) == text.size();
++  const bool closed = std::fclose(out) == 0;
++  if (!written || !closed || std::rename(temporary.c_str(), path.c_str()) != 0) {
++    ::unlink(temporary.c_str());
++    *what = "not written";
++    return 500;
++  }
++  *what = "written";
++  return 200;
++}
++
++// GET /api/diag. Takes the diag thread's poll mutex (never held by a hot thread); reads the two
++// files on the calling (web) thread.
++inline std::string StatusJson(int64_t now_wall = int64_t(::time(nullptr))) {
++  diag::Core& c = diag::core();
++  std::string title, root;
++  {
++    std::lock_guard<std::mutex> lock(c.mu);
++    title = c.title;
++  }
++  std::string probes, aliases;
++  uint32_t lines_per_min;
++  std::string all_off;
++  {
++    std::lock_guard<std::mutex> lock(c.poll_mu);
++    root = c.root;
++    lines_per_min = c.lines_per_min.load();
++    if (c.current.all_off_level) all_off = c.current.all_off_from;
++    for (size_t i = 0; i < size_t(diag::Id::kCount); ++i) {
++      const diag::Info& info = diag::kProbes[i];
++      const diag::ProbeSetting& p = c.current.probes[i];
++      std::string s = "{\"name\":" + Json(info.name) + ",\"fix\":" + Json(info.fix) +
++                      ",\"kind\":" + Json(diag::KindName(info.kind)) +
++                      ",\"on\":" + (diag::Enabled(diag::Id(i)) ? "true" : "false") +
++                      ",\"sample\":" + std::to_string(p.sample) +
++                      ",\"period\":" + std::to_string(p.period_s) +
++                      ",\"lines\":" + std::to_string(p.lines) + ",\"for_left\":" +
++                      (p.on && p.deadline ? std::to_string(std::max<int64_t>(p.deadline - now_wall, 0))
++                                          : std::string("null")) +
++                      ",\"expired\":" + (p.expired ? "true" : "false") +
++                      ",\"all_off\":" + (p.all_off ? "true" : "false") +
++                      ",\"words\":" + Json(p.words) + ",\"from\":" + Json(p.line ? p.from : "") +
++                      ",\"dropped\":" + std::to_string(c.budget[i].dropped.load()) +
++                      ",\"what\":" + Json(info.what) + "}";
++      probes += (probes.empty() ? "" : ",") + s;
++    }
++    for (size_t i = 0; i < diag::kAliasCount; ++i) {
++      const diag::AliasSetting& a = c.current.aliases[i];
++      std::string s = "{\"name\":" + Json(diag::kAliases[i].name) +
++                      ",\"file\":" + Json(diag::kAliases[i].file) +
++                      ",\"fix\":" + Json(diag::kAliases[i].fix) +
++                      ",\"diag\":" + (a.line ? "true" : "false") + ",\"text\":" + Json(a.text) +
++                      ",\"from\":" + Json(a.from) + "}";
++      aliases += (aliases.empty() ? "" : ",") + s;
++    }
++  }
++  std::string files;
++  auto file = [&](const std::string& name) {
++    std::string text;
++    const bool present = !root.empty() && ReadText(root + "/" + name, &text);
++    files += (files.empty() ? "" : ",") + Json(name) + ":{\"present\":" + (present ? "true" : "false") +
++             ",\"text\":" + Json(text) + "}";
++  };
++  file("diag.txt");
++  if (!title.empty()) file("diag-" + title + ".txt");
++  return "{\"title\":" + Json(title) + ",\"generation\":" + std::to_string(diag::generation.load()) +
++         ",\"lines_per_min\":" + std::to_string(lines_per_min) + ",\"all_off\":" + Json(all_off) +
++         ",\"files\":{" + files + "},\"probes\":[" + probes + "],\"aliases\":[" + aliases + "]}";
++}
++
++}  // namespace xbox360ps5::diag_web
+diff --git a/include/xbox360ps5/thread_census.hpp b/include/xbox360ps5/thread_census.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/thread_census.hpp
+@@ -0,0 +1,252 @@
++// SPDX-License-Identifier: MIT
++// Fix 273b (tools/source-1.0.2/fixes/273b-diag-web-census.patch): the thread census.
++//
++// Always on: relaxed counters of guest threads (made, ended, alive, peak, creates that failed)
++// and of the core's host threads (started, left by themselves, cancelled, creates that failed;
++// joined and detached come from fix 272's thread_reclaim). A guest thread create that fails
++// gives a census line at once, whether or not the probe is on (budgeted by fix 273's Line).
++//
++// With `thread-census on` in diag.txt: a table of entry points (start address, creator's start
++// address, made and ended in the window, lifetimes), one line per window from the diag thread.
++// The table takes a mutex per guest thread create or end, only while the probe is on.
++//
++// No Xenia includes: tools/check-thread-census.cpp builds it as it is.
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <mutex>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include "xbox360ps5/diag_switch.hpp"
++#if __has_include("xbox360ps5/thread_reclaim.hpp")
++#include "xbox360ps5/thread_reclaim.hpp"  // fix 272: joined and detached host threads
++#define XBOX360PS5_CENSUS_RECLAIM 1
++#endif
++
++namespace xbox360ps5::thread_census {
++
++struct Counters {
++  std::atomic<uint64_t> guest_made{0}, guest_ended{0}, guest_failed{0}, guest_peak{0};
++  std::atomic<int64_t> guest_alive{0};
++  std::atomic<uint64_t> host_started{0}, host_failed{0}, host_left{0}, host_cancelled{0};
++};
++inline Counters counters;
++
++// The core's host threads (xenia/base/threading_posix.cc): pthread_create succeeded or failed;
++// the thread left by itself (its routine returned, or pthread_exit on the thread); another thread
++// cancelled it (Terminate from outside).
++inline void HostStarted() { counters.host_started.fetch_add(1, std::memory_order_relaxed); }
++inline void HostFailed() { counters.host_failed.fetch_add(1, std::memory_order_relaxed); }
++inline void HostLeft() { counters.host_left.fetch_add(1, std::memory_order_relaxed); }
++inline void HostCancelled() { counters.host_cancelled.fetch_add(1, std::memory_order_relaxed); }
++
++inline constexpr size_t kEntries = 64;   // entry points in the table; the rest are "other"
++inline constexpr size_t kLive = 8192;    // threads whose start time is kept
++inline constexpr size_t kListed = 8;     // entry points on a line
++
++struct EntryStats {
++  uint32_t entry = 0, creator = 0;
++  uint64_t made = 0, ended = 0, life_ns = 0, life_max_ns = 0;
++};
++struct Live {
++  uint32_t entry = 0, creator = 0;
++  uint64_t start_ns = 0;
++};
++struct Table {
++  std::mutex mu;
++  uint32_t on_gen = 0;  // the probe's on value the table was started for
++  std::vector<EntryStats> entries;
++  EntryStats other;
++  size_t other_entries = 0;
++  std::unordered_map<const void*, Live> live;
++  std::array<uint64_t, 5> lifetimes{};  // <10 ms, <100 ms, <1 s, <10 s, longer
++  uint64_t made = 0, ended = 0, untracked = 0;
++};
++inline Table& table() {
++  static Table* t = new Table();  // never destroyed: guest threads may end during exit
++  return *t;
++}
++
++namespace detail {
++inline void ResetWindow(Table& t) {
++  t.entries.clear();
++  t.other = EntryStats();
++  t.other_entries = 0;
++  t.lifetimes = {};
++  t.made = t.ended = t.untracked = 0;
++}
++// Locked. The table is started again when the probe was switched on again since.
++inline bool Current(Table& t, uint32_t on) {
++  if (t.on_gen == on) return true;
++  t.on_gen = on;
++  t.live.clear();
++  ResetWindow(t);
++  return false;
++}
++inline EntryStats& Find(Table& t, uint32_t entry, uint32_t creator) {
++  for (EntryStats& e : t.entries)
++    if (e.entry == entry && e.creator == creator) return e;
++  if (t.entries.size() < kEntries) {
++    t.entries.push_back(EntryStats());
++    t.entries.back().entry = entry;
++    t.entries.back().creator = creator;
++    return t.entries.back();
++  }
++  ++t.other_entries;
++  return t.other;
++}
++inline size_t Bucket(uint64_t ns) {
++  if (ns < 10000000ull) return 0;
++  if (ns < 100000000ull) return 1;
++  if (ns < 1000000000ull) return 2;
++  if (ns < 10000000000ull) return 3;
++  return 4;
++}
++inline std::string Ms(uint64_t ns) {
++  char t[32];
++  std::snprintf(t, sizeof(t), ns < 10000000ull ? "%.2f ms" : "%.0f ms", double(ns) / 1e6);
++  return t;
++}
++}  // namespace detail
++
++// A guest thread was made (`key` its object, `entry` its start address, `creator` the start
++// address of the thread that made it, 0 for a host thread). Off: two relaxed adds and a load.
++inline void GuestMade(const void* key, uint32_t entry, uint32_t creator, uint64_t now_ns) {
++  counters.guest_made.fetch_add(1, std::memory_order_relaxed);
++  const int64_t alive = counters.guest_alive.fetch_add(1, std::memory_order_relaxed) + 1;
++  uint64_t peak = counters.guest_peak.load(std::memory_order_relaxed);
++  while (alive > 0 && uint64_t(alive) > peak &&
++         !counters.guest_peak.compare_exchange_weak(peak, uint64_t(alive), std::memory_order_relaxed)) {
++  }
++  const uint32_t on = diag::state[size_t(diag::Id::kThreadCensus)].on.load(std::memory_order_relaxed);
++  if (!on) return;
++  Table& t = table();
++  std::lock_guard<std::mutex> lock(t.mu);
++  detail::Current(t, on);
++  ++t.made;
++  ++detail::Find(t, entry, creator).made;
++  if (t.live.size() < kLive || t.live.count(key)) t.live[key] = Live{entry, creator, now_ns};
++  else ++t.untracked;
++}
++
++// A guest thread ended (exit or terminate).
++inline void GuestEnded(const void* key, uint64_t now_ns) {
++  counters.guest_ended.fetch_add(1, std::memory_order_relaxed);
++  counters.guest_alive.fetch_sub(1, std::memory_order_relaxed);
++  const uint32_t on = diag::state[size_t(diag::Id::kThreadCensus)].on.load(std::memory_order_relaxed);
++  if (!on) return;
++  Table& t = table();
++  std::lock_guard<std::mutex> lock(t.mu);
++  if (!detail::Current(t, on)) return;
++  ++t.ended;
++  auto it = t.live.find(key);
++  if (it == t.live.end()) return;  // made before the probe was on
++  const uint64_t life = now_ns >= it->second.start_ns ? now_ns - it->second.start_ns : 0;
++  EntryStats& e = detail::Find(t, it->second.entry, it->second.creator);
++  ++e.ended;
++  e.life_ns += life;
++  e.life_max_ns = std::max(e.life_max_ns, life);
++  ++t.lifetimes[detail::Bucket(life)];
++  t.live.erase(it);
++}
++
++// The totals since the start, for every census line.
++inline std::string Totals() {
++  const auto load = [](const std::atomic<uint64_t>& a) {
++    return std::to_string(a.load(std::memory_order_relaxed));
++  };
++  std::string out = "guest made " + load(counters.guest_made) + ", ended " +
++                    load(counters.guest_ended) + ", alive " +
++                    std::to_string(counters.guest_alive.load(std::memory_order_relaxed)) +
++                    " (peak " + load(counters.guest_peak) + "), create failed " +
++                    load(counters.guest_failed) + "; host threads started " +
++                    load(counters.host_started) + ", left " + load(counters.host_left) +
++                    ", cancelled " + load(counters.host_cancelled) + ", create failed " +
++                    load(counters.host_failed);
++#ifdef XBOX360PS5_CENSUS_RECLAIM
++  const uint64_t joined = thread_reclaim::joined_count.load(std::memory_order_relaxed);
++  const uint64_t detached = thread_reclaim::detached_count.load(std::memory_order_relaxed);
++  const uint64_t started = counters.host_started.load(std::memory_order_relaxed);
++  out += ", joined " + std::to_string(joined) + ", detached " + std::to_string(detached) +
++         ", neither yet " + std::to_string(started > joined + detached ? started - joined - detached : 0);
++#endif
++  return out;
++}
++
++// The window's line (the diag thread, while the probe is on); the window's table starts again.
++inline std::string WindowLine(double window_s) {
++  Table& t = table();
++  std::vector<EntryStats> entries;
++  EntryStats other;
++  size_t other_entries;
++  std::array<uint64_t, 5> lifetimes;
++  uint64_t made, ended, untracked;
++  size_t live;
++  {
++    std::lock_guard<std::mutex> lock(t.mu);
++    entries = t.entries;
++    other = t.other;
++    other_entries = t.other_entries;
++    lifetimes = t.lifetimes;
++    made = t.made;
++    ended = t.ended;
++    untracked = t.untracked;
++    live = t.live.size();
++    detail::ResetWindow(t);
++  }
++  char head[96];
++  std::snprintf(head, sizeof(head), "Diag thread-census over %.1f s: ", window_s);
++  std::string out = std::string(head) + "made " + std::to_string(made) + ", ended " +
++                    std::to_string(ended) + " in the window; " + Totals();
++  std::sort(entries.begin(), entries.end(), [](const EntryStats& a, const EntryStats& b) {
++    return a.made != b.made ? a.made > b.made : a.ended > b.ended;
++  });
++  std::string list;
++  size_t shown = 0;
++  for (const EntryStats& e : entries) {
++    if (!e.made && !e.ended) continue;
++    if (shown == kListed) break;
++    ++shown;
++    char text[160];
++    std::snprintf(text, sizeof(text), "%08X x%llu by %08X (%llu ended", e.entry,
++                  (unsigned long long)e.made, e.creator, (unsigned long long)e.ended);
++    list += (list.empty() ? "" : ", ") + std::string(text);
++    if (e.ended) list += ", avg " + detail::Ms(e.life_ns / e.ended) + ", max " + detail::Ms(e.life_max_ns);
++    list += ")";
++  }
++  const size_t rest = entries.size() > shown ? entries.size() - shown : 0;
++  if (rest) list += " (+" + std::to_string(rest) + " more)";
++  if (other_entries) {
++    list += (list.empty() ? "" : ", ") + std::string("other entries x") + std::to_string(other.made) +
++            " (" + std::to_string(other.ended) + " ended)";
++  }
++  out += "; entries: " + (list.empty() ? std::string("none") : list);
++  out += "; lifetimes <10 ms " + std::to_string(lifetimes[0]) + ", <100 ms " +
++         std::to_string(lifetimes[1]) + ", <1 s " + std::to_string(lifetimes[2]) + ", <10 s " +
++         std::to_string(lifetimes[3]) + ", longer " + std::to_string(lifetimes[4]);
++  out += "; tracked alive " + std::to_string(live);
++  if (untracked) out += ", untracked " + std::to_string(untracked);
++  return out;
++}
++
++// diag::SetReporter(Id::kThreadCensus, &Report) in main.
++inline void Report(double window_s, uint32_t gen) {
++  diag::Line(diag::Id::kThreadCensus, WindowLine(window_s), int64_t(gen));
++}
++
++// A guest thread create that failed (ExCreateThread): one line at once, probe on or off.
++inline void CreateFailed(uint32_t status) {
++  counters.guest_failed.fetch_add(1, std::memory_order_relaxed);
++  char head[96];
++  std::snprintf(head, sizeof(head), "Diag thread-census: a guest thread create failed (status %08X); ",
++                status);
++  diag::Line(diag::Id::kThreadCensus, std::string(head) + Totals());
++}
++
++}  // namespace xbox360ps5::thread_census
+diff --git a/include/xbox360ps5/diag_switch.hpp b/include/xbox360ps5/diag_switch.hpp
+--- a/include/xbox360ps5/diag_switch.hpp
++++ b/include/xbox360ps5/diag_switch.hpp
+@@ -58,7 +58,10 @@ enum class Kind : uint8_t {
+ 
+ // The probes. Each part of fix 273 (and later fixes, such as 277) adds its own.
+ enum class Id : uint16_t {
+-  kTouch,  // fix 277: accesses to pending exported bytes before the close (hooks in 277)
++  kTouch,         // fix 277: accesses to pending exported bytes before the close (hooks in 277)
++  kGpuApi,        // fix 273b: gpu_diag's measurement sites without memory_boost (gpu_diag::Timed)
++  kThreadCensus,  // fix 273b: guest threads made, ended, alive; entry points; lifetimes
++  kMeasure,       // fix 273b: `measure snap N` takes one thread measurement (MEASURE)
+   kCount
+ };
+ 
+@@ -69,12 +72,20 @@ struct Info {
+   uint16_t period_s;   // the summary window (5-600)
+   uint16_t lines;      // lines per window (1-64)
+   uint32_t for_s;      // default auto-off after the file's mtime (0 = none)
+-  const char* keys;    // the probe's own words, blank separated; nullptr = any word passes
++  const char* keys;    // the probe's own words, blank separated; nullptr = any word passes;
++                       // the k-th key word, when given, sets bit k of Word() (at most 32)
+   const char* what;    // one line for the effective table and /api/diag
+ };
+ inline constexpr Info kProbes[size_t(Id::kCount)] = {
+     {"touch", "277", Kind::kIntrusive, 30, 8, 600, nullptr,
+      "accesses to pending exported bytes before the close (fix 277)"},
++    {"gpu-api", "273b", Kind::kMeasure, 30, 12, 0, "stages",
++     "the Performance gpu-api and stage lines, timed protections, request-cache and ramp lines "
++     "without memory_boost (never its behaviour); 'stages' adds the cpu-* stages"},
++    {"thread-census", "273b", Kind::kMeasure, 30, 6, 0, "",
++     "guest threads made, ended, alive; top entry points with creator and lifetime; host threads"},
++    {"measure", "273b", Kind::kIntrusive, 30, 4, 600, "",
++     "'snap N' takes one thread measurement as the guide's does (the picture stands still ~13 s)"},
+ };
+ 
+ // The old switch files that are re-read while a game runs. A diag line for one of these names
+@@ -123,6 +134,7 @@ struct alignas(64) State {
+   std::atomic<uint32_t> sample{1};
+   std::atomic<uint32_t> snap{0};       // bumped once per new snap value
+   std::atomic<uint32_t> words_gen{0};  // bumped when the probe's own words change
++  std::atomic<uint32_t> word_bits{0};  // bit k: the k-th word of Info::keys is given (Word())
+   std::atomic<uint32_t> period_s{30};
+   std::atomic<uint32_t> lines{8};
+ };
+@@ -138,13 +150,19 @@ inline bool OneIn(Id id, uint32_t& counter) {
+   counter = 0;
+   return true;
+ }
+-// A one-shot trigger: true once for each new snap value (`seen` belongs to the caller, starts 0).
++// A key word of the probe's own (bit k = the k-th word of Info::keys): one relaxed load.
++inline bool Word(Id id, unsigned bit) {
++  return ((state[size_t(id)].word_bits.load(std::memory_order_relaxed) >> bit) & 1u) != 0;
++}
++// A one-shot trigger: true once for each new snap value (`seen` belongs to the caller; start it
++// at SnapValue() so a snap from before the caller existed does not fire).
+ inline bool Snapped(Id id, uint32_t& seen) {
+   const uint32_t v = state[size_t(id)].snap.load(std::memory_order_relaxed);
+   if (v == seen) return false;
+   seen = v;
+   return true;
+ }
++inline uint32_t SnapValue(Id id) { return state[size_t(id)].snap.load(std::memory_order_relaxed); }
+ 
+ // ---------------------------------------------------------------------------------------------
+ // Small text helpers (pure).
+@@ -857,6 +875,27 @@ inline std::string Describe(const ProbeSetting& p, const Info& info) {
+   return out;
+ }
+ 
++// Bit k: the k-th word of info.keys is among `words` (blank separated).
++inline uint32_t WordBits(const Info& info, std::string_view words) {
++  if (!info.keys) return 0;
++  uint32_t bits = 0;
++  std::string_view keys(info.keys);
++  unsigned k = 0;
++  for (size_t s = 0; s < keys.size() && k < 32; ++k) {
++    size_t t = keys.find(' ', s);
++    if (t == std::string_view::npos) t = keys.size();
++    const std::string_view key = keys.substr(s, t - s);
++    for (size_t a = 0; a < words.size();) {
++      size_t b = words.find(' ', a);
++      if (b == std::string_view::npos) b = words.size();
++      if (words.substr(a, b - a) == key) bits |= 1u << k;
++      a = b + 1;
++    }
++    s = t + 1;
++  }
++  return bits;
++}
++
+ inline void PublishSnapshot(Core& c) {
+   auto s = std::make_shared<Snapshot>();
+   uint32_t mask = 0;
+@@ -970,6 +1009,7 @@ inline void Apply(Core& c, const Clock& clock, const std::string& title, bool fo
+     s.period_s.store(p.period_s);
+     s.lines.store(p.lines);
+     if (p.words != was.words) s.words_gen.store(++c.words_gen[i]);
++    s.word_bits.store(WordBits(info, p.words));
+     if (p.snap_fresh) {
+       s.snap.store(s.snap.load() + 1);
+       Emit("Diag: " + std::string(info.name) + " snap at +" + at_text + " s (" + p.from + ")");
+@@ -1159,6 +1199,16 @@ inline void SetTitle(const std::string& title_id) {
+   c.wake_cv.notify_all();
+ }
+ 
++// The diag thread looks at the files at once (fix 273b: after /api/diag wrote one).
++inline void Wake() {
++  Core& c = core();
++  {
++    std::lock_guard<std::mutex> lock(c.wake_mu);
++    c.wake = true;
++  }
++  c.wake_cv.notify_all();
++}
++
+ // Starts the diag thread (detached; it never ends before the process does, except after Stop).
+ inline void Start() {
+   Core& c = core();
+@@ -1186,6 +1236,7 @@ inline void Reset() {
+     s.sample.store(1);
+     s.snap.store(0);
+     s.words_gen.store(0);
++    s.word_bits.store(0);
+   }
+   alias_mask.store(0);
+   generation.store(0);
+diff --git a/include/xbox360ps5/gpu_diagnostics.hpp b/include/xbox360ps5/gpu_diagnostics.hpp
+--- a/include/xbox360ps5/gpu_diagnostics.hpp
++++ b/include/xbox360ps5/gpu_diagnostics.hpp
+@@ -6,12 +6,24 @@
+ #include <cstdint>
+ #include <utility>
+ #include "xbox360ps5/hang_watch.hpp"  // fix 47: which thread is in which Vulkan call
++#include "xbox360ps5/diag_switch.hpp"  // fix 273b: gpu-api in diag.txt
+ 
+ namespace xbox360ps5::gpu_diag {
+ enum class Kind : unsigned { pipeline, submit, present, fence, idle, cpu_draw, cpu_copy, cpu_upload, cpu_completion, count };
+ inline constexpr const char* names[] = {"pipeline", "submit", "present", "fence", "idle", "cpu-draw-sampled-1of1024", "cpu-copy", "cpu-upload-sampled-1of1024", "cpu-completion"};
+ inline std::atomic<bool> enabled{false};
+ inline std::atomic<bool> stages_enabled{false};
++// Fix 273b: the measurement sites (clock reads, counters, their lines) run when memory_boost set
++// `enabled` or when `gpu-api on` is in diag.txt; the behaviour behind `enabled` (unwatched pages,
++// pinning, the request cache, protections skipped) never follows gpu-api. `gpu-api on stages`
++// also turns on the cpu-* stages, without setting stages_enabled.
++inline bool Timed() {
++  return enabled.load(std::memory_order_relaxed) || diag::Enabled(diag::Id::kGpuApi);
++}
++inline bool Stages() {
++  return stages_enabled.load(std::memory_order_relaxed) ||
++         (diag::Enabled(diag::Id::kGpuApi) && diag::Word(diag::Id::kGpuApi, 0));
++}
+ // How far around a guest write the GPU's copy of memory is invalidated on
+ // speculation, in bytes (a power of two; 0 keeps the core's own 256 KiB
+ // block). Read on every write fault, so it can be changed while a game runs
+@@ -76,7 +88,7 @@ inline std::array<Counter, static_cast<unsigned>(Kind::count)> counters;
+ // Disabled mode does not read the clock or update counters.
+ class Scope {
+  public:
+-  explicit Scope(Kind kind) : kind_(kind), active_(enabled.load(std::memory_order_relaxed) && stages_enabled.load(std::memory_order_relaxed)) {
++  explicit Scope(Kind kind) : kind_(kind), active_(Timed() && Stages()) {  // fix 273b
+     // These paths may run over 100,000 times per second. Clock reads and
+     // atomic accounting on every invocation would distort the workload.
+     if (active_ && (kind == Kind::cpu_draw || kind == Kind::cpu_upload)) {
+@@ -104,7 +116,7 @@ auto Call(Kind kind, Fn fn, Args&&... args) {
+   // Fix 47: always (two relaxed stores and a clock read around a Vulkan call), so a call
+   // that never returns is seen by the hang watch.
+   hang_watch::InCall in_call(names[static_cast<unsigned>(kind)]);
+-  if (!enabled.load(std::memory_order_relaxed)) return fn(std::forward<Args>(args)...);
++  if (!Timed()) return fn(std::forward<Args>(args)...);  // fix 273b
+   const auto started = std::chrono::steady_clock::now();
+   const auto result = fn(std::forward<Args>(args)...);
+   const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+diff --git a/platform/ps5/memory_ps5.cpp b/platform/ps5/memory_ps5.cpp
+--- a/platform/ps5/memory_ps5.cpp
++++ b/platform/ps5/memory_ps5.cpp
+@@ -250,7 +250,7 @@ bool Apply(uintptr_t base, View& view, size_t first_guest, size_t guest_count) {
+     // mprotect were system calls of their own, as many as the protections. They
+     // are made only while GPU diagnostics are on; otherwise the reports' "ms/s"
+     // figures for protections stay 0 (the call and page counts still count).
+-    const bool timed = xbox360ps5::gpu_diag::enabled.load(std::memory_order_relaxed);
++    const bool timed = xbox360ps5::gpu_diag::Timed();  // fix 273b: or gpu-api in diag.txt
+     timespec before{}, after{};
+     if (timed) clock_gettime(CLOCK_MONOTONIC, &before);
+     const int32_t result = sceKernelMprotect(reinterpret_cast<void*>(base + page * kPage),
+diff --git a/platform/ps5/web_settings.cpp b/platform/ps5/web_settings.cpp
+--- a/platform/ps5/web_settings.cpp
++++ b/platform/ps5/web_settings.cpp
+@@ -43,6 +43,7 @@
+ #include <unistd.h>
+ #include <map>  // fix 253
+ #include "xbox360ps5/net_share_web.hpp"  // fix 253: network shares (issue #89)
++#include "xbox360ps5/diag_web.hpp"  // fix 273b: /api/diag
+ namespace xbox360ps5 {
+ namespace {
+ namespace fs = std::filesystem;
+@@ -593,7 +594,15 @@ void Answer(int client) {
+     request.append(buffer, size_t(got));
+   }
+   if (head_end == std::string::npos) return;
+-  const size_t wanted_body = std::min<size_t>(size_t(std::atoi(Header(request, "Content-Length").c_str())), 4096);
++  // Fix 273b: POST /api/diag carries up to 16 KiB of text, URL-encoded; a longer body is refused
++  // before it is read (nothing is written). Every other route keeps 4096 bytes.
++  const bool diag_post = !request.compare(0, 15, "POST /api/diag ") || !request.compare(0, 15, "POST /api/diag?");
++  const long long declared_body = std::atoll(Header(request, "Content-Length").c_str());
++  if (diag_post && declared_body > (long long)diag_web::kMaxBody) {
++    Send(client, "413 Payload Too Large", "application/json", "{\"error\":\"too long\"}");
++    return;
++  }
++  const size_t wanted_body = std::min<size_t>(size_t(std::max(declared_body, 0LL)), diag_post ? diag_web::kMaxBody : 4096);
+   while (request.size() < head_end + 4 + wanted_body) {
+     const ssize_t got = recv(client, buffer, sizeof(buffer), 0);
+     if (got <= 0) return;
+@@ -732,6 +741,25 @@ void Answer(int client) {
+     else
+       Send(client, "400 Bad Request", "application/json",
+            "{\"error\":" + JsonText(net_share_web::Translate(reason)) + "}");
++  } else if (target == "/api/diag" && method == "GET") {
++    // Fix 273b: what diag.txt and diag-<ID>.txt say, and what is on.
++    Send(client, "200 OK", "application/json; charset=utf-8", diag_web::StatusJson());
++  } else if (target == "/api/diag" && method == "POST") {
++    // Fix 273b: only with the key in the X-Key header, never in the empty-key window.
++    if (key.empty() || Header(request, "X-Key").empty()) {
++      Send(client, "403 Forbidden", "application/json", "{\"error\":\"key\"}");
++      return;
++    }
++    std::string file, what;
++    const int code = diag_web::Write(XBOX360PS5_DATA_ROOT, Unescaped(Parameter(body, "scope")),
++                                     Unescaped(Parameter(body, "text")), &file, &what);
++    if (code == 200) {
++      diag::Emit("Diag: " + file + " " + what + " over the web page");
++      diag::Wake();
++    }
++    Send(client, code == 200 ? "200 OK" : code == 413 ? "413 Payload Too Large" : code == 400 ? "400 Bad Request" : "500 Internal Server Error",
++         "application/json", "{\"ok\":" + std::string(code == 200 ? "true" : "false") + ",\"file\":" +
++             JsonText(file) + ",\"result\":" + JsonText(what) + "}");
+   } else if (target == "/api/state" && method == "GET") {
+     std::string copy;
+     { std::lock_guard<std::mutex> lock(mutex); copy = state; }
+diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
+--- a/src/canary_game_main.cpp
++++ b/src/canary_game_main.cpp
+@@ -3251,6 +3251,8 @@ int main(int argc, char** argv) {
+   // measure-only probes and the old switch files per game while it runs; read here once, then by
+   // the "diag" thread (a stat a second). The lines go to the log through XELOGW; never FlushLog.
+   xbox360ps5::diag::SetSink([](const char* line) { XELOGW("{}", line); });
++  xbox360ps5::diag::SetReporter(xbox360ps5::diag::Id::kThreadCensus,
++                                &xbox360ps5::thread_census::Report);  // fix 273b
+   xbox360ps5::diag::Load(XBOX360PS5_DATA_ROOT, settings_title);
+   xbox360ps5::diag::Start();
+   // The settings page for a phone on the same network. Its key is shown on
+@@ -4438,9 +4440,9 @@ int main(int argc, char** argv) {
+       }
+       if (launched) {
+         // The game's frame rate: shown when asked for, and in the log every 30 seconds.
+-        if (xbox360ps5::gpu_diag::enabled) {
++        if (xbox360ps5::gpu_diag::Timed()) {  // fix 273b: or gpu-api in diag.txt
+           for (unsigned i = 0; i < unsigned(xbox360ps5::gpu_diag::Kind::count); ++i) {
+-            if (i >= unsigned(xbox360ps5::gpu_diag::Kind::cpu_draw) && !xbox360ps5::gpu_diag::stages_enabled) continue;
++            if (i >= unsigned(xbox360ps5::gpu_diag::Kind::cpu_draw) && !xbox360ps5::gpu_diag::Stages()) continue;
+                   const auto timing = xbox360ps5::gpu_diag::counters[i].Take();
+             XELOGW("Performance startup gpu-api {}: calls {} total {:.3f} ms worst {:.3f} ms errors {}", xbox360ps5::gpu_diag::names[i], timing.calls, double(timing.nanoseconds)/1e6, double(timing.worst)/1e6, timing.errors);
+           }
+@@ -4491,6 +4493,9 @@ int main(int argc, char** argv) {
+         auto guide_repeat = std::chrono::steady_clock::now();
+         auto back_until = std::chrono::steady_clock::time_point::min();
+         auto measure_at = std::chrono::steady_clock::time_point::max();
++        // Fix 273b: `measure snap N` in diag.txt takes one measurement (a snap from before this
++        // game does not count).
++        uint32_t measure_snap_seen = xbox360ps5::diag::SnapValue(xbox360ps5::diag::Id::kMeasure);
+         bool auto_measured = false;
+         int slow_summaries = 0;
+         // The watch for a game that stops showing frames.
+@@ -4896,6 +4901,11 @@ int main(int argc, char** argv) {
+           xbox360ps5::hang_watch::ui_loop.Mark(xbox360ps5::hang_watch::kUiPaint);
+           context.Tick(); window.Paint();
+           xbox360ps5::hang_watch::ui_loop.Mark(xbox360ps5::hang_watch::kUiSample);
++          // Fix 273b: one relaxed load a frame.
++          if (xbox360ps5::diag::Snapped(xbox360ps5::diag::Id::kMeasure, measure_snap_seen)) {
++            XELOGW("Performance measure: asked for by measure snap in diag.txt (fix 273b)");
++            measure_at = std::chrono::steady_clock::now();
++          }
+           // A measurement asked for in the guide starts once the game is back in play.
+           if (std::chrono::steady_clock::now() >= measure_at) {
+             measure_at = std::chrono::steady_clock::time_point::max();
+@@ -5021,9 +5031,9 @@ int main(int argc, char** argv) {
+                 30;
+ #endif
+             if (++samples == summary_samples) {
+-              if (xbox360ps5::gpu_diag::enabled) {
++              if (xbox360ps5::gpu_diag::Timed()) {  // fix 273b: or gpu-api in diag.txt
+                 for (unsigned i = 0; i < unsigned(xbox360ps5::gpu_diag::Kind::count); ++i) {
+-                  if (i >= unsigned(xbox360ps5::gpu_diag::Kind::cpu_draw) && !xbox360ps5::gpu_diag::stages_enabled) continue;
++                  if (i >= unsigned(xbox360ps5::gpu_diag::Kind::cpu_draw) && !xbox360ps5::gpu_diag::Stages()) continue;
+                   const auto timing = xbox360ps5::gpu_diag::counters[i].Take();
+                   XELOGW("Performance stage {}: calls {} total {:.3f} ms worst {:.3f} ms errors {}; inclusive wall time, stages overlap; not GPU utilization", xbox360ps5::gpu_diag::names[i], timing.calls, double(timing.nanoseconds)/1e6, double(timing.worst)/1e6, timing.errors);
+                 }
+diff --git a/.deps/xenia-canary/src/xenia/base/threading_posix.cc b/.deps/xenia-canary/src/xenia/base/threading_posix.cc
+--- a/.deps/xenia-canary/src/xenia/base/threading_posix.cc
++++ b/.deps/xenia-canary/src/xenia/base/threading_posix.cc
+@@ -15,6 +15,7 @@
+ #include "xenia/base/threading_timer_queue.h"
+ #include "xenia/base/wait_stats.h"
+ #include "xbox360ps5/thread_reclaim.hpp"  // fix 272: unjoined threads detached
++#include "xbox360ps5/thread_census.hpp"  // fix 273b: host threads started and left
+ 
+ #include <pthread.h>
+ #include <sched.h>
+@@ -444,10 +445,12 @@ class PosixCondition<Thread> final : public PosixConditionBase {
+     }
+     if (pthread_create(&thread_, &attr, ThreadStartRoutine, start_data) != 0) {
+       pthread_attr_destroy(&attr);
++      xbox360ps5::thread_census::HostFailed();  // fix 273b
+       return false;
+     }
+     pthread_attr_destroy(&attr);
+     xbox360ps5::thread_reclaim::Started(reclaim_);  // fix 272
++    xbox360ps5::thread_census::HostStarted();  // fix 273b
+     return true;
+   }
+ 
+@@ -779,6 +782,7 @@ class PosixCondition<Thread> final : public PosixConditionBase {
+           // power instead.
+           XELOGW("PosixThread::Terminate: thread was already finished");
+           lock.unlock();
++          xbox360ps5::thread_census::HostLeft();  // fix 273b
+           if (cleanup) cleanup();
+           pthread_exit(reinterpret_cast<void*>(exit_code));
+         }
+@@ -798,6 +802,7 @@ class PosixCondition<Thread> final : public PosixConditionBase {
+       NotifyAnyLegacy();  // Xbox360PS5: wake waits on several objects.
+     }
+     if (is_current_thread) {
++      xbox360ps5::thread_census::HostLeft();  // fix 273b
+       // Xbox360PS5: cleanup may destroy this object. No member access after it.
+       if (cleanup) cleanup();
+       pthread_exit(reinterpret_cast<void*>(exit_code));
+@@ -1247,6 +1252,7 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
+   }
+ 
+   start_routine();
++  xbox360ps5::thread_census::HostLeft();  // fix 273b: the routine returned
+ 
+   {
+     SuspensionDeferred deferred;
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xthread.cc b/.deps/xenia-canary/src/xenia/kernel/xthread.cc
+--- a/.deps/xenia-canary/src/xenia/kernel/xthread.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xthread.cc
+@@ -33,6 +33,7 @@
+ #include "xenia/kernel/user_module.h"
+ #include "xenia/kernel/xboxkrnl/xboxkrnl_threading.h"
+ #include "xbox360ps5/kernel_upstream_small.hpp"  // fix 225: AbsoluteDelayMs
++#include "xbox360ps5/thread_census.hpp"  // fix 273b: thread-census
+ 
+ DEFINE_bool(ignore_thread_priorities, false,
+             "Ignores game-specified thread priorities.", "Kernel");
+@@ -527,6 +528,15 @@ X_STATUS XThread::Create() {
+     XELOGE("CreateThread failed");
+     return X_STATUS_NO_MEMORY;
+   }
++  if (is_guest_thread()) {
++    // Fix 273b: the census (two relaxed adds and a load while thread-census is off).
++    const XThread* creator = reinterpret_cast<const XThread*>(current_xthread_tls_);
++    xbox360ps5::thread_census::GuestMade(
++        this, creation_params_.start_address,
++        creator ? creator->creation_params()->start_address : 0,
++        uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                     std::chrono::steady_clock::now().time_since_epoch()).count()));
++  }
+ 
+   // Set the thread name based on host ID (for easier debugging).
+   if (thread_name_.empty()) {
+@@ -569,6 +579,9 @@ X_STATUS XThread::Exit(int exit_code) {
+   kthread->exit_status = exit_code;
+   if (is_guest_thread()) {
+     LogThreadEnd("exit", thread_name(), handles().empty() ? 0 : handle(), thread_id_, exit_code);
++    xbox360ps5::thread_census::GuestEnded(  // fix 273b
++        this, uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                           std::chrono::steady_clock::now().time_since_epoch()).count()));
+     LogOwnedMutants(kernel_state(), this);
+   }
+ 
+@@ -617,6 +630,9 @@ X_STATUS XThread::Terminate(int exit_code) {
+   if (is_guest_thread()) {
+     LogThreadEnd("terminated", thread_name(), handles().empty() ? 0 : handle(), thread_id_,
+                  exit_code);
++    xbox360ps5::thread_census::GuestEnded(  // fix 273b
++        this, uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                           std::chrono::steady_clock::now().time_since_epoch()).count()));
+     LogOwnedMutants(kernel_state(), this);
+   }
+ 
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc
+--- a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc
+@@ -17,6 +17,7 @@
+ #include "xenia/base/clock.h"
+ #include "xenia/base/platform.h"
+ #include "xbox360ps5/package_io.hpp"  // fix 148c
++#include "xbox360ps5/thread_census.hpp"  // fix 273b
+ #include "xenia/cpu/processor.h"
+ #include "xenia/kernel/util/shim_utils.h"
+ #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
+@@ -165,6 +166,7 @@ uint32_t ExCreateThread(xe::be<uint32_t>* handle_ptr, uint32_t stack_size,
+   if (XFAILED(result)) {
+     // Failed!
+     XELOGE("Thread creation failed: {:08X}", result);
++    xbox360ps5::thread_census::CreateFailed(uint32_t(result));  // fix 273b: the census line
+     return result;
+   }
+ 
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -4350,7 +4350,7 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
+ 
+   // In case the swap command is the only one in the frame.
+ #if XE_PLATFORM_PS5
+-  if (xbox360ps5::gpu_diag::enabled.load(std::memory_order_relaxed) &&
++  if (xbox360ps5::gpu_diag::Timed() &&  // fix 273b: the lines only
+       frame_current_ && (frame_current_ % 120) == 0) shared_memory_->ReportRequestCacheStats();
+   // Fix 36: the frame, for unwatched units unchanged over frames.
+   shared_memory_->SetUnwatchedFrame(frame_current_);
+@@ -4437,7 +4437,7 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
+         // A sampled guest-ramp signature distinguishes changing guest tone
+         // curves from a presentation lifetime problem without logging pixels.
+         if (frame_current_ == 1 ||
+-            (xbox360ps5::gpu_diag::enabled.load(std::memory_order_relaxed) &&
++            (xbox360ps5::gpu_diag::Timed() &&  // fix 273b: a log line only
+              (frame_current_ % 120) == 0)) {
+           const uint8_t* ramp_bytes = reinterpret_cast<const uint8_t*>(
+               use_pwl_gamma_ramp
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_pipeline_cache.cc
+@@ -3649,7 +3649,7 @@ void VulkanPipelineCache::InitializeShaderStorage(
+     fclose(cache_file);
+     if (cache_read_failed) pipeline_cache_data.clear();
+ #if XE_PLATFORM_PS5
+-    if (xbox360ps5::gpu_diag::enabled) {
++    if (xbox360ps5::gpu_diag::Timed()) {  // fix 273b: lines only (the data was cleared above)
+       XELOGW("EXPERIMENT cache: title {:08X} loaded {} bytes at {}; read {}", shader_storage_title_id_, pipeline_cache_data.size(), vk_pipeline_cache_path_.string(), cache_read_failed ? "failed" : "complete");
+       if (cache_read_failed) pipeline_cache_data.clear();
+     }
+@@ -3659,7 +3659,7 @@ void VulkanPipelineCache::InitializeShaderStorage(
+   }
+ 
+ #if XE_PLATFORM_PS5
+-  if (xbox360ps5::gpu_diag::enabled && pipeline_cache_data.empty())
++  if (xbox360ps5::gpu_diag::Timed() && pipeline_cache_data.empty())  // fix 273b
+     XELOGW("EXPERIMENT cache: no reusable pipeline data for title {:08X} at {}", shader_storage_title_id_, vk_pipeline_cache_path_.string());
+ #endif
+   if (!pipeline_cache_data.empty()) {
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.cc
+@@ -563,7 +563,7 @@ bool VulkanSharedMemory::UploadRanges(
+           VkDeviceSize(upload_range_start << page_size_log2());
+       upload_region.size = upload_buffer_size;
+ #if XE_PLATFORM_PS5
+-      if (xbox360ps5::gpu_diag::enabled.load(std::memory_order_relaxed)) {
++      if (xbox360ps5::gpu_diag::Timed()) {  // fix 273b: a counter for the uploads line
+         RecordUploadBytes(upload_buffer_size);
+       }
+ #endif
