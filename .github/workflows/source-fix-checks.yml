@@ -294,6 +294,7 @@ on:
       - 'tools/check-kinect-tuner.cpp'
       - 'tools/check-mem-guest-offsets.cpp'
       - 'tools/check-mem-lazy-commit.cpp'
+      - 'tools/check-heap-probe.cpp'
       - 'tools/check-power-guard.cpp'
       - 'tools/check-memexport-batch.cpp'
       - 'tools/check-memexport-kick-idle.cpp'

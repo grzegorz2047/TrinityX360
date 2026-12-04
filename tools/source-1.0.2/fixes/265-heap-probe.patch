@@ -1,0 +1,272 @@
+diff --git a/include/xbox360ps5/heap_probe.hpp b/include/xbox360ps5/heap_probe.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/heap_probe.hpp
+@@ -0,0 +1,131 @@
++// SPDX-License-Identifier: MIT
++// TEST ONLY: never in a candidate or a release; lives only on a test branch (fix 265).
++// Fix 265 (tools/source-1.0.2/fixes/265-heap-probe.patch): who owns the two large blocks of the
++// system heap after the emulator's setup (research/memory-ceiling/report.md of the workspace:
++// 416 MiB at 0x2003000000-0x201d000000 and 208 MiB at 0x2021000000-0x202e000000 in the memory
++// map after setup, 32 MiB of heap before it). Two probes, both written through StageLight (boot.log
++// during setup, the game log after, the kernel log):
++//   "HEAP new <n> MiB at <address> from <return addresses>": every C++ allocation (the program's
++//     operator new and new[]) of 32 MiB or more, the first 64, with the return addresses found on
++//     the allocating thread's stack (eboot+0x... are offsets into the title, as the crash report
++//     writes them). Direct malloc/calloc calls are not seen.
++//   "HEAP stage <name>: direct free <n> MiB; new: <calls> blocks of 64 KiB or more, <n> MiB" and
++//     "HEAP map <name>: new|gone <start>-<end> <n> MiB prot=<p> type=<t>": at five points of the
++//     setup (before it; the audio, graphics and input factories that Emulator::Setup calls in that
++//     order; after it), the memory map's regions of 16 MiB or more that appeared or went since the
++//     previous point.
++// The pure parts (the line texts, the map's difference, the label guard) are here, for the host
++// check tools/check-heap-probe.cpp; the hooks are in src/canary_game_main.cpp.
++#pragma once
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <string>
++#include <vector>
++
++namespace xbox360ps5::heap_probe {
++
++constexpr size_t kLogged = size_t(32) << 20;   // an allocation this large gets a line
++constexpr size_t kCounted = size_t(64) << 10;  // allocations this large are counted
++constexpr unsigned kMaxLines = 64;             // "HEAP new" lines in a process
++constexpr uint64_t kMapMinimum = uint64_t(16) << 20;
++constexpr size_t kMapLinesPerStage = 80;
++constexpr int kFrames = 8;
++
++// The guard: a probe build carries a work label ("1.0.10-work-fix265-probe"), never a candidate's
++// ("1.0.10_candidate_1") or a release's ("1.0.10").
++constexpr bool IsWorkLabel(const char* label) {
++  for (const char* at = label; *at; ++at)
++    if (at[0] == '-' && at[1] == 'w' && at[2] == 'o' && at[3] == 'r' && at[4] == 'k' && at[5] == '-') return true;
++  return false;
++}
++
++// Whether an allocation of `bytes` gets a line when `lines` were written already.
++constexpr bool ShouldLog(size_t bytes, unsigned lines) { return bytes >= kLogged && lines < kMaxLines; }
++
++// "HEAP new 416 MiB 128 KiB at 2003000000 from eboot+0x1234 0x7ff000 ...": `frames` are return
++// addresses; those in [code_start, code_end) are written as offsets into the title. No allocation
++// (the caller is operator new).
++inline void FormatNew(char* out, size_t size, size_t bytes, const void* at, const uintptr_t* frames, int count,
++                      uintptr_t code_start, uintptr_t code_end) {
++  int used = std::snprintf(out, size, "HEAP new %llu MiB %llu KiB at %llx from", (unsigned long long)(bytes >> 20),
++                           (unsigned long long)((bytes >> 10) & 1023), (unsigned long long)uintptr_t(at));
++  for (int n = 0; n < count && used > 0 && size_t(used) < size; ++n) {
++    const uintptr_t value = frames[n];
++    used += (value >= code_start && value < code_end)
++                ? std::snprintf(out + used, size - used, " eboot+0x%llx", (unsigned long long)(value - code_start))
++                : std::snprintf(out + used, size - used, " 0x%llx", (unsigned long long)value);
++  }
++  if (count == 0 && used > 0 && size_t(used) < size) std::snprintf(out + used, size - used, " (no return address)");
++}
++
++// Return addresses for FormatNew: the first, then values on the stack (read from `words`, the
++// allocating thread's stack above its frame) that fall in the title's code, without repeats.
++inline int PickFrames(uintptr_t first, const uintptr_t* words, size_t count, uintptr_t code_start, uintptr_t code_end,
++                      uintptr_t* frames) {
++  int found = 0;
++  if (first) frames[found++] = first;
++  for (size_t n = 0; n < count && found < kFrames; ++n) {
++    const uintptr_t value = words[n];
++    if (value < code_start || value >= code_end) continue;
++    bool seen = false;
++    for (int k = 0; k < found; ++k) seen = seen || frames[k] == value;
++    if (!seen) frames[found++] = value;
++  }
++  return found;
++}
++
++// One region of the memory map (sceKernelVirtualQuery).
++struct Region {
++  uint64_t start = 0, end = 0;
++  int protection = 0, type = 0;
++};
++
++// The regions of at least kMapMinimum that are in one list and not in the other (same start, end,
++// protection and type), as "HEAP map <stage>: new|gone ..." lines; at most kMapLinesPerStage, and a
++// last line with how many more.
++inline std::vector<std::string> MapDifference(const char* stage, const std::vector<Region>& before,
++                                              const std::vector<Region>& after) {
++  std::vector<std::string> lines;
++  size_t more = 0;
++  const auto same = [](const Region& a, const Region& b) {
++    return a.start == b.start && a.end == b.end && a.protection == b.protection && a.type == b.type;
++  };
++  const auto add = [&](const char* what, const Region& region) {
++    if (region.end - region.start < kMapMinimum) return;
++    if (lines.size() >= kMapLinesPerStage) { ++more; return; }
++    char text[160];
++    std::snprintf(text, sizeof(text), "HEAP map %s: %s %012llx-%012llx %llu MiB prot=%x type=%x", stage, what,
++                  (unsigned long long)region.start, (unsigned long long)region.end,
++                  (unsigned long long)((region.end - region.start) >> 20), unsigned(region.protection),
++                  unsigned(region.type));
++    lines.push_back(text);
++  };
++  for (const Region& region : after) {
++    bool kept = false;
++    for (const Region& old : before) kept = kept || same(old, region);
++    if (!kept) add("new", region);
++  }
++  for (const Region& region : before) {
++    bool kept = false;
++    for (const Region& now : after) kept = kept || same(now, region);
++    if (!kept) add("gone", region);
++  }
++  if (more) {
++    char text[96];
++    std::snprintf(text, sizeof(text), "HEAP map %s: %llu more regions not written", stage, (unsigned long long)more);
++    lines.push_back(text);
++  }
++  return lines;
++}
++
++// "HEAP stage audio factory: direct free 5787 MiB; new: 12 blocks of 64 KiB or more, 416 MiB".
++inline std::string StageLine(const char* stage, uint64_t direct_free, uint64_t counted, uint64_t counted_bytes) {
++  char text[180];
++  std::snprintf(text, sizeof(text), "HEAP stage %s: direct free %llu MiB; new: %llu blocks of 64 KiB or more, %llu MiB",
++                stage, (unsigned long long)(direct_free >> 20), (unsigned long long)counted,
++                (unsigned long long)(counted_bytes >> 20));
++  return text;
++}
++
++}  // namespace xbox360ps5::heap_probe
+diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
+--- a/src/canary_game_main.cpp
++++ b/src/canary_game_main.cpp
+@@ -2969,6 +2969,98 @@ extern "C" void Xbox360PS5ElevateProbeLog(const char* step) {
+   xbox360ps5::Stage(step);
+ }
+ 
++// Fix 265 (TEST ONLY: never in a candidate or a release): the heap probe (heap_probe.hpp). The
++// program's operator new and new[] (malloc and free underneath, as before) count blocks of 64 KiB
++// or more and write a line for each of 32 MiB or more; HeapProbeStage writes the direct memory
++// and the memory map's large regions that changed, at five points of the emulator's setup.
++#include "xbox360ps5/heap_probe.hpp"
++#include <new>
++static_assert(xbox360ps5::heap_probe::IsWorkLabel(XBOX360PS5_VERSION),
++              "fix 265 is a TEST ONLY probe: never build it with a candidate or release label");
++extern "C" {
++void _start();
++extern const char __eh_frame_hdr_start[];  // first byte after the code segment
++int sceKernelVirtualQuery(const void*, int, void*, size_t);
++}
++namespace {
++std::atomic<unsigned> heap_probe_lines{0};
++std::atomic<uint64_t> heap_probe_counted{0}, heap_probe_counted_bytes{0};
++std::atomic<bool> heap_probe_writing{false};
++std::vector<xbox360ps5::heap_probe::Region> heap_probe_map;
++// The line for a large allocation, with the return addresses on this thread's stack. Not reentrant
++// (a second writer, or an allocation inside StageLight, is skipped) and allocates nothing.
++__attribute__((noinline)) void HeapProbeNote(size_t bytes, const void* at, void* caller) {
++  namespace hp = xbox360ps5::heap_probe;
++  if (!hp::ShouldLog(bytes, heap_probe_lines.load(std::memory_order_relaxed))) return;
++  if (heap_probe_writing.exchange(true, std::memory_order_acquire)) return;
++  heap_probe_lines.fetch_add(1, std::memory_order_relaxed);
++  const uintptr_t code_start = reinterpret_cast<uintptr_t>(&_start) & ~uintptr_t(0x3fff);
++  const uintptr_t code_end = reinterpret_cast<uintptr_t>(__eh_frame_hdr_start);
++  uintptr_t marker = 0;
++  const uintptr_t* words = &marker;
++  size_t span = 0x4000;  // the stack above this frame: the callers' frames
++  while (span >= 0x400 && !xbox360ps5::HostReadable(words, span)) span /= 2;
++  uintptr_t frames[hp::kFrames];
++  const int count = hp::PickFrames(reinterpret_cast<uintptr_t>(caller), words,
++                                   span >= 0x400 ? span / sizeof(uintptr_t) : 0, code_start, code_end, frames);
++  char text[200];
++  hp::FormatNew(text, sizeof(text), bytes, at, frames, count, code_start, code_end);
++  xbox360ps5::StageLight(text);
++  heap_probe_writing.store(false, std::memory_order_release);
++}
++inline void* HeapProbeAllocate(size_t bytes, bool nothrow, void* caller) {
++  if (bytes == 0) bytes = 1;
++  // No new handler is asked (the program sets none, and the probe adds no import).
++  void* at = std::malloc(bytes);
++  if (!at) {
++    if (nothrow) return nullptr;
++    std::abort();  // as the program's operator new without exceptions
++  }
++  if (bytes >= xbox360ps5::heap_probe::kCounted) {
++    heap_probe_counted.fetch_add(1, std::memory_order_relaxed);
++    heap_probe_counted_bytes.fetch_add(bytes, std::memory_order_relaxed);
++    if (bytes >= xbox360ps5::heap_probe::kLogged) HeapProbeNote(bytes, at, caller);
++  }
++  return at;
++}
++// The memory map's regions of 16 MiB or more that appeared or went since the last point, and the
++// direct memory free. Main thread only (the setup and its factories).
++void HeapProbeStage(const char* stage) {
++  namespace hp = xbox360ps5::heap_probe;
++  struct Info { void* start; void* end; int64_t offset; int protection; int type; unsigned flags; char name[32]; } info;
++  std::vector<hp::Region> now;
++  uintptr_t at = 0;
++  for (int n = 0; n < 400; ++n) {
++    info = {};
++    if (sceKernelVirtualQuery(reinterpret_cast<void*>(at), 1, &info, sizeof(info)) != 0) break;
++    now.push_back({uintptr_t(info.start), uintptr_t(info.end), info.protection, info.type});
++    if (uintptr_t(info.end) <= at) break;
++    at = uintptr_t(info.end);
++  }
++  size_t free_bytes = 0;
++  int64_t free_at = 0;
++  sceKernelAvailableDirectMemorySize(0, sceKernelGetDirectMemorySize(), 0x10000, &free_at, &free_bytes);
++  xbox360ps5::StageLight(hp::StageLine(stage, free_bytes, heap_probe_counted.load(),
++                                       heap_probe_counted_bytes.load()).c_str());
++  for (const std::string& line : hp::MapDifference(stage, heap_probe_map, now)) xbox360ps5::StageLight(line.c_str());
++  heap_probe_map = std::move(now);
++}
++}  // namespace
++void* operator new(size_t bytes) { return HeapProbeAllocate(bytes, false, __builtin_return_address(0)); }
++void* operator new[](size_t bytes) { return HeapProbeAllocate(bytes, false, __builtin_return_address(0)); }
++void* operator new(size_t bytes, const std::nothrow_t&) noexcept {
++  return HeapProbeAllocate(bytes, true, __builtin_return_address(0));
++}
++void* operator new[](size_t bytes, const std::nothrow_t&) noexcept {
++  return HeapProbeAllocate(bytes, true, __builtin_return_address(0));
++}
++void operator delete(void* at) noexcept { std::free(at); }
++void operator delete[](void* at) noexcept { std::free(at); }
++void operator delete(void* at, size_t) noexcept { std::free(at); }
++void operator delete[](void* at, size_t) noexcept { std::free(at); }
++void operator delete(void* at, const std::nothrow_t&) noexcept { std::free(at); }
++void operator delete[](void* at, const std::nothrow_t&) noexcept { std::free(at); }
++
+ int main(int argc, char** argv) {
+   config::config_folder = "/app0/assets";
+   xbox360ps5::motion::kinect_needed = &KinectNeededNotice;
+@@ -3502,14 +3594,17 @@ int main(int argc, char** argv) {
+     BootTiming("emulator made");  // fix 93f
+     Stage("BOOT emulator setup");
+     BootTiming("emulator setup");  // fix 93c
++    HeapProbeStage("before setup");  // fix 265 (TEST ONLY)
+     xbox360ps5::DualSenseInput* input = nullptr;
+     std::array<xbox360ps5::DualSenseInput*, 4> player_inputs{};
+     // Xenia Canary c28af1125: with_presentation (true: the game is shown, as on the PC).
+     auto status = emulator.Setup(&window, &drawer, true, true,
+       [](xe::cpu::Processor* cpu) -> std::unique_ptr<xe::apu::AudioSystem> {
++        HeapProbeStage("audio factory (memory and processor made)");  // fix 265 (TEST ONLY)
+         return std::make_unique<xbox360ps5::CanaryAudioSystem>(cpu);
+       },
+       [&started]() -> std::unique_ptr<xe::gpu::GraphicsSystem> {
++        HeapProbeStage("graphics factory (audio system made)");  // fix 265 (TEST ONLY)
+         // The OpenGL option is the same renderer on the console's OpenGL driver (glvk carries
+         // out its Vulkan calls there): the driver is chosen before the graphics system starts.
+         if (started.renderer == int(xbox360ps5::Renderer::kOpenGL)) {
+@@ -3519,6 +3614,7 @@ int main(int argc, char** argv) {
+         return std::make_unique<xe::gpu::vulkan::VulkanGraphicsSystem>();
+       },
+       [&input, &player_inputs, &pad](xe::ui::Window*) {
++        HeapProbeStage("input factory (graphics system made, not set up)");  // fix 265 (TEST ONLY)
+         std::vector<std::unique_ptr<xe::hid::InputDriver>> drivers;
+         for (uint32_t slot = 0; slot < 4; ++slot) {
+           auto driver = std::make_unique<xbox360ps5::DualSenseInput>(
+@@ -3530,6 +3626,7 @@ int main(int argc, char** argv) {
+     XELOGI("ENGINE SETUP {:08X}", status);
+     Stage("BOOT emulator setup returned");
+     BootTiming("emulator setup returned");  // fix 93c
++    HeapProbeStage("after setup");  // fix 265 (TEST ONLY)
+     xbox360ps5::ReportPlatformMemory();
+     BootTiming("platform memory reported after the setup");  // fix 93f
+     if (status) { recover_gl_initialization(); result = 4; }
