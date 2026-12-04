@@ -158,9 +158,10 @@ You can add up to 16 shares.
 
 In **Settings → Game folders**, a share's row shows its `/smb/...` folder. Select
 it and press **Cross** (**Test connection**) to check it; the result appears
-under the row and on the web page. **Triangle** (**Remove**) removes the share
-at once, without asking, together with its saved address, user and password.
-Nothing on the share is deleted. **Square** (**Add**) only browses local
+under the row and on the web page. **Triangle** (**Remove**) first shows a
+warning; press **Triangle** again on the same row within 3 seconds to forget the
+share, together with its saved address, user and password. Waiting or moving to
+another row cancels. Nothing on the share is deleted. **Square** (**Add**) only browses local
 folders; shares are added on the web page.
 
 **What can be kept on a share**
@@ -185,11 +186,11 @@ folders; shares are added on the web page.
 **Speed and network drops**
 
 Measured with the PS5 and a Windows 11 laptop both on Wi-Fi: the network
-delivered about 11 MiB/s while driving in a disc-image game, with
-occasional short waits. A wired network has not been measured yet. If the
-server stops answering, the game freezes and continues by itself when the
-connection comes back (a 10-second Wi-Fi drop caused a freeze of about 9
-seconds). If no answer arrives within about 20 seconds, the read fails and the
+delivered about 7-11 MiB/s while driving in a disc-image game; while the
+game streamed a lot of data, single waits of 1-2 seconds happened. A wired
+network has not been measured yet. If the server stops answering, the game
+pauses and continues by itself when the connection comes back (a 10-second
+Wi-Fi drop paused the game for about 12-18 seconds). If no answer arrives within about 20 seconds, the read fails and the
 game may stop with an error or crash. There is no on-screen notice while the
 game waits for the share; the wait is recorded in the log.
 
