@@ -353,7 +353,9 @@ jobs:
         run: |
           set -euo pipefail
           sdk=.deps/references/PS5_Vulkan/.deps/native/ps5-payload-sdk
-          bash tools/source-1.0.2/smb-helper/build-smb-helper.sh "$sdk" build/src102-out
+          # Fix 254g: the helper's build string carries the version label of this build.
+          SMB_HELPER_VERSION="$(tr -d '\r\n' < build/src102/VERSION)" \
+            bash tools/source-1.0.2/smb-helper/build-smb-helper.sh "$sdk" build/src102-out
           if [[ "${{ inputs.release == true }}" == true && ! -s build/src102-out/smb-helper.elf ]]; then
             echo "::error::a release needs build/src102-out/smb-helper.elf (fix 251)"
             exit 1
