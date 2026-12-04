@@ -11,6 +11,11 @@ name: Rebuild v1.0.2 from source drops (not for release)
 # Caches: the built RADV driver and payload SDK (.deps/references/PS5_Vulkan/.deps/native),
 # keyed by the three pinned reference commits and the RADV build script, so Mesa and its
 # build-only packages are needed only when that key changes; and ccache for the compile.
+# GitHub scopes caches by branch: a run restores only its own branch's caches and the default
+# branch's (main). So cache-warm.yml on main calls this workflow with checkout_ref = the current
+# line and warm: true (daily and on demand), and a new fix branch starts from the line's caches
+# instead of a cold build (about 30 min cold, about 7 warm). ccache -z before each compile makes
+# ccache -s report this run's hits, not the totals carried in the restored cache.
 #
 # Release mode (workflow_call from release-source.yml with release: true and version: X.Y.Z):
 # the version label is that version (assemble.py --release, PS5X360_BUILD_VERSION) instead of
@@ -56,6 +61,16 @@ on:
         type: boolean
         required: false
         default: false
+      checkout_ref:
+        description: The ref to build (cache-warm.yml on main passes the current line); empty = the caller's commit
+        type: string
+        required: false
+        default: ''
+      warm:
+        description: Cache warming only (cache-warm.yml on main) - build and save the caches, upload nothing
+        type: boolean
+        required: false
+        default: false
     outputs:
       artifact:
         description: Name of the eboot artifact (eboot-<version>-from-source for a passed release)
@@ -91,6 +106,8 @@ jobs:
     steps:
       - name: Checkout PS5X360
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_ref || '' }}
 
       - name: Ensure ccache and lld-18
         run: |
@@ -147,6 +164,7 @@ jobs:
         run: |
           export CCACHE_DIR=$HOME/.cache/ccache CCACHE_MAXSIZE=2G CCACHE_BASEDIR=$GITHUB_WORKSPACE
           export CCACHE_COMPILERCHECK=content CCACHE_SLOPPINESS=time_macros
+          ccache -z || true
           bash tools/source-1.0.2/run-fix-checks.sh build/src102
           ccache -s || true
 
@@ -173,6 +191,8 @@ jobs:
     steps:
       - name: Checkout PS5X360
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_ref || '' }}
 
       # Before anything is downloaded: a release names a plain X.Y.Z version.
       - name: Check the release version
@@ -304,6 +324,7 @@ jobs:
           export CCACHE_COMPILERCHECK=content CCACHE_SLOPPINESS=time_macros
           export PS5X360_LTO='${{ inputs.lto }}'
           export PS5X360_TITLE_OPT='${{ inputs.title_opt }}'
+          ccache -z || true
           bash tools/source-1.0.2/build.sh build/src102 build/src102-out 2>&1 | tee build/src102-build.log
           ccache -s || true
 
@@ -320,6 +341,7 @@ jobs:
       # (tools/source-1.0.2/kinect-fake-relay), for trying the relay path on a console without a
       # Kinect. Not part of the package.
       - name: Build the fake Kinect relay test payload
+        if: inputs.warm != true
         continue-on-error: true
         run: |
           set -euo pipefail
@@ -334,6 +356,7 @@ jobs:
       # helper is simply absent from the artifact. A release ships it (package.py --lapy-elf), so
       # there the step is fatal and its ELF must be there before the artifact gets the release name.
       - name: Build the Lapy elevation helper (optional, LGPL-2.1, user-loaded)
+        if: inputs.warm != true
         continue-on-error: ${{ inputs.release != true }}
         run: |
           set -euo pipefail
@@ -349,6 +372,7 @@ jobs:
       # never in eboot.bin; the eboot streams it to the local payload loader when a share is used.
       # Non-fatal in a test build (the artifact simply lacks it); a release needs it.
       - name: Build the network-share helper (libsmb2, LGPL-2.1, separate program)
+        if: inputs.warm != true
         continue-on-error: ${{ inputs.release != true }}
         run: |
           set -euo pipefail
@@ -446,7 +470,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Upload eboot.bin and provenance
-        if: always()
+        if: always() && inputs.warm != true
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.artifact.outputs.name || 'eboot-1.0.2-from-source-NOT-FOR-RELEASE' }}
