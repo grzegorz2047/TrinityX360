@@ -943,6 +943,68 @@ static void on_read(uint32_t id, uint16_t flags, txsm_cursor *c) {
   need_share(j);
 }
 
+/* Fix 254h: a game read now waits for bytes asked for earlier as read-ahead. The read-ahead jobs
+ * that cover them become urgent: queued ones move behind the urgent jobs already queued and in front
+ * of every other read-ahead job (a partly sent one sends its other chunks first); parked ones (share
+ * down, file being re-opened) go out urgent later. Chunks already at the server stay where they are. */
+static int overlaps(const struct job *j, uint32_t handle, uint64_t offset, uint32_t length) {
+  return j->type == TXSM_READ && !j->urgent && !j->dead && j->handle == handle && j->offset < offset + length &&
+         offset < j->offset + j->length;
+}
+
+static int promote_list(struct job *list, uint32_t handle, uint64_t offset, uint32_t length) {
+  int n = 0;
+  for (; list; list = list->next)
+    if (overlaps(list, handle, offset, length)) {
+      list->urgent = 1;
+      ++n;
+    }
+  return n;
+}
+
+static int promote(uint32_t handle, uint64_t offset, uint32_t length) {
+  int s, i, n = 0;
+  for (i = 0; i < MAX_HANDLES; ++i)
+    if (handles[i].used && handles[i].id == handle) n += promote_list(handles[i].waiting, handle, offset, length);
+  for (s = 0; s < MAX_SHARES; ++s) {
+    struct share *sh = &shares[s];
+    struct job *moved = NULL, **moved_tail = &moved, **at = &sh->chunk_queue, **front;
+    n += promote_list(sh->waiting, handle, offset, length);
+    while (*at) {
+      struct job *j = *at;
+      if (overlaps(j, handle, offset, length)) {
+        *at = j->next; /* out of the queue, order kept */
+        j->urgent = 1;
+        j->next = NULL;
+        *moved_tail = j;
+        moved_tail = &j->next;
+        ++n;
+      } else {
+        at = &j->next;
+      }
+    }
+    if (!moved) continue;
+    front = &sh->chunk_queue;
+    while (*front && (*front)->urgent) front = &(*front)->next;
+    *moved_tail = *front;
+    *front = moved;
+    pump_chunks(s);
+  }
+  return n;
+}
+
+static void on_promote(uint32_t id, txsm_cursor *c) {
+  const uint32_t handle = txsm_get_u32(c);
+  const uint64_t offset = txsm_get_u64(c);
+  const uint32_t length = txsm_get_u32(c);
+  if (!c->ok) {
+    send_status(client_id, TXSM_PROMOTE, id, TXSM_EPROTO);
+    return;
+  }
+  promote(handle, offset, length);
+  send_status(client_id, TXSM_PROMOTE, id, TXSM_OK);
+}
+
 static void close_handle(int h) {
   struct share *sh = &shares[handles[h].share];
   if (handles[h].fh && sh->ctx && sh->state == 2) smb2_close_async(sh->ctx, handles[h].fh, ignore_cb, NULL);
@@ -994,6 +1056,7 @@ static void handle_request(const txsm_header *h, uint8_t *payload) {
     case TXSM_OPEN: on_path_request(h->type, h->id, &c); break;
     case TXSM_READ: on_read(h->id, h->flags, &c); break;
     case TXSM_CLOSE: on_close(h->id, &c); break;
+    case TXSM_PROMOTE: on_promote(h->id, &c); break; /* fix 254h */
     case TXSM_PING: send_status(client_id, TXSM_PING, h->id, TXSM_OK); break;
     case TXSM_SHUTDOWN:
       send_status(client_id, TXSM_SHUTDOWN, h->id, TXSM_OK);

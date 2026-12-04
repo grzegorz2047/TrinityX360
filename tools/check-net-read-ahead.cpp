@@ -61,6 +61,11 @@ class FakeLink : public net_fs::Link {
   std::atomic<int> urgent_reads{0};      // fix 254e: reads marked urgent (a guest read waits)
   std::atomic<double> bandwidth{0};      // fix 254e: bytes per second, answers one at a time (0: no limit)
   std::atomic<uint64_t> bytes_in_flight{0}, max_bytes_in_flight{0};
+  // Fix 254h: answers urgent reads first among those due, as the helper sends them (off: due order).
+  std::atomic<bool> helper_priority{false};
+  std::atomic<int> promotes{0};          // Promote calls
+  std::atomic<int> promoted_jobs{0};     // queued read-ahead reads they made urgent
+  std::atomic<uint64_t> jumped{0};       // older reads still queued when a promoted one was answered
   std::map<uint64_t, int> reads_per_offset;
   std::mutex offsets_mutex;
 
@@ -149,9 +154,22 @@ class FakeLink : public net_fs::Link {
       ++reads_per_offset[offset];
     }
     std::lock_guard<std::mutex> lock(mutex_);
-    queue_.push(Job{Clock::now() + latency, ++order_, handle, offset, length, std::move(done)});
+    queue_.push_back(Job{Clock::now() + latency, ++order_, handle, offset, length, std::move(done), urgent});
     cv_.notify_all();
   }
+#ifdef XBOX360PS5_NETFS_PROMOTE
+  void Promote(uint32_t handle, uint64_t offset, uint32_t length) override {  // fix 254h
+    ++promotes;
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& job : queue_)
+      if (job.handle == handle && !job.urgent && job.offset < offset + length && offset < job.offset + job.length) {
+        job.urgent = true;
+        job.promoted = true;
+        ++promoted_jobs;
+      }
+    cv_.notify_all();
+  }
+#endif
 
  private:
   struct Job {
@@ -161,8 +179,28 @@ class FakeLink : public net_fs::Link {
     uint64_t offset;
     uint32_t length;
     ReadDone done;
-    bool operator>(const Job& o) const { return due != o.due ? due > o.due : order > o.order; }
+    bool urgent = false;
+    bool promoted = false;  // fix 254h
   };
+  // mutex_ held. The job to answer now, or queue_.size() (then *next is when the first is due).
+  size_t PickLocked(Clock::time_point now, Clock::time_point* next) const {
+    size_t pick = queue_.size();
+    *next = Clock::time_point::max();
+    for (size_t i = 0; i < queue_.size(); ++i) {
+      const Job& j = queue_[i];
+      *next = std::min(*next, j.due);
+      if (j.due > now) continue;
+      if (pick == queue_.size()) {
+        pick = i;
+        continue;
+      }
+      const Job& p = queue_[pick];
+      const bool better = helper_priority ? (j.urgent != p.urgent ? j.urgent : j.order < p.order)
+                                          : (j.due != p.due ? j.due < p.due : j.order < p.order);
+      if (better) pick = i;
+    }
+    return pick;
+  }
   void Run() {
     std::unique_lock<std::mutex> lock(mutex_);
     for (;;) {
@@ -171,12 +209,17 @@ class FakeLink : public net_fs::Link {
         cv_.wait_for(lock, std::chrono::milliseconds(5));
         continue;
       }
-      if (Clock::now() < queue_.top().due) {
-        cv_.wait_until(lock, queue_.top().due);
+      Clock::time_point next;
+      const size_t pick = PickLocked(Clock::now(), &next);
+      if (pick == queue_.size()) {
+        cv_.wait_until(lock, next);
         continue;
       }
-      Job job = std::move(const_cast<Job&>(queue_.top()));
-      queue_.pop();
+      Job job = std::move(queue_[pick]);
+      queue_.erase(queue_.begin() + std::ptrdiff_t(pick));
+      if (job.promoted)  // fix 254h: how many reads asked for before it it went ahead of
+        for (const auto& other : queue_)
+          if (other.order < job.order) ++jumped;
       // An answer that never comes (a helper that dropped a stuck session, a lost connection).
       if (lose_next_reads > 0) {
         --lose_next_reads;
@@ -211,8 +254,8 @@ class FakeLink : public net_fs::Link {
     }
     // Answer what is left so nothing waits forever.
     while (!queue_.empty()) {
-      Job job = std::move(const_cast<Job&>(queue_.top()));
-      queue_.pop();
+      Job job = std::move(queue_.front());
+      queue_.erase(queue_.begin());
       lock.unlock();
       job.done(TXSM_EIO, {});
       lock.lock();
@@ -226,7 +269,7 @@ class FakeLink : public net_fs::Link {
   }
   std::mutex mutex_;
   std::condition_variable cv_;
-  std::priority_queue<Job, std::vector<Job>, std::greater<Job>> queue_;
+  std::vector<Job> queue_;
   std::vector<Job> lost_;
   std::map<uint32_t, std::string> handles_;
   uint32_t last_handle_ = 0;
@@ -567,6 +610,16 @@ static void ReportLine() {
   CHECK(line.find("Network share: read 412 MiB (96% without waiting)") == 0);
   CHECK(line.find("guest waits 31 (avg 4.1 ms, max 38 ms") != std::string::npos);
   CHECK(line.find("at 24.9 MiB/s") != std::string::npos);
+#ifdef XBOX360PS5_NETFS_PROMOTE
+  // Fix 254h: the waits of reads that asked for nothing themselves (they waited for read-ahead), their
+  // longest, and how often a waiting read moved read-ahead up front.
+  s.cold_waits = 11;
+  s.ahead_wait_max_ns = 21000000;
+  s.promotes = 7;
+  const std::string promoted = net_fs::FormatReport(s, 17.3);
+  CHECK(promoted.find("max 38 ms; 11 asked for their own blocks; 20 waited for read-ahead, max 21 ms; "
+                      "read-ahead moved up front 7 times), network") != std::string::npos);
+#endif
 }
 
 // Fix 254b (console test of 1.0.9-work-fix250): an answer that never comes no longer holds the
@@ -834,8 +887,72 @@ static void UnreachableShareIsTriedAgainSoon() {
 }
 #endif
 
+
+#ifdef XBOX360PS5_NETFS_PROMOTE
+// Fix 254h (console smoke test of 1.0.9_candidate_2): in GTA IV's long reads over Wi-Fi more than 90% of
+// the waits were reads that joined a block already asked for as read-ahead, and they waited behind every
+// read-ahead queued before it (up to 2.2 s). Such a read now moves that request up front. Four streams
+// read faster than a 24 MiB/s link carries, so their reads keep joining read-ahead in flight.
+struct JoinRun {
+  int promotes = 0, promoted_jobs = 0;
+  uint64_t jumped = 0, netfs_promotes = 0, waits = 0, cold = 0;
+  double ahead_max_ms = 0;
+  bool all_ok = true;
+};
+static JoinRun JoinedReadAhead(bool promote) {
+  net_fs::Config config;
+  config.promote_joined = promote;
+  Rig rig(config);
+  rig.link->latency = std::chrono::milliseconds(3);
+  rig.link->bandwidth = 24.0 * 1048576.0;
+  rig.link->helper_priority = true;
+  rig.link->files["gta.iso"] = {512ull << 20, 4};
+  JoinRun run;
+  auto file = rig.fs->Open("/smb/nas/gta.iso");
+  if (!file) {
+    run.all_ok = false;
+    return run;
+  }
+  const uint64_t starts[4] = {16ull << 20, 130ull << 20, 260ull << 20, 400ull << 20};
+  uint64_t at[4] = {starts[0], starts[1], starts[2], starts[3]};
+  std::vector<uint8_t> buffer(64 * 1024);
+  for (int round = 0; round < 120; ++round)
+    for (int s = 0; s < 4; ++s) {
+      size_t got = 0;
+      if (!file->Read(at[s], buffer.data(), buffer.size(), &got) || !Verify("gta.iso", at[s], buffer, got))
+        run.all_ok = false;
+      at[s] += buffer.size();
+    }
+  const auto stats = rig.fs->PeekStats();
+  run.promotes = rig.link->promotes;
+  run.promoted_jobs = rig.link->promoted_jobs;
+  run.jumped = rig.link->jumped;
+  run.netfs_promotes = stats.promotes;
+  run.waits = stats.waits;
+  run.cold = stats.cold_waits;
+  run.ahead_max_ms = double(stats.ahead_wait_max_ns) / 1e6;
+  std::printf("  joined read-ahead, %s: %llu waits (%llu asked for their own), longest wait for read-ahead %.0f ms; "
+              "%d promotes made %d queued reads urgent, %llu older reads overtaken\n",
+              promote ? "moved up front" : "not moved", (unsigned long long)run.waits, (unsigned long long)run.cold,
+              run.ahead_max_ms, run.promotes, run.promoted_jobs, (unsigned long long)run.jumped);
+  return run;
+}
+
+static void JoinedReadAheadMovesUpFront() {
+  const JoinRun off = JoinedReadAhead(false);
+  CHECK(off.all_ok);
+  CHECK(off.promotes == 0 && off.netfs_promotes == 0);  // config.promote_joined = false: as 254f
+  CHECK(off.waits > off.cold);                         // reads did wait for read-ahead in flight
+  const JoinRun on = JoinedReadAhead(true);
+  CHECK(on.all_ok);                                    // every byte still right
+  CHECK(on.promotes > 0 && uint64_t(on.promotes) == on.netfs_promotes);
+  CHECK(on.promoted_jobs > 0);                         // queued read-ahead became urgent
+  CHECK(on.jumped > 0);                                // and went ahead of reads asked for before it
+}
+#endif
+
 int main() {
-  std::printf("check-net-read-ahead (fixes 250, 254b, 254c, 254e, 254f)\n");
+  std::printf("check-net-read-ahead (fixes 250, 254b, 254c, 254e, 254f, 254h)\n");
   SequentialReadsAreAhead();
   RandomReadsDoNotReadAhead();
   ConcurrentReadersShareARequest();
@@ -870,6 +987,11 @@ int main() {
   if (std::getenv("NETFS_COMPARE_OLD_LIMITS")) LongReadAfterQuiet(0.0);  // the 254e behaviour, for comparison
 #else
   std::printf("  skip the peak-rate cases (fix 254f left out of this build)\n");
+#endif
+#ifdef XBOX360PS5_NETFS_PROMOTE
+  JoinedReadAheadMovesUpFront();
+#else
+  std::printf("  skip the joined read-ahead case (fix 254h left out of this build)\n");
 #endif
   LateAnswersAfterTeardown();
   if (failures) {

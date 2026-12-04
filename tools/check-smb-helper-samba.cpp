@@ -281,6 +281,48 @@ int main(int argc, char** argv) {
   }
 #endif
 
+  // Fix 254h: a read-ahead read the game then waits for is moved up front with PROMOTE. 40 reads of
+  // 1 MiB without the flag, then PROMOTE of 256 KiB inside the last one: a helper without it answers
+  // that read last; ours answers it among the first half, with the right bytes.
+#ifdef XBOX360PS5_NETFS_PROMOTE
+  {
+    uint32_t handle = 0;
+    uint64_t size = 0, mtime = 0;
+    std::string mount_message;
+    CHECK(link->Mount(99, good, &mount_message) == TXSM_OK);
+    CHECK(link->Open(99, "game.iso", &handle, &size, &mtime) == TXSM_OK);
+    const auto want = Slurp(root + "/game.iso");
+    std::mutex order_mutex;
+    std::condition_variable order_cv;
+    int answered = 0, promoted_at = -1, bad = 0;
+    bool promoted_bytes_ok = false;
+    for (int i = 0; i < 40; ++i) {
+      const uint64_t offset = uint64_t(i) << 20;
+      link->Read(handle, offset, 1u << 20, false, [&, i, offset](int32_t status, std::vector<uint8_t>&& data) {
+        std::lock_guard<std::mutex> lock(order_mutex);
+        if (status != TXSM_OK || data.size() != (1u << 20)) ++bad;
+        if (i == 39) {
+          promoted_at = answered;
+          promoted_bytes_ok = data.size() == (1u << 20) && want.size() >= offset + data.size() &&
+                              std::memcmp(data.data(), want.data() + offset, data.size()) == 0;
+        }
+        ++answered;
+        order_cv.notify_all();
+      });
+    }
+    link->Promote(handle, (39ull << 20) + 512 * 1024, 256u * 1024);
+    std::unique_lock<std::mutex> lock(order_mutex);
+    order_cv.wait_for(lock, std::chrono::seconds(60), [&] { return answered == 40; });
+    std::printf("  promoted read answered as %d of 40 (bad answers %d, bytes %s)\n", promoted_at + 1, bad,
+                promoted_bytes_ok ? "right" : "WRONG");
+    CHECK(answered == 40 && bad == 0);
+    CHECK(promoted_at >= 0 && promoted_at < 20);
+    CHECK(promoted_bytes_ok);
+    lock.unlock();
+    link->Close(handle);
+  }
+#endif
+
   // Fix 254b (console test of 1.0.9-work-fix250: a Windows server stopped answering with the TCP
   // connection up, and every read timed out from then on): the server is frozen (SIGSTOP) during a
   // read of a file not read before. The helper drops the stuck session after its stall time (3 s
