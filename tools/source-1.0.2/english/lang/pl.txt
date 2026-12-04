@@ -345,6 +345,7 @@ Keeps\stextures\ssharp\son\sfloors\sand\swalls\sseen\sat\san\sangle.\sGame's\sow
 Keyboard = Klawiatura
 Keys\srefused\s(no\sfingerprint\smatches):\s%u = Odrzucone\sklucze\s(żaden\sodcisk\ssię\snie\szgadza):\s%u
 Keys\ssaved:\s%u\sof\s%u.\sRestart\sthe\sgame\sto\suse\sthem. = Zapisane\sklucze:\s%u\sz\s%u.\sUruchom\sgrę\sponownie,\saby\sich\sużyć.
+Kinect\sTuner\sis\snot\sneeded:\sthe\sphone\sis\sthis\sgame's\sKinect.\sAdjust\sthe\scamera\son\sthe\sphone\spage. = Kinect\sTuner\snie\sjest\spotrzebny:\stelefon\sjest\sKinectem\stej\sgry.\sUstaw\skamerę\sna\sstronie\sw\stelefonie.
 Kinect\sgame = Gra\sna\sKinecta
 L1\s/\sR1\s\s\sFilter = L1\s/\sR1\s\s\sFiltr
 L1\s/\sR1\sshow\sthis\sgame's\spatches\sand\ssettings. = L1\s/\sR1\spokazują\słatki\si\sustawienia\stej\sgry.

@@ -345,6 +345,7 @@ Keeps\stextures\ssharp\son\sfloors\sand\swalls\sseen\sat\san\sangle.\sGame's\sow
 Keyboard = 키보드
 Keys\srefused\s(no\sfingerprint\smatches):\s%u = 거부된\s키(일치하는\s지문\s없음):\s%u
 Keys\ssaved:\s%u\sof\s%u.\sRestart\sthe\sgame\sto\suse\sthem. = 저장된\s키:\s%u\s/\s%u.\s사용하려면\s게임을\s다시\s시작하세요.
+Kinect\sTuner\sis\snot\sneeded:\sthe\sphone\sis\sthis\sgame's\sKinect.\sAdjust\sthe\scamera\son\sthe\sphone\spage. = Kinect\sTuner는\s필요\s없습니다.\s이\s게임에서는\s휴대폰이\sKinect입니다.\s카메라는\s휴대폰\s페이지에서\s조정하세요.
 Kinect\sgame = Kinect\s게임
 L1\s/\sR1\s\s\sFilter = L1\s/\sR1\s\s\s필터
 L1\s/\sR1\sshow\sthis\sgame's\spatches\sand\ssettings. = L1\s/\sR1로\s이\s게임의\s패치와\s설정을\s봅니다.

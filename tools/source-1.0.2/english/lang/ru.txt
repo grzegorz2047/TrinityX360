@@ -345,6 +345,7 @@ Keeps\stextures\ssharp\son\sfloors\sand\swalls\sseen\sat\san\sangle.\sGame's\sow
 Keyboard = Клавиатура
 Keys\srefused\s(no\sfingerprint\smatches):\s%u = Отклонено\sключей\s(нет\sсовпадающего\sотпечатка):\s%u
 Keys\ssaved:\s%u\sof\s%u.\sRestart\sthe\sgame\sto\suse\sthem. = Сохранено\sключей:\s%u\sиз\s%u.\sПерезапустите\sигру,\sчтобы\sиспользовать\sих.
+Kinect\sTuner\sis\snot\sneeded:\sthe\sphone\sis\sthis\sgame's\sKinect.\sAdjust\sthe\scamera\son\sthe\sphone\spage. = Kinect\sTuner\sне\sнужен:\sв\sэтой\sигре\sKinect\s—\sэто\sтелефон.\sНастройте\sкамеру\sна\sстранице\sв\sтелефоне.
 Kinect\sgame = Игра\sдля\sKinect
 L1\s/\sR1\s\s\sFilter = L1\s/\sR1\s\s\sФильтр
 L1\s/\sR1\sshow\sthis\sgame's\spatches\sand\ssettings. = L1\s/\sR1\sпоказывают\sпатчи\sи\sнастройки\sэтой\sигры.
