@@ -1,0 +1,317 @@
+diff --git a/include/xbox360ps5/fence_wait.hpp b/include/xbox360ps5/fence_wait.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/fence_wait.hpp
+@@ -0,0 +1,147 @@
++// SPDX-License-Identifier: MIT
++// Fix 244 of the source rebuild (tools/source-1.0.2/fixes/244-fence-wait-spin.patch): the GPU
++// emulation thread's waits for a submission poll the fence instead of sleeping in the driver.
++//
++// The PS5 RADV winsys (PS5_Mesa 7b59ef27, radv_ps5_queue_wait_seq) checks the GPU's marker in a
++// loop for 1.5 ms and then sleeps in 1 ms nanosleep steps, so every wait longer than 1.5 ms ends
++// up to a whole sleep step (the kernel's tick on top) after the GPU finished. Halo: Reach on
++// 1.0.9-work-fix243 (F1, the 20 fps spot): the GPU thread waits about 22 ms a frame, 4-5 waits a
++// frame of 2-6 ms each, and 30.6% of its MEASURE samples are in radv_ps5_sleep_us.
++//
++// With "spin" in fence-wait.txt (title folder; absent or "off": today's vkWaitForFences) the
++// timeline asks vkGetFenceStatus in a loop with a pause between the asks, on the GPU thread's own
++// core, and falls back to vkWaitForFences after cap-ms (default 50). Only the GPU emulation's
++// timeline does this; the presenter's waits are unchanged.
++// No Xenia headers: tools/check-fence-wait.cpp drives it.
++#pragma once
++#include <algorithm>
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++#include <vector>
++
++namespace xbox360ps5 {
++namespace fence_wait {
++
++struct Settings {
++  bool spin = false;
++  uint32_t cap_ms = 50;          // longest poll before vkWaitForFences takes over
++  uint32_t not_understood = 0;   // words the parser did not know
++  bool operator==(const Settings& o) const { return spin == o.spin && cap_ms == o.cap_ms; }
++  bool operator!=(const Settings& o) const { return !(*this == o); }
++};
++
++// Words separated by blanks (CRLF too); "#" starts a comment to the end of its line.
++// "spin" / "on" / "1": poll; "off" / "0": today's wait; "cap-ms N" (1-1000).
++inline Settings Parse(const char* text, size_t size) {
++  Settings s;
++  std::vector<std::string> words;
++  std::string word;
++  bool comment = false;
++  for (size_t i = 0; i <= size; ++i) {
++    const char c = i < size ? text[i] : '\n';
++    if (c == '\n') comment = false;
++    if (c == '#') comment = true;
++    if (comment || c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\0') {
++      if (!word.empty()) words.push_back(word);
++      word.clear();
++    } else {
++      word += c;
++    }
++  }
++  for (size_t i = 0; i < words.size(); ++i) {
++    const std::string& w = words[i];
++    if (w == "spin" || w == "on" || w == "1") {
++      s.spin = true;
++    } else if (w == "off" || w == "0") {
++      s.spin = false;
++    } else if (w == "cap-ms" && i + 1 < words.size() && !words[i + 1].empty() &&
++               words[i + 1].size() < 7 &&
++               words[i + 1].find_first_not_of("0123456789") == std::string::npos) {
++      s.cap_ms = std::clamp<uint32_t>(uint32_t(std::strtoul(words[i + 1].c_str(), nullptr, 10)), 1,
++                                      1000);
++      ++i;
++    } else {
++      ++s.not_understood;
++    }
++  }
++  return s;
++}
++
++inline std::string Describe(const Settings& s, const char* from, double at_s) {
++  char text[400];
++  if (s.spin) {
++    std::snprintf(text, sizeof(text),
++                  "Fence wait (fix 244): spin; the GPU thread polls its fences (vkGetFenceStatus) "
++                  "and after %u ms waits in the driver as before; %u words not understood; from %s "
++                  "at +%.1f s",
++                  s.cap_ms, s.not_understood, from, at_s);
++  } else {
++    std::snprintf(text, sizeof(text),
++                  "Fence wait (fix 244): off; the GPU thread waits in the driver "
++                  "(vkWaitForFences); %u words not understood; from %s at +%.1f s",
++                  s.not_understood, from, at_s);
++  }
++  return text;
++}
++
++enum class Outcome : uint32_t { kPolled = 0, kFellBack, kError };
++
++// The poll: ask(): 1 = signalled, 0 = not yet, -1 = an error (device lost); now(): ns.
++// pause() between the asks. Stops at the first answer other than "not yet", or once cap_ns have
++// passed since the start (the caller then waits as before).
++template <class Ask, class Now, class Pause>
++inline Outcome Poll(Ask ask, Now now, Pause pause, uint64_t cap_ns, uint64_t* asks_out) {
++  const uint64_t start = now();
++  uint64_t asks = 0;
++  for (;;) {
++    ++asks;
++    const int r = ask();
++    if (r > 0) {
++      *asks_out += asks;
++      return Outcome::kPolled;
++    }
++    if (r < 0) {
++      *asks_out += asks;
++      return Outcome::kError;
++    }
++    if (now() - start >= cap_ns) {
++      *asks_out += asks;
++      return Outcome::kFellBack;
++    }
++    pause();
++  }
++}
++
++// Counters for the 30 s line (the GPU thread writes them).
++struct Stats {
++  uint64_t waits = 0, wait_ns = 0, polled = 0, fell_back = 0, errors = 0, asks = 0;
++  uint64_t max_ns = 0;
++  void Note(Outcome o, uint64_t ns, uint64_t asks_added) {
++    ++waits;
++    wait_ns += ns;
++    max_ns = std::max(max_ns, ns);
++    asks += asks_added;
++    if (o == Outcome::kPolled) ++polled;
++    if (o == Outcome::kFellBack) ++fell_back;
++    if (o == Outcome::kError) ++errors;
++  }
++};
++
++inline std::string SummaryLine(const Stats& s, bool spin, double window_s) {
++  char text[400];
++  std::snprintf(text, sizeof(text),
++                "Fence wait, last %.0f s (fix 244, %s): %llu waits, %.1f ms/s, the longest %.2f ms; "
++                "%llu ended by polling, %llu waited in the driver after the cap, %llu errors; "
++                "%.0f asks a wait",
++                window_s, spin ? "spin" : "off", (unsigned long long)s.waits,
++                window_s > 0 ? double(s.wait_ns) / 1e6 / window_s : 0.0, double(s.max_ns) / 1e6,
++                (unsigned long long)s.polled, (unsigned long long)s.fell_back,
++                (unsigned long long)s.errors, s.waits ? double(s.asks) / double(s.waits) : 0.0);
++  return text;
++}
++
++}  // namespace fence_wait
++}  // namespace xbox360ps5
+diff --git a/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_gpu_completion_timeline.cc b/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_gpu_completion_timeline.cc
+--- a/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_gpu_completion_timeline.cc
++++ b/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_gpu_completion_timeline.cc
+@@ -13,6 +13,11 @@
+ #include <iterator>
+ 
+ #include "xbox360ps5/frame_cost.hpp"  // fix 49
++#include "xbox360ps5/app_identity.hpp"  // fix 244: XBOX360PS5_DATA_ROOT
++#include "xbox360ps5/fence_wait.hpp"  // fix 244
++
++#include <chrono>
++#include <cstdio>
+ 
+ #include "xenia/base/assert.h"
+ #include "xenia/base/logging.h"
+@@ -24,6 +29,60 @@ namespace xe {
+ namespace ui {
+ namespace vulkan {
+ 
++#if XE_PLATFORM_PS5
++namespace {
++// Fix 244: fence-wait.txt in the title folder, read at most once a second from the GPU thread's
++// waits and logged at each change; the 30 s line from the same place.
++struct FenceWaitState {
++  xbox360ps5::fence_wait::Settings settings;
++  xbox360ps5::fence_wait::Stats stats;
++  std::chrono::steady_clock::time_point start, checked, summary;
++  bool logged = false;
++};
++FenceWaitState& FenceWait() {
++  static FenceWaitState state;
++  return state;
++}
++const xbox360ps5::fence_wait::Settings& FenceWaitRefresh() {
++  namespace fw = xbox360ps5::fence_wait;
++  FenceWaitState& state = FenceWait();
++  const auto now = std::chrono::steady_clock::now();
++  if (!state.logged) {
++    state.start = now;
++    state.summary = now;
++  } else if (now - state.checked < std::chrono::seconds(1)) {
++    return state.settings;
++  }
++  state.checked = now;
++  const char* const path = XBOX360PS5_DATA_ROOT "/fence-wait.txt";
++  fw::Settings next;
++  const char* from = "the default (no file)";
++  if (FILE* file = std::fopen(path, "rb")) {
++    char text[512] = {};
++    const size_t got = std::fread(text, 1, sizeof(text) - 1, file);
++    std::fclose(file);
++    next = fw::Parse(text, got);
++    from = path;
++  }
++  const double at_s = std::chrono::duration<double>(now - state.start).count();
++  if (!state.logged || next != state.settings) {
++    XELOGW("{}", fw::Describe(next, from, at_s));
++    state.settings = next;
++    state.logged = true;
++  }
++  const double window = std::chrono::duration<double>(now - state.summary).count();
++  if (window >= 30.0) {
++    if (state.settings.spin || state.stats.waits) {
++      XELOGW("{}", fw::SummaryLine(state.stats, state.settings.spin, window));
++    }
++    state.stats = fw::Stats();
++    state.summary = now;
++  }
++  return state.settings;
++}
++}  // namespace
++#endif
++
+ VulkanGPUCompletionTimeline::~VulkanGPUCompletionTimeline() {
+ #ifndef NDEBUG
+   assert_zero(fences_acquired_);
+@@ -175,10 +234,49 @@ void VulkanGPUCompletionTimeline::AwaitSubmissionImpl(
+     // Fix 47: the hang watch names the submission a stuck fence wait is for.
+     xbox360ps5::hang_watch::SetAwaitedSubmission(awaited_submission);
+ #endif
+-    const VkResult fence_wait_result =
+-        PS5X360_VK_CALL(fence, vulkan_device_->functions().vkWaitForFences, 
+-            vulkan_device_->device(), 1,
+-            &std::prev(submission_end_iterator)->second, VK_TRUE, UINT64_MAX);
++    VkResult fence_wait_result = VK_NOT_READY;
++#if XE_PLATFORM_PS5
++    // Fix 244: with fence-wait.txt "spin", poll the fence on this thread's own core instead of
++    // the driver's wait (1.5 ms of checks, then 1 ms sleeps); after the cap, wait as before.
++    if (fence_wait_spin_allowed_) {
++      namespace fw = xbox360ps5::fence_wait;
++      const fw::Settings& fence_wait = FenceWaitRefresh();
++      if (fence_wait.spin) {
++        xbox360ps5::hang_watch::InCall in_call("fence");
++        const VkFence awaited_fence = std::prev(submission_end_iterator)->second;
++        const VkDevice device = vulkan_device_->device();
++        const auto get_status = vulkan_device_->functions().vkGetFenceStatus;
++        uint64_t asks = 0;
++        const fw::Outcome outcome = fw::Poll(
++            [&]() {
++              const VkResult status = get_status(device, awaited_fence);
++              if (status == VK_SUCCESS) return 1;
++              if (status == VK_NOT_READY) return 0;
++              fence_wait_result = status;
++              return -1;
++            },
++            [] { return xbox360ps5::frame_cost::NowNs(); },
++            [] { __builtin_ia32_pause(); },
++            uint64_t(fence_wait.cap_ms) * 1000000u, &asks);
++        if (outcome == fw::Outcome::kPolled) {
++          fence_wait_result = VK_SUCCESS;
++        }
++        if (outcome == fw::Outcome::kFellBack) {
++          fence_wait_result =
++              PS5X360_VK_CALL(fence, vulkan_device_->functions().vkWaitForFences,
++                              device, 1, &awaited_fence, VK_TRUE, UINT64_MAX);
++        }
++        FenceWait().stats.Note(outcome, xbox360ps5::frame_cost::NowNs() - frame_cost_start,
++                               asks);
++      }
++    }
++#endif
++    if (fence_wait_result == VK_NOT_READY) {
++      fence_wait_result =
++          PS5X360_VK_CALL(fence, vulkan_device_->functions().vkWaitForFences, 
++              vulkan_device_->device(), 1,
++              &std::prev(submission_end_iterator)->second, VK_TRUE, UINT64_MAX);
++    }
+     xbox360ps5::frame_cost::AddFenceWait(xbox360ps5::frame_cost::NowNs() -
+                                          frame_cost_start);
+     if (fence_wait_result != VK_SUCCESS) {
+diff --git a/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_gpu_completion_timeline.h b/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_gpu_completion_timeline.h
+--- a/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_gpu_completion_timeline.h
++++ b/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_gpu_completion_timeline.h
+@@ -132,11 +132,16 @@ class VulkanGPUCompletionTimeline : public GPUCompletionTimeline {
+ 
+   void UpdateCompletedSubmission() override;
+ 
++  // Fix 244: this timeline's waits may poll the fence while fence-wait.txt says "spin" (the
++  // GPU emulation's timeline only; its thread has a core of its own).
++  void set_fence_wait_spin_allowed(bool allowed) { fence_wait_spin_allowed_ = allowed; }
++
+  protected:
+   void AwaitSubmissionImpl(uint64_t awaited_submission) override;
+ 
+  private:
+   VulkanDevice* const vulkan_device_;
++  bool fence_wait_spin_allowed_ = false;  // fix 244
+ 
+   std::vector<VkFence> free_fences_;
+ 
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -683,7 +683,10 @@ VulkanCommandProcessor::VulkanCommandProcessor(
+               ->vulkan_device(),
+           kDescriptorPoolSizeTextures,
+           uint32_t(xe::countof(kDescriptorPoolSizeTextures)),
+-          kLinkedTypeDescriptorPoolSetCount) {}
++          kLinkedTypeDescriptorPoolSetCount) {
++  // Fix 244: only the GPU emulation's waits may poll their fences (fence-wait.txt "spin").
++  completion_timeline_.set_fence_wait_spin_allowed(true);
++}
+ 
+ VulkanCommandProcessor::~VulkanCommandProcessor() = default;
+ 

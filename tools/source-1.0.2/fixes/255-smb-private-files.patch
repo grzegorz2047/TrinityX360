@@ -1,0 +1,115 @@
+diff --git a/include/xbox360ps5/bug_report.hpp b/include/xbox360ps5/bug_report.hpp
+index bc69cfa..08a364a 100644
+--- a/include/xbox360ps5/bug_report.hpp
++++ b/include/xbox360ps5/bug_report.hpp
+@@ -192,6 +192,8 @@ inline std::vector<File> Files(const State& state, const std::vector<fs::path>&
+   std::error_code error;
+   const auto add = [&](const fs::path& path, bool tail) {
+     std::error_code e;
++    // Fix 255: never the network shares' file (their passwords), wherever it lies.
++    if (net_share::IsPrivateFile(path.filename().string())) return false;
+     if (!fs::is_regular_file(path, e)) return false;
+     for (const auto& known : files) {
+       std::error_code same_error;
+diff --git a/include/xbox360ps5/launcher.hpp b/include/xbox360ps5/launcher.hpp
+index 64fd7a8..4221b5a 100644
+--- a/include/xbox360ps5/launcher.hpp
++++ b/include/xbox360ps5/launcher.hpp
+@@ -437,6 +437,9 @@ class Launcher {
+   std::filesystem::path browser_path_ = "/mnt";
+   std::vector<std::filesystem::path> browser_folders_;
+   std::string path_error_;
++  // Fix 255: a /smb row whose Triangle waits for a second press, and until when (time_).
++  std::string forget_pending_;
++  float forget_until_ = 0.0f;
+ };
+ class LauncherDialog final : public xe::ui::ImGuiDialog {
+  public:
+diff --git a/include/xbox360ps5/log_zip.hpp b/include/xbox360ps5/log_zip.hpp
+index 4b247b3..9de2c54 100644
+--- a/include/xbox360ps5/log_zip.hpp
++++ b/include/xbox360ps5/log_zip.hpp
+@@ -10,6 +10,7 @@
+ #include <functional>
+ #include <string>
+ #include <vector>
++#include "xbox360ps5/net_share_store.hpp"  // fix 255: IsPrivateFile
+ namespace xbox360ps5::log_zip {
+ inline uint32_t Crc32(const std::string& data) {
+   // Made once, thread-safely: the settings page's thread and the bug report's both use it.
+@@ -100,6 +101,12 @@ class Writer {
+   explicit Writer(std::function<bool(const std::string&)> sink) : sink_(std::move(sink)) {}
+   bool Add(const std::string& name, std::string data, std::time_t modified) {
+     if (!ok_) return false;
++    // Fix 255: the network shares' file (it holds their passwords) never goes into an archive,
++    // whatever folder an archive is made of; it is left out without failing the archive.
++    if (::xbox360ps5::net_share::IsPrivateFile(name.substr(name.find_last_of("/\\") + 1))) {
++      ++private_left_out_;
++      return true;
++    }
+     if (data.size() > (256u << 20) || offset_ + data.size() > 0xE0000000ull || entries_.size() >= 60000) return true;
+     Entry entry{name, Crc32(data), 0, uint32_t(data.size()), uint32_t(offset_), 8, 0, 0x21};
+     std::tm changed{};
+@@ -138,6 +145,7 @@ class Writer {
+     return ok_ = sink_(directory);
+   }
+   size_t Count() const { return entries_.size(); }
++  size_t PrivateLeftOut() const { return private_left_out_; }  // fix 255
+  private:
+   struct Entry { std::string name; uint32_t crc, packed, size, offset; uint16_t method, time, date; };
+   static void Le(std::string& out, uint32_t value, int bytes) { for (int n = 0; n < bytes; ++n) out += char(value >> (8 * n)); }
+@@ -145,5 +153,6 @@ class Writer {
+   std::vector<Entry> entries_;
+   uint64_t offset_ = 0;
+   bool ok_ = true;
++  size_t private_left_out_ = 0;  // fix 255
+ };
+ }  // namespace xbox360ps5::log_zip
+diff --git a/include/xbox360ps5/saves_zip.hpp b/include/xbox360ps5/saves_zip.hpp
+index fd494f3..b210a6e 100644
+--- a/include/xbox360ps5/saves_zip.hpp
++++ b/include/xbox360ps5/saves_zip.hpp
+@@ -182,6 +182,7 @@ inline void Walk(const fs::path& dir, const std::string& rel, const std::string&
+     if (it->is_symlink(entry_ec) || entry_ec) continue;  // never followed
+     const std::string name = it->path().filename().string();
+     if (!SafeRelativeSegment(name)) continue;
++    if (net_share::IsPrivateFile(name)) continue;  // fix 255: never the network shares' passwords
+     const std::string path = rel + "/" + name;
+     if (it->is_directory(entry_ec) && !entry_ec) {
+       const bool type_level = depth == 0 || (depth == 1 && in_headers);
+diff --git a/platform/ps5/web_settings.cpp b/platform/ps5/web_settings.cpp
+index 8216d2e..92f4fc7 100644
+--- a/platform/ps5/web_settings.cpp
++++ b/platform/ps5/web_settings.cpp
+@@ -307,6 +307,7 @@ std::string Unescaped(const std::string& text) {
+ // could lead out of the folder.
+ bool LogName(const std::string& name) {
+   if (name.empty() || name.size() > 200 || name.front() == '.') return false;
++  if (net_share::IsPrivateFile(name)) return false;  // fix 255: never listed, served or zipped
+   for (const unsigned char c : name) if (c < 0x20 || c == 0x7F || c == '/' || c == '\\') return false;
+   return name.find("..") == std::string::npos &&
+          (name.size() > 4 && (!name.compare(name.size() - 4, 4, ".log") || !name.compare(name.size() - 4, 4, ".txt")));
+diff --git a/src/launcher.cpp b/src/launcher.cpp
+index 13a9a91..9be9f4c 100644
+--- a/src/launcher.cpp
++++ b/src/launcher.cpp
+@@ -3165,7 +3165,19 @@ void Launcher::Press(Key key) {
+         net_share_web::Tester::Get().Start(net->share_name);
+         break;
+       }
++      if (key == Key::up || key == Key::down) forget_pending_.clear();
+       if (key == Key::triangle && net) {
++        // Fix 255: forgetting a share (its address, user and password) asks first, as the settings
++        // page does: the first Triangle only says so; a second one within 3 s on the same row forgets it.
++        if (forget_pending_ != focused || time_ > forget_until_) {
++          forget_pending_ = focused;
++          forget_until_ = time_ + 3.0f;
++          path_error_ = Tr("Press Triangle again within 3 s to forget this network share (its address, user and password). Nothing on the share is deleted.");
++          XELOGI("LAUNCHER forgetting {} waits for a second Triangle", focused);
++          break;
++        }
++        forget_pending_.clear();
++        path_error_.clear();
+         auto shares = net_path::Shares();
+         const auto before = shares.size();
+         shares.erase(std::remove_if(shares.begin(), shares.end(),

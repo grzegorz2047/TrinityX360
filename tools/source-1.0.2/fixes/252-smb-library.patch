@@ -1,0 +1,727 @@
+diff --git a/include/xbox360ps5/launcher.hpp b/include/xbox360ps5/launcher.hpp
+index 9a2b4c9..64fd7a8 100644
+--- a/include/xbox360ps5/launcher.hpp
++++ b/include/xbox360ps5/launcher.hpp
+@@ -258,6 +258,9 @@ class Launcher {
+     drawer_ = drawer;
+   }
+   void Scan();
++  // Fix 252 (issue #89): the network shares were saved (the settings page): the game folders
++  // follow them and the library is scanned again.
++  void SharesChanged();
+   // Every game found, ordered by path (a stable order for unattended runs).
+   std::vector<std::filesystem::path> GamePaths() const;
+   // Every game found, as the shelf lists them (recently played first): a
+diff --git a/include/xbox360ps5/net_share_web.hpp b/include/xbox360ps5/net_share_web.hpp
+new file mode 100644
+index 0000000..2a6e6f2
+--- /dev/null
++++ b/include/xbox360ps5/net_share_web.hpp
+@@ -0,0 +1,277 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++// TrinityX360 fixes 252-253 (issue #89): adding, changing and testing network shares from the
++// launcher and the settings web page, shared by both.
++//
++// - The web page (its own thread) saves network-shares.txt and raises the changed flag; the
++//   launcher's loop takes it (TakeChanged) and makes the game folders follow (ApplyRoots: a share's
++//   root "/smb/<name>[/<folder>]" in, a removed share's roots out), then rescans.
++// - The page never gets a password back: SharesJson gives "password": true/false only, and a form
++//   with an empty password keeps the stored one.
++// - Tester runs "Test connection" off the caller's thread (a server that does not answer takes
++//   seconds) and keeps the last result per share.
++// - Describe and Translate give the results and reasons in the interface's language (Tr).
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include "xbox360ps5/i18n.hpp"
++#include "xbox360ps5/net_path_io.hpp"
++#include "xbox360ps5/net_share_store.hpp"
++
++namespace xbox360ps5::net_share_web {
++
++inline std::atomic<bool>& ChangedFlag() {
++  static std::atomic<bool> changed{false};
++  return changed;
++}
++inline void MarkChanged() { ChangedFlag().store(true); }
++inline bool TakeChanged() { return ChangedFlag().exchange(false); }
++
++// Reasons ApplyForm and Save give besides net_share::Validate's (English).
++inline constexpr char kNameTaken[] = "Another share already has this name.";
++inline constexpr char kTooMany[] = "At most 16 shares.";
++inline constexpr char kBadAddress[] = "The address must look like smb://server/share/folder.";
++inline constexpr char kNotSaved[] = "Could not save the network shares.";
++inline constexpr char kNoSuchShare[] = "No share of that name.";
++
++// An English reason in the interface's language.
++inline std::string Translate(const std::string& reason) {
++  if (reason == net_share::kBadName) return Tr("Enter a name of 1 to 32 characters: letters, digits, spaces, '-', '_' or '.'.");
++  if (reason == net_share::kBadServer) return Tr("Enter the server's IP address or name.");
++  if (reason == net_share::kBadShare) return Tr("Enter the share's name, without slashes.");
++  if (reason == net_share::kBadFolder) return Tr("The folder must be a path inside the share, such as Games/Xbox360.");
++  if (reason == net_share::kBadAccount) return Tr("The user name, domain or password is too long or has a line break.");
++  if (reason == kNameTaken) return Tr("Another share already has this name.");
++  if (reason == kTooMany) return Tr("At most 16 shares.");
++  if (reason == kBadAddress) return Tr("The address must look like smb://server/share/folder.");
++  if (reason == kNotSaved) return Tr("Could not save the network shares.");
++  if (reason == kNoSuchShare) return Tr("No share of that name.");
++  return reason;
++}
++
++// Game folders follow the shares: roots of shares that are gone (or whose name or folder
++// changed) leave, roots of shares not listed yet join at the end. Local folders, and folders
++// below a share's root the user added, stay. Returns whether the list changed.
++inline bool ApplyRoots(std::vector<std::string>& paths, const std::vector<net_share::Share>& shares) {
++  std::vector<std::string> wanted;
++  for (const auto& s : shares) wanted.push_back(net_share::RootPath(s));
++  std::vector<std::string> next;
++  bool changed = false;
++  for (const auto& path : paths) {
++    if (net_share::IsNetPath(path) && std::find(wanted.begin(), wanted.end(), path) == wanted.end()) {
++      bool below_root = false;
++      for (const auto& root : wanted) below_root = below_root || path.rfind(root + "/", 0) == 0;
++      if (!below_root) {
++        changed = true;
++        continue;
++      }
++    }
++    next.push_back(path);
++  }
++  for (const auto& root : wanted)
++    if (std::find(next.begin(), next.end(), root) == next.end()) {
++      next.push_back(root);
++      changed = true;
++    }
++  if (changed) paths = std::move(next);
++  return changed;
++}
++
++inline std::string JsonEscape(const std::string& text) {
++  std::string out = "\"";
++  for (unsigned char c : text) {
++    if (c == '"' || c == '\\') {
++      out += '\\';
++      out += char(c);
++    } else if (c < 0x20) {
++      char buffer[8];
++      std::snprintf(buffer, sizeof(buffer), "\\u%04x", c);
++      out += buffer;
++    } else {
++      out += char(c);
++    }
++  }
++  return out + "\"";
++}
++
++// "Test connection": one background run per share at a time; the last result stays.
++struct TestResult {
++  bool done = false;      // a result is there
++  bool running = false;
++  int32_t status = TXSM_OK;
++  int items = 0;          // entries in the share's folder
++  int milliseconds = 0;
++  bool folder_ok = false;
++  std::string message;    // the server's or the helper's own words (English, may be empty)
++};
++
++// The result in the interface's language ("" when the share was never tested).
++inline std::string Describe(const TestResult& r) {
++  if (r.running) return Tr("Testing the connection...");
++  if (!r.done) return {};
++  char text[300];
++  if (r.status == TXSM_OK && r.folder_ok) {
++    std::snprintf(text, sizeof(text), Tr("Connected: %d items in the folder (%d ms)"), r.items, r.milliseconds);
++    return text;
++  }
++  const char* reason = r.status == TXSM_EAUTH        ? Tr("user name or password refused")
++                       : r.status == TXSM_EHOST      ? Tr("server not reachable")
++                       : r.status == TXSM_ESHARE     ? Tr("share not found")
++                       : r.status == TXSM_ENOENT || (r.status == TXSM_OK && !r.folder_ok) ? Tr("folder not found")
++                       : r.status == TXSM_ETIMEDOUT  ? Tr("timed out")
++                       : r.status == TXSM_ENOHELPER  ? Tr("the network helper could not start (is the payload loader, elfldr, running?)")
++                                                     : Tr("connection error");
++  std::snprintf(text, sizeof(text), Tr("Not connected: %s"), reason);
++  std::string out = text;
++  if (!r.message.empty()) out += " (" + r.message + ")";
++  std::string redacted;
++  if (net_share::RedactLine(out, &redacted)) out = redacted;
++  return out;
++}
++
++class Tester {
++ public:
++  static Tester& Get() {
++    static Tester tester;
++    return tester;
++  }
++  void Start(const std::string& name) {
++    {
++      std::lock_guard<std::mutex> lock(state_->mutex);
++      auto& result = state_->results[name];
++      if (result.running) return;
++      result = TestResult{};
++      result.running = true;
++    }
++    auto state = state_;
++    std::thread([state, name] {
++      TestResult result;
++      result.done = true;
++      const auto started = std::chrono::steady_clock::now();
++      auto fs = net_path::Fs();
++      result.status = fs ? fs->Connect(name, &result.message) : TXSM_ENOTMOUNTED;
++      if (fs && result.status == TXSM_OK) {
++        std::string root;
++        for (const auto& s : net_path::Shares())
++          if (net_share::SameName(s.name, name)) root = net_share::RootPath(s);
++        std::vector<net_fs::EntryInfo> entries;
++        fs->Refresh();
++        result.folder_ok = fs->List(root, &entries);
++        result.items = int(entries.size());
++      }
++      result.milliseconds = int(std::chrono::duration_cast<std::chrono::milliseconds>(
++                                    std::chrono::steady_clock::now() - started)
++                                    .count());
++      std::lock_guard<std::mutex> lock(state->mutex);
++      state->results[name] = result;
++    }).detach();
++  }
++  TestResult Last(const std::string& name) const {
++    std::lock_guard<std::mutex> lock(state_->mutex);
++    auto found = state_->results.find(name);
++    return found == state_->results.end() ? TestResult{} : found->second;
++  }
++
++ private:
++  struct State {
++    std::mutex mutex;
++    std::map<std::string, TestResult> results;
++  };
++  std::shared_ptr<State> state_ = std::make_shared<State>();
++};
++
++// What the page shows: every share without its password, with its last test.
++inline std::string SharesJson(const std::vector<net_share::Share>& shares) {
++  std::string out = "{\"shares\":[";
++  for (size_t i = 0; i < shares.size(); ++i) {
++    const auto& s = shares[i];
++    const auto test = Tester::Get().Last(s.name);
++    if (i) out += ',';
++    out += "{\"name\":" + JsonEscape(s.name) + ",\"server\":" + JsonEscape(s.server) + ",\"share\":" +
++           JsonEscape(s.share) + ",\"folder\":" + JsonEscape(s.folder) + ",\"user\":" + JsonEscape(s.user) +
++           ",\"domain\":" + JsonEscape(s.domain) + ",\"password\":" + (s.password.empty() ? "false" : "true") +
++           ",\"security\":" + JsonEscape(net_share::SecurityName(s.security)) + ",\"root\":" +
++           JsonEscape(net_share::RootPath(s)) + ",\"testing\":" + (test.running ? "true" : "false") +
++           ",\"ok\":" + (test.done && test.status == TXSM_OK && test.folder_ok ? "true" : "false") +
++           ",\"test\":" + JsonEscape(Describe(test)) + "}";
++  }
++  return out + "]}";
++}
++
++// A form from the page (URL-decoded fields). action "save": add, or change the share named
++// `original`; action "remove": the share named `name`. An empty password keeps the stored one,
++// "clear_password=1" removes it; "url" (a pasted smb:// or \\server\share address) fills the
++// fields it holds. Returns "" when applied, else an English reason (Translate).
++inline std::string ApplyForm(const std::map<std::string, std::string>& form, std::vector<net_share::Share>& shares) {
++  auto get = [&](const char* key) {
++    auto found = form.find(key);
++    return found == form.end() ? std::string() : found->second;
++  };
++  const std::string action = get("action");
++  if (action == "remove") {
++    const std::string name = get("name");
++    for (auto it = shares.begin(); it != shares.end(); ++it)
++      if (net_share::SameName(it->name, name)) {
++        shares.erase(it);
++        return {};
++      }
++    return kNoSuchShare;
++  }
++  if (action != "save") return kNoSuchShare;
++  const std::string original = get("original");
++  net_share::Share* existing = nullptr;
++  for (auto& s : shares)
++    if (!original.empty() && net_share::SameName(s.name, original)) existing = &s;
++  if (!original.empty() && !existing) return kNoSuchShare;
++  net_share::Share next = existing ? *existing : net_share::Share{};
++  next.name = get("name");
++  next.server = get("server");
++  next.share = get("share");
++  auto folder = net_share::NormalizeFolder(get("folder"));
++  if (!folder) return net_share::kBadFolder;
++  next.folder = *folder;
++  next.user = get("user");
++  next.domain = get("domain");
++  const std::string password = get("password");
++  if (!password.empty()) next.password = password;
++  if (get("clear_password") == "1") next.password.clear();
++  const std::string security = get("security");
++  next.security = security == "sign"      ? net_share::Security::kSign
++                  : security == "encrypt" ? net_share::Security::kEncrypt
++                                          : net_share::Security::kAuto;
++  const std::string url = get("url");
++  if (!url.empty()) {
++    const std::string kept_password = next.password;
++    if (!net_share::ParseSmbUrl(url, next)) return kBadAddress;
++    if (next.password.empty()) next.password = password.empty() ? kept_password : password;
++    if (next.user.empty()) next.user = get("user");
++    if (next.name.empty()) next.name = next.share;
++  }
++  if (const auto reason = net_share::Validate(next); !reason.empty()) return reason;
++  for (const auto& s : shares)
++    if (&s != existing && net_share::SameName(s.name, next.name)) return kNameTaken;
++  if (!existing && shares.size() >= net_share::kMaxShares) return kTooMany;
++  if (existing)
++    *existing = next;
++  else
++    shares.push_back(next);
++  return {};
++}
++
++// Saves the shares and tells NetFs and the launcher. "" or an English reason.
++inline std::string Save(const std::vector<net_share::Share>& shares) {
++  if (!net_share::WriteStore(net_path::StoreFile(), shares)) return kNotSaved;
++  net_path::Reload();
++  MarkChanged();
++  return {};
++}
++
++}  // namespace xbox360ps5::net_share_web
+diff --git a/platform/ps5/web_settings.cpp b/platform/ps5/web_settings.cpp
+index feb61b1..8216d2e 100644
+--- a/platform/ps5/web_settings.cpp
++++ b/platform/ps5/web_settings.cpp
+@@ -41,6 +41,8 @@
+ #include <sys/stat.h>
+ #include <sys/time.h>
+ #include <unistd.h>
++#include <map>  // fix 253
++#include "xbox360ps5/net_share_web.hpp"  // fix 253: network shares (issue #89)
+ namespace xbox360ps5 {
+ namespace {
+ namespace fs = std::filesystem;
+@@ -113,11 +115,12 @@ function render(){
+   $('scope').innerHTML='<option value="">'+t.all+'</option>'+games.map(g=>'<option value="'+g.id+'">'+esc(g.name)+' ['+g.id+']</option>').join('');
+   $('scope').value=scope;
+   const cameraPT=(navigator.language||'en').toLowerCase().startsWith('pt');
+-  const names=state.categories.concat([t.logs,t.saves||'Saved data',t.uploadTab||'Upload',cameraPT?'Câmera':'Camera']);
++  const names=state.categories.concat([t.logs,t.saves||'Saved data',t.uploadTab||'Upload',cameraPT?'Câmera':'Camera',t.netTab||'Network']);
+   $('tabs').innerHTML=names.map((n,i)=>'<button class="'+(i==tab?'on':'')+'" data-tab="'+i+'">'+esc(n)+'</button>').join('');
+   if(tab==state.categories.length){logs();return;}
+   if(tab==state.categories.length+1){saves();return;}
+   if(tab==state.categories.length+2){uploadView();return;}
++  if(tab==state.categories.length+4){network();return;}
+   if(tab==state.categories.length+3){
+     $('list').innerHTML='<div class="option"><b>'+(cameraPT?'Câmera do celular':'Phone camera')+'</b><p>'+(cameraPT?'Use a câmera deste celular como sensor Kinect, direto pelo PS5. Na primeira vez, o celular instala o certificado do PS5.':'Use this phone\'s camera as the Kinect sensor, straight from the PS5. The first time, the phone installs the PS5 certificate.')+'</p><p><a id="cameraLink" style="color:#35d07f"></a></p></div>';
+     const link=$('cameraLink');link.textContent=cameraPT?'Usar câmera do celular':'Use phone camera';link.href='/camera?k='+encodeURIComponent(key);return;
+@@ -196,6 +199,46 @@ function uploadView(){
+     xhr.send(chosen);
+   };
+ }
++// Fix 253 (issue #89): network shares (SMB) for games on a NAS or a PC. The page never gets a
++// password back; an empty password field keeps the stored one.
++let netEdit=null;
++async function network(){
++  const t=state.text;let r;
++  try{r=await api('/api/shares');}catch(e){return;}
++  if(tab!=state.categories.length+4)return;
++  const shares=r.shares||[],cur=netEdit?shares.find(s=>s.name==netEdit):null;
++  const field=(id,label,value,type)=>'<p><b>'+esc(label)+'</b><br><input id="'+id+'" type="'+(type||'text')+'" autocapitalize="off" autocomplete="off" style="width:100%;box-sizing:border-box" value="'+esc(value||'')+'"></p>';
++  const sec=s=>['auto','sign','encrypt'].map((v,i)=>'<option value="'+v+'"'+(s==v?' selected':'')+'>'+esc([t.netAuto,t.netSign,t.netEncrypt][i])+'</option>').join('');
++  $('list').innerHTML='<div class="option"><b>'+esc(t.netTitle)+'</b><p>'+esc(t.netIntro)+'</p></div>'+
++    shares.map(s=>'<div class="option"><div class="top"><b>'+esc(s.name)+'</b></div><p>smb://'+esc(s.server)+'/'+esc(s.share)+(s.folder?'/'+esc(s.folder):'')+' · '+esc(s.user||t.netGuest)+'</p><p class="note">'+esc(s.root)+'</p>'+
++      (s.test?'<p style="color:'+(s.testing?'#9aa3b2':s.ok?'#35d07f':'#f0a67a')+'">'+esc(s.test)+'</p>':'')+
++      '<div style="display:flex;gap:8px;margin-top:8px"><button data-nettest="'+esc(s.name)+'">'+esc(t.netTest)+'</button><button data-netedit="'+esc(s.name)+'">'+esc(t.netEdit)+'</button><button data-netremove="'+esc(s.name)+'">'+esc(t.netRemove)+'</button></div></div>').join('')+
++    '<h3>'+esc(cur?t.netEdit+': '+cur.name:t.netNew)+'</h3><div class="option">'+
++    field('netUrl',t.netUrl,'')+field('netName',t.netName,cur?cur.name:'')+field('netServer',t.netServer,cur?cur.server:'')+
++    field('netShare',t.netShare,cur?cur.share:'')+field('netFolder',t.netFolder,cur?cur.folder:'')+field('netUser',t.netUser,cur?cur.user:'')+
++    field('netPassword',(cur&&cur.password)?t.netPassword+' ('+t.netPasswordKept+')':t.netPassword,'','password')+field('netDomain',t.netDomain,cur?cur.domain:'')+
++    '<p><b>'+esc(t.netSecurity)+'</b><br><select id="netSecurity" style="width:100%">'+sec(cur?cur.security:'auto')+'</select></p>'+
++    '<button class="btn" id="netSave">'+esc(t.netSave)+'</button>'+(cur?'<button class="btn" id="netCancel" style="background:#252c38;color:#f3f5f8;border-color:#3a4352">'+esc(t.netCancel)+'</button>':'')+
++    '<p id="netMsg"></p><p class="note">'+esc(t.netHelp)+'</p></div>';
++  const post=async fields=>{
++    const body=new URLSearchParams(fields).toString();
++    const x=await fetch('/api/shares',{method:'POST',headers:{'X-Key':key,'Content-Type':'application/x-www-form-urlencoded'},body});
++    let j={};try{j=await x.json();}catch(e){}
++    return x.status==200?'':(j.error||'?');
++  };
++  $('netSave').onclick=async()=>{
++    const v=id=>$(id).value;
++    const why=await post({action:'save',original:cur?cur.name:'',url:v('netUrl'),name:v('netName'),server:v('netServer'),share:v('netShare'),folder:v('netFolder'),user:v('netUser'),password:v('netPassword'),domain:v('netDomain'),security:v('netSecurity')});
++    if(why){$('netMsg').textContent=why;return;}
++    $('saved').textContent=t.netSaved;$('saved').classList.add('on');setTimeout(()=>$('saved').classList.remove('on'),1500);
++    netEdit=null;network();
++  };
++  if(cur)$('netCancel').onclick=()=>{netEdit=null;network();};
++  $('list').querySelectorAll('[data-nettest]').forEach(b=>b.onclick=async()=>{await post({action:'test',name:b.dataset.nettest});setTimeout(network,300);});
++  $('list').querySelectorAll('[data-netedit]').forEach(b=>b.onclick=()=>{netEdit=b.dataset.netedit;network();});
++  $('list').querySelectorAll('[data-netremove]').forEach(b=>b.onclick=async()=>{if(!confirm(t.netRemoveAsk))return;const why=await post({action:'remove',name:b.dataset.netremove});if(why)alert(why);network();});
++  if(shares.some(s=>s.testing))setTimeout(network,1500);
++}
+ function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+ $('tabs').onclick=e=>{if(e.target.dataset.tab!==undefined){tab=+e.target.dataset.tab;render();}};
+ $('scope').onchange=e=>{scope=e.target.value;render();};
+@@ -660,6 +703,34 @@ void Answer(int client) {
+     Send(client, written ? "200 OK" : "500 Internal Server Error", "application/json",
+          "{\"accepted\":" + std::to_string(accepted) + ",\"refused\":" + std::to_string(refused) +
+              ",\"saved\":" + std::to_string(hk::Count(set)) + ",\"total\":" + std::to_string(hk::kKeys) + "}");
++  } else if (target == "/api/shares" && method == "GET") {
++    // Fix 253 (issue #89): the network shares, never with a password.
++    Send(client, "200 OK", "application/json", net_share_web::SharesJson(net_path::Shares()));
++  } else if (target == "/api/shares" && method == "POST") {
++    // Fix 253: add, change, remove or test a share; only with the key in the X-Key header (a form
++    // on another site cannot send it), never in the startup's empty-key window.
++    if (key.empty() || Header(request, "X-Key").empty()) {
++      Send(client, "403 Forbidden", "application/json", "{\"error\":\"key\"}");
++      return;
++    }
++    std::map<std::string, std::string> form;
++    for (const char* name : {"action", "original", "name", "server", "share", "folder", "user", "password", "domain",
++                             "security", "url", "clear_password"})
++      form[name] = Unescaped(Parameter(body, name));
++    std::string reason;
++    if (form["action"] == "test") {
++      net_share_web::Tester::Get().Start(form["name"]);
++    } else {
++      auto shares = net_path::Shares();
++      reason = net_share_web::ApplyForm(form, shares);
++      if (reason.empty()) reason = net_share_web::Save(shares);
++    }
++    std::fill(form["password"].begin(), form["password"].end(), '\0');
++    if (reason.empty())
++      Send(client, "200 OK", "application/json", "{\"ok\":true}");
++    else
++      Send(client, "400 Bad Request", "application/json",
++           "{\"error\":" + JsonText(net_share_web::Translate(reason)) + "}");
+   } else if (target == "/api/state" && method == "GET") {
+     std::string copy;
+     { std::lock_guard<std::mutex> lock(mutex); copy = state; }
+diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
+index f35ede4..1032f27 100644
+--- a/src/canary_game_main.cpp
++++ b/src/canary_game_main.cpp
+@@ -214,6 +214,7 @@ int PictureState();  // 1: a picture with content was shown; -1: only black for
+ #include "xbox360ps5/picture_features.hpp"  // fix 213: integer scaling and scanlines
+ #include "xbox360ps5/elevate_probe.hpp"  // fix 186c: optional UID-0 elevation probe (issue #80)
+ #include "xbox360ps5/net_path_io.hpp"  // fix 250: games on a network share (issue #89)
++#include "xbox360ps5/net_share_web.hpp"  // fix 252: the settings page's network shares
+ #include "third_party/imgui/imgui.h"
+ #include <algorithm>
+ #include <atomic>
+@@ -1573,6 +1574,33 @@ std::string WebState(const xbox360ps5::Settings& global, std::vector<std::pair<s
+           ",\"uploadBusy\":" + JsonText(Tr("Close the running game before uploading files.")) +
+           ",\"uploadTooLarge\":" + JsonText(Tr("The file is too large.")) +
+           ",\"uploadNoSpace\":" + JsonText(Tr("Not enough free space.")) +
++          // Fix 253 (issue #89): the Network tab (SMB shares for games on a NAS or a PC).
++          ",\"netTab\":" + JsonText(Tr("Network")) +
++          ",\"netTitle\":" + JsonText(Tr("Games on a network share")) +
++          ",\"netIntro\":" + JsonText(Tr("Play games kept on a NAS or a PC: add its SMB share here. Its games appear in the library.")) +
++          ",\"netUrl\":" + JsonText(Tr("Or paste an address: smb://server/share/folder")) +
++          ",\"netName\":" + JsonText(Tr("Name")) +
++          ",\"netServer\":" + JsonText(Tr("Server (IP address)")) +
++          ",\"netShare\":" + JsonText(Tr("Share")) +
++          ",\"netFolder\":" + JsonText(Tr("Folder in the share (optional)")) +
++          ",\"netUser\":" + JsonText(Tr("User (empty: guest)")) +
++          ",\"netGuest\":" + JsonText(Tr("guest")) +
++          ",\"netPassword\":" + JsonText(Tr("Password")) +
++          ",\"netPasswordKept\":" + JsonText(Tr("saved; leave empty to keep it")) +
++          ",\"netDomain\":" + JsonText(Tr("Domain (optional)")) +
++          ",\"netSecurity\":" + JsonText(Tr("Security")) +
++          ",\"netAuto\":" + JsonText(Tr("Automatic")) +
++          ",\"netSign\":" + JsonText(Tr("Signing required")) +
++          ",\"netEncrypt\":" + JsonText(Tr("Encryption required")) +
++          ",\"netSave\":" + JsonText(Tr("Save")) +
++          ",\"netCancel\":" + JsonText(Tr("Cancel")) +
++          ",\"netNew\":" + JsonText(Tr("Add a share")) +
++          ",\"netEdit\":" + JsonText(Tr("Edit")) +
++          ",\"netRemove\":" + JsonText(Tr("Remove")) +
++          ",\"netRemoveAsk\":" + JsonText(Tr("Remove this share? Its games leave the library; nothing is deleted on the share.")) +
++          ",\"netTest\":" + JsonText(Tr("Test connection")) +
++          ",\"netSaved\":" + JsonText(Tr("Saved. The library is refreshed.")) +
++          ",\"netHelp\":" + JsonText(Tr("Not working? The share must allow SMB 2 or 3 (SMB 1 is not supported). Windows refuses guests: enter a user and password. Use the server's IP address. The payload loader (elfldr) must be running.")) +
+           ",\"uploadBadImage\":" + JsonText(Tr("The cover must be a JPEG or PNG image of at most 4096 x 4096 pixels.")) +
+           ",\"uploadBadType\":" + JsonText(Tr("This file type cannot be uploaded here.")) +
+           ",\"uploadFailed\":" + JsonText(Tr("The upload failed.")) +
+@@ -3650,6 +3678,9 @@ int main(int argc, char** argv) {
+         xbox360ps5::PublishWebState(WebState(global, launcher.Games(), running_id, running_name));
+       };
+       const auto apply_web = [&](bool in_game) {
++        // Fix 252 (issue #89): the page saved the network shares; the launcher's game folders
++        // follow them (during a game the flag waits for the launcher).
++        if (!in_game && xbox360ps5::net_share_web::TakeChanged()) launcher.SharesChanged();
+         auto changes = xbox360ps5::TakeWebChanges();
+         // Fix 27: a drive picked in the "where to save" window becomes the game's own Save
+         // drive (its settings sheet shows it; "General" there forgets it).
+diff --git a/src/covers.cpp b/src/covers.cpp
+index 766cc1c..2c48e52 100644
+--- a/src/covers.cpp
++++ b/src/covers.cpp
+@@ -25,6 +25,7 @@ extern "C" int sceNetResolverStartNtoa(int resolver, const char* host, in_addr*
+                                        int retries, int flags);
+ extern "C" int sceNetResolverDestroy(int resolver);
+ #endif
++#include "xbox360ps5/net_path_io.hpp"  // fix 252: headers of games on a network share
+ namespace xbox360ps5 {
+ namespace {
+ namespace fs = std::filesystem;
+@@ -53,6 +54,11 @@ bool ReadAt(std::FILE* file, uint64_t offset, size_t size, std::vector<uint8_t>&
+   if (fseeko(file, off_t(offset), SEEK_SET)) return false;
+   return std::fread(out.data(), 1, size, file) == size;
+ }
++// Fix 252: the same from a file that may be on a network share.
++bool ReadAt(net_path::Reader& file, uint64_t offset, size_t size, std::vector<uint8_t>& out) {
++  out.resize(size);
++  return file.ReadExact(offset, out.data(), size);
++}
+ 
+ // One A record for host straight from a public DNS server, over UDP. The
+ // console's own DNS is often a jailbreak helper that blocks or redirects
+@@ -232,8 +238,8 @@ std::string ChooseCover(const std::string& json) {
+ namespace {
+ // The XEX2 header (header_size bytes, at most 1 MiB) of an executable, empty when none.
+ std::vector<uint8_t> XexHeader(const fs::path& xex) {
+-  std::FILE* file = std::fopen(xex.c_str(), "rb");
+-  if (!file) return {};
++  net_path::Reader file(xex);  // fix 252: local, or on a network share
++  if (!file.ok()) return {};
+   std::vector<uint8_t> header;
+   if (ReadAt(file, 0, 24, header)) {
+     const uint32_t size = std::min<uint32_t>(BE32(&header[8]), 1u << 20);
+@@ -241,14 +247,13 @@ std::vector<uint8_t> XexHeader(const fs::path& xex) {
+   } else {
+     header.clear();
+   }
+-  std::fclose(file);
+   return header;
+ }
+ 
+ // The XEX2 header of the default.xex inside a disc image (XDVDFS), empty when none.
+ std::vector<uint8_t> IsoXexHeader(const fs::path& iso) {
+-  std::FILE* file = std::fopen(iso.c_str(), "rb");
+-  if (!file) return {};
++  net_path::Reader file(iso);  // fix 252: local, or on a network share
++  if (!file.ok()) return {};
+   std::vector<uint8_t> found;
+   std::vector<uint8_t> sector;
+   // The game partition starts at one of these offsets (plain XDVDFS, XGD1, XGD2, XGD3).
+@@ -283,7 +288,6 @@ std::vector<uint8_t> IsoXexHeader(const fs::path& iso) {
+     }
+     break;
+   }
+-  std::fclose(file);
+   return found;
+ }
+ }  // namespace
+diff --git a/src/launcher.cpp b/src/launcher.cpp
+index f50fa89..fccac9f 100644
+--- a/src/launcher.cpp
++++ b/src/launcher.cpp
+@@ -125,6 +125,9 @@ extern "C" int sceSystemServiceParamGetInt(int parameter_id, int* value);
+ #include "xenia/kernel/xam/storage_devices.h"  // fix 27: the save drive setting
+ #include <memory>  // fix 207
+ #include <mutex>  // fix 207
++#include "xbox360ps5/net_path_io.hpp"  // fix 252: games on a network share (issue #89)
++#include "xbox360ps5/net_share_web.hpp"  // fix 252
++#include "xbox360ps5/web_settings.hpp"  // fix 252: the page's address, where shares are added
+ namespace xbox360ps5 {
+ namespace {
+ // Fix 207 (issue #27): Favorites (<data>/favorites.txt) and the Requires Kinect filter.
+@@ -544,12 +547,12 @@ uint32_t BE32(const uint8_t* p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) <
+ // Fix 239: and the disc number and count (Games on Demand: one package per disc of a game).
+ struct Package { std::string name, title_id; std::vector<uint8_t> thumbnail; bool game = false; unsigned disc = 0, discs = 0; };
+ bool ReadPackage(const fs::path& path, Package& package) {
+-  std::FILE* file = std::fopen(path.c_str(), "rb");
+-  if (!file) return false;
+-  std::vector<uint8_t> header(0x971A);
+-  const size_t got = std::fread(header.data(), 1, header.size(), file);
+-  std::fclose(file);
++  // Fix 252: through net_path, which reads a local file as before or one on a network share.
++  std::vector<uint8_t> header;
++  if (!net_path::ReadHead(path, 0x971A, header)) return false;
++  const size_t got = header.size();
+   if (got < 0x1800) return false;
++  header.resize(0x971A);
+   if (std::memcmp(header.data(), "LIVE", 4) && std::memcmp(header.data(), "PIRS", 4) &&
+       std::memcmp(header.data(), "CON ", 4)) return false;
+   // Content types that are something to run: arcade, demos, Games on Demand,
+@@ -1238,6 +1241,14 @@ int Launcher::LoadCover(const std::vector<uint8_t>& bytes) {
+ // time are the same, else decoded (and timed). -1 when the file is missing, empty or no picture.
+ int Launcher::CoverFromFile(const fs::path& file, std::vector<uint8_t>& bytes) {
+   if (!drawer_) return -1;
++  if (net_path::IsNet(file)) {
++    // Fix 252: a cover beside a game on a network share (known absent from the folder's listing
++    // without asking the share again).
++    const auto info = net_path::Stat(file);
++    if (!info || info->directory || info->size > (8u << 20) || !net_path::ReadHead(file, size_t(info->size), bytes))
++      return -1;
++    return CoverFromBytes(file.string(), bytes);
++  }
+   const auto decode = [&]() -> int {
+     const auto start = std::chrono::steady_clock::now();
+     const int made = LoadCover(bytes);
+@@ -1320,6 +1331,12 @@ uint64_t LibrarySignature(const std::vector<std::string>& roots) {
+     std::error_code error;
+     const auto identity = NormalizeGamePath(root.generic_string());
+     if (identity.empty() || !seen_roots.insert(identity).second) continue;
++    // Fix 252: a network share is not walked for this check (it would read the share each time);
++    // it is scanned when the library is opened or refreshed.
++    if (net_path::IsNet(root)) {
++      mix(identity, 2);
++      continue;
++    }
+     if (const auto directory = DirectoryIdentity(root); directory && !seen_directories.insert(*directory).second) continue;
+     const bool visible = fs::is_directory(root, error);
+     mix(identity, visible ? 1 : 0);
+@@ -1423,6 +1440,7 @@ static void ImportContentFolder() {
+ 
+ void Launcher::Scan() {
+   ImportContentFolder();
++  net_path::Refresh();  // fix 252: a rescan reads the network shares' folders again
+   // The game that is selected stays selected when the list is rebuilt. It is
+   // found again by its path: the old positions mean nothing in the new list.
+   const std::string keep = Kept();  // fix 112: a selected group is kept too
+@@ -1557,12 +1575,62 @@ void Launcher::Scan() {
+       }
+     }
+   };
++  // Fix 252 (issue #89): a game folder on a network share, walked through NetFs (one listing per
++  // folder, cached for the scan). The same kinds as on a drive: extracted games (default.xex),
++  // .iso images and GOD/STFS packages. Discs of an extracted set are not grouped there.
++  const std::function<void(const fs::path&, int, const fs::path&)> scan_net =
++      [&](const fs::path& directory, int depth, const fs::path& root) {
++    const auto entries = net_path::List(directory);
++    XELOGI("LAUNCHER network folder {} entries {}", directory.string(), entries.size());
++    fs::path executable;
++    int executables = 0;
++    for (const auto& entry : entries) {
++      if (entry.directory || Lower(fs::path(entry.name).extension().string()) != ".xex") continue;
++      ++executables;
++      if (Lower(entry.name) == "default.xex") { executable = directory / entry.name; executables = 1; break; }
++      executable = directory / entry.name;
++    }
++    if (executables == 1) {
++      const std::string name = directory == root ? Tr("Game in ") + root.filename().string() : directory.filename().string();
++      add({name, executable, "XEX", directory.string()}, {});
++      if (directory != root) return;  // Nothing below a game is another game.
++    }
++    for (const auto& entry : entries) {
++      const fs::path path = directory / entry.name;
++      const std::string extension = Lower(path.extension().string());
++      if (entry.directory) {
++        if (depth < 6 && extension != ".data") scan_net(path, depth + 1, root);
++      } else if (extension == ".iso") {
++        GameEntry game{path.stem().string(), path, "ISO", directory.string()};
++        game.size = SizeText(entry.size);
++        game_bytes[path.string()] = entry.size;  // fix 112f
++        add(std::move(game), {});
++      } else if (extension.empty() || extension == ".xbla" || extension == ".god") {
++        Package package;
++        if (!library_groups::GamePackageFolder(directory.filename().string())) continue;  // fix 112d
++        if (!ReadPackage(path, package) || !package.game) continue;
++        GameEntry game{package.name.empty() ? path.filename().string() : package.name, path, "GOD/STFS", directory.string()};
++        game.title_id = package.title_id;
++        if (package.discs >= 2) game.disc = package.disc;  // fix 239
++        game_bytes[path.string()] = entry.size;  // fix 112f
++        add(std::move(game), package.thumbnail);
++      }
++    }
++  };
+   std::set<std::string> seen_directories;  // fix 60: one directory, scanned once
+   for (const auto& configured : settings_.game_paths) {
+     const fs::path root(configured);
+     std::error_code error;
+     const auto identity = NormalizeGamePath(root.generic_string());
+     if (identity.empty() || !seen_roots.insert(identity).second) continue;
++    if (net_path::IsNet(root)) {  // fix 252
++      const auto info = net_path::Stat(root);
++      const bool visible = info && info->directory;
++      XELOGI("LAUNCHER root {} {} (network share)", root.string(), visible ? "visible" : "not visible");
++      scanning_root = root.string();
++      if (visible) scan_net(root, 0, root);
++      continue;
++    }
+     if (const auto directory = DirectoryIdentity(root); directory && !seen_directories.insert(*directory).second) {
+       XELOGI("LAUNCHER root {} is the same folder as one already scanned", root.string());
+       continue;
+@@ -3076,6 +3144,25 @@ void Launcher::Press(Key key) {
+       const int rows = int(settings_.game_paths.size());
+       if (key == Key::up && rows) path_row_ = (path_row_ + rows - 1) % rows;
+       if (key == Key::down && rows) path_row_ = (path_row_ + 1) % rows;
++      // Fix 252: on a network share, X tests the connection (in the background) and Triangle also
++      // forgets the share (its address and password).
++      const std::string focused = rows ? settings_.game_paths[size_t(path_row_)] : std::string();
++      const auto net = net_path::IsNet(focused) ? net_share::SplitNetPath(focused) : std::nullopt;
++      if (key == Key::cross && net) {
++        net_share_web::Tester::Get().Start(net->share_name);
++        break;
++      }
++      if (key == Key::triangle && net) {
++        auto shares = net_path::Shares();
++        const auto before = shares.size();
++        shares.erase(std::remove_if(shares.begin(), shares.end(),
++                                    [&](const net_share::Share& s) { return net_share::RootPath(s) == focused; }),
++                     shares.end());
++        if (shares.size() != before) {
++          const auto reason = net_share_web::Save(shares);
++          if (!reason.empty()) path_error_ = net_share_web::Translate(reason);
++        }
++      }
+       if (key == Key::square || key == Key::cross) {
+         browser_path_ = key == Key::cross && rows ? fs::path(settings_.game_paths[size_t(path_row_)]) : fs::path("/mnt");
+         std::error_code error;
+@@ -5637,6 +5724,16 @@ void Launcher::DrawPaths(Canvas& c) {
+     c.Fill(x + 40, y, 780, 58, focused ? kSurfaceHigh : kSurface, 1, 8);
+     if (focused) c.Edge(x + 40, y, 780, 58, kAccent, 0.9f, 8);
+     c.Text(settings_.game_paths[size_t(n)], x + 56, y + 5, 20, kText, 1, 0, 744);
++    if (net_path::IsNet(settings_.game_paths[size_t(n)])) {
++      // Fix 252: a network share; its state is what the last test found (never read while drawing).
++      const auto split = net_share::SplitNetPath(settings_.game_paths[size_t(n)]);
++      const auto test = net_share_web::Tester::Get().Last(split ? split->share_name : std::string());
++      const bool good = test.done && test.status == TXSM_OK && test.folder_ok;
++      const std::string state = test.done || test.running ? net_share_web::Describe(test)
++                                                          : std::string(Tr("Network share: press X to test the connection"));
++      c.Text(state, x + 56, y + 31, 20, !test.done || test.running ? kMuted : good ? kAccent : kWarning, 1, 0, 744);
++      continue;
++    }
+     std::error_code error;
+     const bool visible = fs::is_directory(settings_.game_paths[size_t(n)], error);
+     c.Text(visible ? Tr("Available") : Tr("Disconnected or unavailable"), x + 56, y + 31, 20, visible ? kAccent : kMuted);
+@@ -5644,10 +5741,30 @@ void Launcher::DrawPaths(Canvas& c) {
+   if (!count) c.Text(Tr("No folders configured."), x + 56, 240, 24, kMuted);
+   if (!path_error_.empty()) c.Wrapped(path_error_, x + 56, 868, 20, kWarning, 750);
+   c.Wrapped(Tr("Removing a location does not delete games. Logs: /download0/xbox360ps5/LOGS"), x + 56, 920, 20, kMuted, 750);
++  // Fix 252: network shares are added on the settings page (a password is easier to type there).
++  const std::string page = WebSettingsPlainAddress();
++  c.Wrapped(std::string(Tr("Games on a NAS or a PC (SMB network share): add the share on the settings page, Network tab")) +
++                (page.empty() ? std::string(".") : ": " + page),
++            x + 56, 810, 20, kBody, 750);
++  const bool on_share = path_row_ < count && net_path::IsNet(settings_.game_paths[size_t(path_row_)]);
+   float hint = c.Hint('s', Tr("Add"), x + 56, 1004);
++  if (on_share) hint = c.Hint('x', Tr("Test connection"), hint, 1004);
+   hint = c.Hint('t', Tr("Remove"), hint, 1004);
+   c.Hint('o', Tr("Back"), hint, 1004);
+ }
++
++void Launcher::SharesChanged() {
++  auto paths = settings_.game_paths;
++  if (net_share_web::ApplyRoots(paths, net_path::Shares())) {
++    if (WriteGamePaths(UserData() / "game_paths.txt", paths)) {
++      settings_.game_paths = std::move(paths);
++      path_row_ = std::max(0, std::min(path_row_, int(settings_.game_paths.size()) - 1));
++    } else {
++      path_error_ = Tr("Could not save game folders.");
++    }
++  }
++  Scan();
++}
+ void Launcher::DrawFolders(Canvas& c) {
+   const float x = 1920 - 860 * sheet_;
+   c.Fill(x, 0, 860, 1080, kSheet, 0.98f);

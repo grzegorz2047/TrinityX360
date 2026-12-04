@@ -95,6 +95,21 @@ def main():
     lapy = out_dir / 'lapy.elf'
     if lapy.exists():
         shutil.copy2(lapy, app / 'lapy.elf')
+    # Fixes 250-251 (issue #89): the network-share helper, a separate LGPL program, at
+    # /app0/smb-helper.elf, with libsmb2's licence texts and the helper's notice beside it.
+    smb_helper = out_dir / 'smb-helper.elf'
+    if smb_helper.exists():
+        shutil.copy2(smb_helper, app / 'smb-helper.elf')
+        notes = out_dir / 'smb-helper'
+        for name, target in (('LIBSMB2-LGPL-2.1.txt', 'LIBSMB2-LGPL-2.1.txt'),
+                             ('LIBSMB2-COPYING.txt', 'LIBSMB2-COPYING.txt'),
+                             ('NOTICE.md', 'SMB-HELPER-NOTICE.md')):
+            if (notes / name).exists():
+                (app / 'licenses').mkdir(parents=True, exist_ok=True)
+                shutil.copy2(notes / name, app / 'licenses' / target)
+        print('smb-helper.elf (network shares, fix 251) copied with its licence files')
+    else:
+        print('no smb-helper.elf in the artifact: network shares will say the helper is missing')
     for f in langs:
         shutil.copy2(f, app / 'assets/lang' / f.name)
     # Fix 155c: this repository's own game patches (assets/patches, e.g. GTA V's audio fix) as the

@@ -1,0 +1,283 @@
+diff --git a/include/xbox360ps5/net_fs.hpp b/include/xbox360ps5/net_fs.hpp
+index 4c23a06..7942e29 100644
+--- a/include/xbox360ps5/net_fs.hpp
++++ b/include/xbox360ps5/net_fs.hpp
+@@ -11,11 +11,13 @@
+ // every network round trip it waits for is a stall. NetFs keeps one RAM pool of fixed blocks
+ // (256 KiB) and reads ahead of each sequential stream:
+ // - a file has up to 4 streams (GTA IV reads several regions of one ISO in turn); a read that
+-//   continues a stream grows its window from 1 MiB up to the limit, which follows the measured
+-//   throughput (about 250 ms of data, 1-16 MiB), so Wi-Fi gets a deeper buffer by itself;
++//   continues a stream reads ahead as far as the stream has read so far (fix 254e: at least one
++//   block, at most the limit, which follows the measured throughput: about 250 ms of data,
++//   256 KiB-16 MiB), so a short run of reads is not followed by megabytes the game never reads;
+ // - the window is fetched in the background as contiguous requests of up to 1 MiB; the guest only
+ //   waits for a block that is neither in the pool nor already asked for, and a read of a block
+-//   already in flight waits for that answer instead of asking again;
++//   already in flight waits for that answer instead of asking again; the blocks a read waits for
++//   go to the helper marked urgent (fix 254e), and it sends them before queued read-ahead;
+ // - a read that continues no stream fetches only its own blocks;
+ // - the pool is bounded (64 MiB by default); blocks in use or in flight are never evicted.
+ // A read gives up after 20 s (a share that went away) and fails with ETIMEDOUT instead of hanging
+@@ -47,6 +49,7 @@
+ 
+ #define XBOX360PS5_NETFS_ASK_AGAIN 1  // fix 254b, for its host checks
+ #define XBOX360PS5_NETFS_DEMAND_PIN 1  // fix 254c, for its host check
++#define XBOX360PS5_NETFS_READ_AHEAD_TUNED 1  // fix 254e, for its host checks
+ 
+ namespace xbox360ps5::net_fs {
+ 
+@@ -72,7 +75,8 @@ class Link {
+   virtual void Close(uint32_t handle) = 0;
+   using ReadDone = std::function<void(int32_t status, std::vector<uint8_t>&& data)>;
+   // `done` runs exactly once, on the link's thread or (on an immediate failure) inline.
+-  virtual void Read(uint32_t handle, uint64_t offset, uint32_t length, ReadDone done) = 0;
++  // `urgent` (fix 254e): a guest read waits for it; read-ahead is not urgent.
++  virtual void Read(uint32_t handle, uint64_t offset, uint32_t length, bool urgent, ReadDone done) = 0;
+   // Changes whenever the helper connection is replaced: handles and mounts from before are void.
+   virtual uint64_t Generation() const = 0;
+ };
+@@ -80,10 +84,19 @@ class Link {
+ struct Config {
+   size_t block = 256 * 1024;
+   size_t budget = 64 * 1024 * 1024;
+-  size_t min_window = 1024 * 1024;
++  // Fix 254e: a stream reads ahead as far as it has read (ramp x that), from min_window to the
++  // limit. Was: 1 MiB, doubled on every read, so three small reads of GTA IV fetched 3+ MiB ahead and
++  // about 2/3 of the network went to read-ahead the game never read (1.0.9-work-fix254c, Wi-Fi).
++  size_t min_window = 256 * 1024;
++  double ramp = 1.0;
+   size_t max_window = 16 * 1024 * 1024;
+   size_t max_request = TXSM_MAX_READ;
+   size_t max_in_flight = 24 * 1024 * 1024;
++  // Fix 254e: read-ahead stops at about this much data in flight (from the measured rate, at least
++  // min_ahead_in_flight, at most max_in_flight): a game read of a block asked for as read-ahead waits
++  // for the read-ahead queued at the helper before it, which only urgent reads skip.
++  double ahead_in_flight_seconds = 0.5;
++  size_t min_ahead_in_flight = 2 * 1024 * 1024;
+   int streams = 4;
+   double window_seconds = 0.25;
+   std::chrono::milliseconds read_timeout{20000};
+@@ -109,21 +122,22 @@ struct Stats {
+   uint64_t retries = 0;
+   uint64_t failures = 0;
+   uint64_t asked_again = 0;  // fix 254b: blocks asked for again after no answer
++  uint64_t streams = 0;      // fix 254e: sequential streams that read ahead (two reads or more)
+ };
+ 
+ inline std::string FormatReport(const Stats& s, double seconds) {
+   constexpr double kMiB = 1024.0 * 1024.0;
+-  char line[400];
++  char line[440];
+   const double ready = s.guest_bytes ? 100.0 * double(s.ready_bytes) / double(s.guest_bytes) : 100.0;
+   const double avg_ms = s.waits ? double(s.wait_ns) / double(s.waits) / 1e6 : 0.0;
+   std::snprintf(line, sizeof(line),
+                 "Network share: read %.0f MiB (%.0f%% without waiting), guest waits %llu (avg %.1f ms, max %.0f ms), "
+-                "network %.0f MiB at %.1f MiB/s, read ahead but unused %.0f MiB, retries %llu, failures %llu, asked again %llu",
++                "network %.0f MiB at %.1f MiB/s, read ahead but unused %.0f MiB, retries %llu, failures %llu, asked again %llu, streams %llu",
+                 double(s.guest_bytes) / kMiB, ready, static_cast<unsigned long long>(s.waits), avg_ms,
+                 double(s.wait_max_ns) / 1e6, double(s.net_bytes) / kMiB,
+                 seconds > 0 ? double(s.net_bytes) / kMiB / seconds : 0.0, double(s.unused_bytes) / kMiB,
+                 static_cast<unsigned long long>(s.retries), static_cast<unsigned long long>(s.failures),
+-                static_cast<unsigned long long>(s.asked_again));
++                static_cast<unsigned long long>(s.asked_again), static_cast<unsigned long long>(s.streams));
+   return line;
+ }
+ 
+@@ -141,6 +155,7 @@ class File {
+  private:
+   friend class NetFs;
+   struct Stream {
++    uint64_t start = 0;  // fix 254e: where the stream began
+     uint64_t next = 0;
+     uint64_t window = 0;
+     uint64_t used = 0;
+@@ -507,6 +522,12 @@ class NetFs {
+     return std::clamp(size_t(want), config_.min_window, config_.max_window);
+   }
+ 
++  // mutex_ held. Fix 254e: how much read-ahead may be in flight (about ahead_in_flight_seconds of data).
++  size_t AheadInFlightLimitLocked() const {
++    const double want = rate_ * config_.ahead_in_flight_seconds;
++    return std::clamp(size_t(want), std::min(config_.min_ahead_in_flight, config_.max_in_flight), config_.max_in_flight);
++  }
++
+   // mutex_ held. Matches a read to a stream and returns how far past its end to read ahead.
+   uint64_t StreamWindowLocked(File& file, uint64_t offset, uint64_t length) {
+     const uint64_t block = config_.block;
+@@ -527,12 +548,18 @@ class NetFs {
+       }
+       *slot = {};
+       slot->live = true;
++      slot->start = offset;
+       slot->next = offset + length;
+       slot->used = ++file.stream_tick_;
+       return 0;
+     }
+-    match->window = std::min<uint64_t>(std::max<uint64_t>(match->window * 2, config_.min_window), WindowLimitLocked());
++    if (!match->window) ++stats_.streams;
++    match->start = std::min(match->start, offset);
+     match->next = std::max(match->next, offset + length);
++    // Fix 254e: as far ahead as the stream has read (at least min_window, at most the limit).
++    const double read = double(match->next - match->start) * config_.ramp;
++    match->window = std::clamp<uint64_t>(uint64_t(read), config_.min_window,
++                                         std::max<uint64_t>(config_.min_window, WindowLimitLocked()));
+     match->used = ++file.stream_tick_;
+     return match->window;
+   }
+@@ -540,13 +567,14 @@ class NetFs {
+   struct Request {
+     uint32_t handle;
+     uint64_t first, count;  // blocks
++    bool urgent = false;    // fix 254e: a read waits for it (not read-ahead)
+   };
+ 
+   // mutex_ held. Marks missing blocks in [first, last] pending and groups them into requests.
+   // Read-ahead blocks stop at the in-flight and pool limits; demand blocks always go out.
+   void PlanLocked(File& file, uint64_t first, uint64_t last, bool ahead, std::vector<Request>* out) {
+     const uint64_t per_request = std::max<uint64_t>(1, config_.max_request / config_.block);
+-    Request run{file.handle_, 0, 0};
++    Request run{file.handle_, 0, 0, !ahead};
+     for (uint64_t index = first; index <= last; ++index) {
+       const Key key{file.uid_, index};
+       auto found = blocks_.find(key);
+@@ -569,7 +597,7 @@ class NetFs {
+           ++run.count;
+         } else {
+           if (run.count) out->push_back(run);
+-          run = {file.handle_, index, 1};
++          run = {file.handle_, index, 1, !ahead};
+         }
+         continue;
+       }
+@@ -579,7 +607,7 @@ class NetFs {
+         missing = true;
+       }
+       if (missing && ahead &&
+-          (in_flight_bytes_ + config_.block > config_.max_in_flight || !MakeRoomLocked(config_.block))) {
++          (in_flight_bytes_ + config_.block > AheadInFlightLimitLocked() || !MakeRoomLocked(config_.block))) {
+         missing = false;
+         index = last;  // stop reading ahead here
+       }
+@@ -596,7 +624,7 @@ class NetFs {
+           ++run.count;
+         } else {
+           if (run.count) out->push_back(run);
+-          run = {file.handle_, index, 1};
++          run = {file.handle_, index, 1, !ahead};
+         }
+       } else if (run.count) {
+         out->push_back(run);
+@@ -621,7 +649,7 @@ class NetFs {
+       }
+       const uint64_t uid = file->uid_;
+       const uint64_t first = r.first, count = r.count;
+-      link_->Read(r.handle, offset, uint32_t(length),
++      link_->Read(r.handle, offset, uint32_t(length), r.urgent,
+                   [shared, uid, first, count, length](int32_t status, std::vector<uint8_t>&& data) {
+                     std::lock_guard<std::mutex> lock(shared->mutex);
+                     if (NetFs* fs = shared->owner) fs->Complete(uid, first, count, length, status, std::move(data));
+@@ -752,7 +780,14 @@ class NetFs {
+       if (!planned_ahead && window) {
+         planned_ahead = true;
+         const uint64_t ahead_last = std::min(last_block, (offset + length - 1 + window) / block);
+-        if (ahead_last > last) PlanLocked(*file, last + 1, ahead_last, true, &requests);
++        // Fix 254e: topped up only once less than half the window is still ahead (there or asked
++        // for), then all of it: requests of up to 1 MiB instead of one block per few reads.
++        uint64_t first_missing = last + 1;
++        while (first_missing <= ahead_last && blocks_.count(Key{file->uid_, first_missing}) &&
++               blocks_[Key{file->uid_, first_missing}].state != BlockState::kFailed)
++          ++first_missing;
++        const bool low = (first_missing - (last + 1)) * block < std::max<uint64_t>(window / 2, block);
++        if (ahead_last >= first_missing && low) PlanLocked(*file, first_missing, ahead_last, true, &requests);
+       }
+       if (!requests.empty()) {
+         lock.unlock();
+diff --git a/include/xbox360ps5/net_fs_link.hpp b/include/xbox360ps5/net_fs_link.hpp
+index 5ed4329..31afe06 100644
+--- a/include/xbox360ps5/net_fs_link.hpp
++++ b/include/xbox360ps5/net_fs_link.hpp
+@@ -240,7 +240,7 @@ class HelperLink : public Link {
+     Send(TXSM_CLOSE, payload, sizeof(payload), nullptr, /*connect=*/false);
+   }
+ 
+-  void Read(uint32_t handle, uint64_t offset, uint32_t length, ReadDone done) override {
++  void Read(uint32_t handle, uint64_t offset, uint32_t length, bool urgent, ReadDone done) override {
+     if (length > TXSM_MAX_READ) {
+       done(TXSM_ETOOBIG, {});
+       return;
+@@ -264,7 +264,8 @@ class HelperLink : public Link {
+                status = TXSM_EPROTO;
+            }
+            (*shared_done)(status, std::move(bytes));
+-         });
++         },
++         /*connect=*/true, urgent ? uint16_t(TXSM_FLAG_URGENT) : uint16_t(0));  // fix 254e
+   }
+ 
+   // Asks a running helper to exit (the launcher's "restart helper"; host checks).
+@@ -332,7 +333,8 @@ class HelperLink : public Link {
+ 
+   // Sends one request; `handler` gets the answer (or TXSM_EIO when the link is lost first).
+   // Returns the id (0 when it failed at once; the handler has then run already).
+-  uint32_t Send(uint16_t type, const uint8_t* payload, size_t size, Handler handler, bool connect = true) {
++  uint32_t Send(uint16_t type, const uint8_t* payload, size_t size, Handler handler, bool connect = true,
++                uint16_t flags = 0) {
+     int fd = -1;
+     uint32_t id = 0;
+     {
+@@ -351,7 +353,7 @@ class HelperLink : public Link {
+       pending_[id] = Pending{std::move(handler), type, std::chrono::steady_clock::now()};
+     }
+     uint8_t header[TXSM_HEADER_SIZE];
+-    txsm_header_write(header, type, id, uint32_t(size));
++    txsm_header_write_flags(header, type, flags, id, uint32_t(size));
+     bool sent;
+     {
+       std::lock_guard<std::mutex> lock(send_mutex_);
+diff --git a/include/xbox360ps5/smb_protocol.h b/include/xbox360ps5/smb_protocol.h
+index 797aad0..2f8cce8 100644
+--- a/include/xbox360ps5/smb_protocol.h
++++ b/include/xbox360ps5/smb_protocol.h
+@@ -20,6 +20,8 @@
+  *                                                          count x (str name, u8 kind, u64 size, u64 mtime)
+  *   OPEN     u32 share, str path                        -> u32 handle, u64 size, u64 mtime
+  *   READ     u32 handle, u64 offset, u32 length         -> u32 count, count bytes
++ *            header flag TXSM_FLAG_URGENT (fix 254e): the guest waits for this read; the helper sends
++ *            it before queued reads without the flag (read-ahead). A helper from before ignores it.
+  *   CLOSE    u32 handle                                 -> (status only)
+  *   PING     (empty)                                    -> (status only)
+  *   SHUTDOWN (empty)                                    -> (status only), then the helper exits
+@@ -42,6 +44,7 @@
+ #define TXSM_MAX_PAYLOAD (TXSM_MAX_READ + 64u)
+ #define TXSM_MAX_STRING 1024u
+ #define TXSM_MAX_LIST 8192u
++#define TXSM_FLAG_URGENT 0x0001u /* READ only (fix 254e) */
+ 
+ enum txsm_type {
+   TXSM_HELLO = 1,
+@@ -193,16 +196,21 @@ static inline const uint8_t* txsm_get_bytes(txsm_cursor* c, size_t n) {
+   return p;
+ }
+ 
+-static inline void txsm_header_write(uint8_t out[TXSM_HEADER_SIZE], uint16_t type, uint32_t id,
+-                                     uint32_t length) {
++static inline void txsm_header_write_flags(uint8_t out[TXSM_HEADER_SIZE], uint16_t type, uint16_t flags,
++                                           uint32_t id, uint32_t length) {
+   txsm_cursor c = txsm_cursor_make(out, TXSM_HEADER_SIZE);
+   txsm_put_u32(&c, TXSM_MAGIC);
+   txsm_put_u16(&c, type);
+-  txsm_put_u16(&c, 0);
++  txsm_put_u16(&c, flags);
+   txsm_put_u32(&c, id);
+   txsm_put_u32(&c, length);
+ }
+ 
++static inline void txsm_header_write(uint8_t out[TXSM_HEADER_SIZE], uint16_t type, uint32_t id,
++                                     uint32_t length) {
++  txsm_header_write_flags(out, type, 0, id, length);
++}
++
+ /* 1 = a valid header, 0 = not one (wrong magic, or a payload larger than TXSM_MAX_PAYLOAD). */
+ static inline int txsm_header_read(const uint8_t in[TXSM_HEADER_SIZE], txsm_header* h) {
+   txsm_cursor c = txsm_cursor_make((void*)in, TXSM_HEADER_SIZE);

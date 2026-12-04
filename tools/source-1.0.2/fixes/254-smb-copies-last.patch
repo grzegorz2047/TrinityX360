@@ -1,0 +1,97 @@
+diff --git a/port/library_groups.hpp b/port/library_groups.hpp
+index 314847b..ad98cfd 100644
+--- a/port/library_groups.hpp
++++ b/port/library_groups.hpp
+@@ -405,9 +405,20 @@ inline std::string DriveOf(const std::string& path) {
+   const size_t end = p.find('/', 5);
+   return end == std::string::npos ? std::string() : p.substr(5, end - 5);
+ }
++// Fix 254 (issue #89): the network share a game's file is on ("pc" for "/smb/pc/..."), "" for any
++// other path. DriveOf gives "" for it too, so callers that name the place ask this first.
++#define XBOX360PS5_LIBRARY_SHARE_RANK 1  // fix 254, for its host check
++inline std::string ShareOf(const std::string& path) {
++  const std::string p = Slashes(path);
++  if (p.compare(0, 5, "/smb/") != 0) return std::string();
++  const size_t end = p.find('/', 5);
++  return p.substr(5, end == std::string::npos ? std::string::npos : end - 5);
++}
+ // Which copy of a game is shown: the console's storage first, then the extended storage (ext*),
+-// then USB drives (usb*), then anything else under /mnt.
++// then USB drives (usb*), then anything else under /mnt, and a network share last (fix 254: a
++// local copy starts without the network and stays reachable when the share is away).
+ inline int DriveRank(const std::string& path) {
++  if (!ShareOf(path).empty()) return 4;
+   const std::string drive = LowerAscii(DriveOf(path));
+   if (drive.empty()) return 0;
+   if (drive.compare(0, 3, "ext") == 0) return 1;
+diff --git a/src/launcher.cpp b/src/launcher.cpp
+index fccac9f..13a9a91 100644
+--- a/src/launcher.cpp
++++ b/src/launcher.cpp
+@@ -594,6 +594,18 @@ void ChooseDisc(GameEntry& game, size_t index) {
+   game.disc = disc.disc;
+   game.chosen_disc = index;
+ }
++// Fix 112f, fix 254: where a game's shown copy is: a network share ("Network share: pc"), a drive
++// ("ext1"), or the console's storage.
++std::string CopyPlace(const std::string& path) {
++  const std::string share = library_groups::ShareOf(path);
++  if (!share.empty()) {
++    char text[200];
++    std::snprintf(text, sizeof(text), Tr("Network share: %s"), share.c_str());
++    return text;
++  }
++  const std::string drive = library_groups::DriveOf(path);
++  return drive.empty() ? std::string(Tr("Internal storage")) : drive;
++}
+ bool HasDiscPath(const GameEntry& game, const std::string& path) {
+   for (const auto& copy : game.copies)  // fix 112f: a copy on another drive is this game too
+     if (copy.string() == path) return true;
+@@ -1733,8 +1745,8 @@ void Launcher::Scan() {
+     g_running_synced.clear();  // a set whose disc is running chooses it again
+   }
+   // Fix 112f: copies of one game (the same title ID and size) on two drives are one tile: the copy on
+-  // the console's storage, else on ext*, else on usb*; the others stay its copies (GamePaths, the
+-  // forwarder, the recent list).
++  // the console's storage, else on ext*, else on usb*, a network share last (fix 254); the others
++  // stay its copies (GamePaths, the forwarder, the recent list).
+   {
+     std::vector<library_groups::CopyInfo> infos(games_.size());
+     for (size_t n = 0; n < games_.size(); ++n) {
+@@ -1755,8 +1767,9 @@ void Launcher::Scan() {
+       GameEntry& shown = kept[place[into[n]]];
+       shown.copies.push_back(games_[n].path);
+       const std::string drive = library_groups::DriveOf(games_[n].path.string());
++      const std::string share = library_groups::ShareOf(games_[n].path.string());  // fix 254
+       XELOGW("LAUNCHER library entry {} also on {} (same title, same size), one tile", shown.path.string(),
+-             drive.empty() ? std::string("the console's storage") : drive);
++             !share.empty() ? "network share " + share : drive.empty() ? std::string("the console's storage") : drive);
+     }
+     games_ = std::move(kept);
+   }
+@@ -4482,10 +4495,8 @@ void Launcher::DrawShelf(Canvas& c) {
+         const bool group = view_[size_t(n)] < 0;  // fix 112: "Group", its number of games
+         std::string detail = group ? std::string(Tr("Group")) : entry.kind;
+         if (!group && !entry.size.empty()) detail += "  \xC2\xB7  " + entry.size;
+-        if (!group && !entry.copies.empty()) {  // fix 112f: the drive of the copy shown
+-          const std::string drive = library_groups::DriveOf(entry.path.string());
+-          detail += "  \xC2\xB7  " + (drive.empty() ? std::string(Tr("Internal storage")) : drive);
+-        }
++        if (!group && !entry.copies.empty())  // fix 112f: the drive of the copy shown (fix 254: or share)
++          detail += "  \xC2\xB7  " + CopyPlace(entry.path.string());
+         std::string detail2 = group ? entry.size : IsRunning(entry) ? std::string(Tr("RUNNING  ·  X: CONTINUE"))
+                             : !entry.title_id.empty() ? "ID " + entry.title_id : std::string();
+         const float alpha = c.alpha;
+@@ -4708,10 +4719,8 @@ void Launcher::DrawShelf(Canvas& c) {
+       line += "   ·   " + std::string(disc);
+     }
+     if (!game.size.empty()) line += "   ·   " + game.size;
+-    if (!group_chosen && !game.copies.empty()) {  // fix 112f: the drive of the copy shown
+-      const std::string drive = library_groups::DriveOf(game.path.string());
+-      line += "   ·   " + (drive.empty() ? std::string(Tr("Internal storage")) : drive);
+-    }
++    if (!group_chosen && !game.copies.empty())  // fix 112f: the drive of the copy shown (fix 254: or share)
++      line += "   ·   " + CopyPlace(game.path.string());
+     if (!game.title_id.empty()) line += "   ·   ID " + game.title_id;
+     c.Text(line, 98, 856, 24, kMuted, 1.0f, 0, 900);
+     if (!patch_summary_.empty()) c.Chip(patch_summary_, 98 + c.Width(line, 24) + 32, 850, kAccent);

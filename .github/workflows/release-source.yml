@@ -142,7 +142,8 @@ jobs:
           set -euo pipefail
           # lapy.elf: the helper of "Unlimited write speed (root)" (fix 186); its CI step may fail
           # without stopping a test build, but a release ships it.
-          for f in dist/build/src102-out/eboot.bin dist/build/src102-out/lapy.elf dist/build/src102/SOURCES.json dist/build/src102-build.log; do
+          # smb-helper.elf: the network-share helper (fixes 250-251), likewise.
+          for f in dist/build/src102-out/eboot.bin dist/build/src102-out/lapy.elf dist/build/src102-out/smb-helper.elf dist/build/src102/SOURCES.json dist/build/src102-build.log; do
             [[ -s $f ]] || { echo "::error::$f is missing from eboot-$VERSION-from-source"; exit 1; }
           done
           # The eboot.bin the build job checked and hashed is the one downloaded here.
@@ -161,7 +162,7 @@ jobs:
             --eboot dist/build/src102-out/eboot.bin \
             --lang-dir dist/build/src102-out/lang \
             --sources-json dist/build/src102/SOURCES.json \
-            --lapy-elf dist/build/src102-out/lapy.elf \
+            --lapy-elf dist/build/src102-out/lapy.elf             --smb-helper-elf dist/build/src102-out/smb-helper.elf \
             --version "$VERSION" \
             --source-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/tree/$GITHUB_SHA" \
             --out-dir dist/source-release
@@ -229,6 +230,23 @@ jobs:
             rm -rf "$dir/.git"
             echo "$repo  $url  commit $rev" >> "$root/PINS.txt"
           done
+          # Fixes 250-251: the LGPL-2.1 source of smb-helper.elf's libsmb2, at the commit
+          # tools/source-1.0.2/smb-helper/manifest.json pins (used unmodified).
+          manifest=tools/source-1.0.2/smb-helper/manifest.json
+          url=$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["upstream"]["libsmb2"]["repo"])' "$manifest")
+          rev=$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["upstream"]["libsmb2"]["commit"])' "$manifest")
+          if [[ ! $rev =~ ^[0-9a-f]{40}$ || $url != https://github.com/* ]]; then
+            echo "::error file=$manifest::no https URL and 40-hex commit for libsmb2 in $manifest"
+            exit 1
+          fi
+          dir=$root/libsmb2
+          git init -q "$dir"
+          git -C "$dir" remote add origin "$url.git"
+          git -C "$dir" fetch -q --depth 1 origin "$rev"
+          git -C "$dir" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$dir" rev-parse HEAD)" = "$rev"
+          rm -rf "$dir/.git"
+          echo "libsmb2  $url  commit $rev" >> "$root/PINS.txt"
           tar --create --file=- --format=gnu --sort=name --mtime="@$epoch" \
             --owner=0 --group=0 --numeric-owner --mode='u+rwX,go+rX,go-w' \
             -C dist/toolchain "$name" | xz -T0 -6 > "dist/toolchain/$name.tar.xz"

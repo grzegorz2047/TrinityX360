@@ -438,6 +438,34 @@ void CheckCopies() {
                                        C{"4D530919", 0, "/mnt/ext0/z.iso", true}, C{"4D530919", 0, "/mnt/usb0/z.iso", true}});
     Expect(into == std::vector<size_t>{0, 0, 2, 3, 4, 5, 6, 7}, "one rank: the first; no title ID or no size: apart");
   }
+#ifdef XBOX360PS5_LIBRARY_SHARE_RANK
+  // Fix 254 (issue #89): a copy on a network share ("/smb/<share>/...") is no copy on the console's
+  // storage. It ranks after every local drive, so the tile is the local copy (it starts without the
+  // network and stays reachable when the share is away), and it is named by its share.
+  Expect(lg::ShareOf("/smb/pc/xbox360/GTA IV.iso") == "pc" && lg::ShareOf("/smb/NAS games") == "NAS games" &&
+             lg::ShareOf("/mnt/ext1/a.iso").empty() && lg::ShareOf("/data/xbox360/a.iso").empty() &&
+             lg::ShareOf("/smbx/pc/a.iso").empty() && lg::DriveOf("/smb/pc/a.iso").empty(),
+         "ShareOf: the share of a /smb path, none for any other");
+  Expect(lg::DriveRank("/mnt/disc/a.iso") < lg::DriveRank("/smb/pc/a.iso") &&
+             lg::DriveRank("/data/xbox360/a.iso") < lg::DriveRank("/smb/pc/a.iso"),
+         "DriveRank: a network share after every local place");
+  {
+    // GTA IV on the share (listed last in game_paths.txt) and on ext1: one tile, the ext1 copy;
+    // also with the share found first.
+    const auto into = lg::MergeCopies({C{"545407F2", gb, "/mnt/ext1/xbox360/gta4/GTA IV.iso", true},
+                                       C{"545407F2", gb, "/smb/pc/GTA IV.iso", true}});
+    Expect(into == std::vector<size_t>{0, 0}, "ext1 and a network share: the ext1 copy");
+    const auto first = lg::MergeCopies({C{"545407F2", gb, "/smb/pc/GTA IV.iso", true},
+                                        C{"545407F2", gb, "/mnt/usb0/GTA IV.iso", true},
+                                        C{"545407F2", gb, "/data/xbox360/GTA IV.iso", true}});
+    Expect(first == std::vector<size_t>{2, 2, 2}, "share found first: still the console's storage");
+    const auto only = lg::MergeCopies({C{"545407F2", gb, "/smb/pc/GTA IV.iso", true},
+                                       C{"545407F2", gb, "/smb/nas/GTA IV.iso", true}});
+    Expect(only == std::vector<size_t>{0, 0}, "only on shares: the first share");
+  }
+#else
+  std::printf("skip the network-share copies (fix 254 left out of this build)\n");
+#endif
 }
 
 void CheckFolders() {
@@ -559,9 +587,19 @@ void CheckTree() {
              Has(launcher, "for (const auto& copy : game.copies)  // fix 112f: a copy on another drive is this game too"),
          "GamePaths, the forwarder, the new-game notice and the recent list see every copy");
   Expect(Has(launcher, "game_bytes[path.string()] = entry.file_size(error);  // fix 112f"), "the sizes come from the scan");
+#ifdef XBOX360PS5_LIBRARY_SHARE_RANK
+  // Fix 254: the tile and the info line name the shown copy's place through CopyPlace: a network
+  // share by its name, else the drive, else the console's storage.
+  Expect(Has(launcher, "line += \"   ·   \" + CopyPlace(game.path.string());") &&
+             Has(launcher, "+ CopyPlace(entry.path.string());") &&
+             Has(launcher, "std::snprintf(text, sizeof(text), Tr(\"Network share: %s\"), share.c_str());") &&
+             Has(launcher, "return drive.empty() ? std::string(Tr(\"Internal storage\")) : drive;"),
+         "the info line names the place of the copy shown (a network share by its name)");
+#else
   Expect(Has(launcher, "line += \"   ·   \" + (drive.empty() ? std::string(Tr(\"Internal storage\")) : drive);") &&
              Has(launcher, "(drive.empty() ? std::string(Tr(\"Internal storage\")) : drive);"),
          "the info line names the drive of the copy shown");
+#endif
   Expect(Has(header, "std::vector<std::filesystem::path> copies;"), "GameEntry has its copies");
   // Fix 112e: an original Xbox disc is left out of the scan, with its log line, before it is listed.
   const size_t iso = launcher.find("} else if (extension == \".iso\") {");
@@ -656,6 +694,20 @@ void CheckLanguages(const std::string& folder) {
       const size_t d = form.find("%d");
       Expect(d != std::string::npos && form.find('%', d + 1) == std::string::npos, name + ": " + key + " has one %d: " + form);
     }
+#ifdef XBOX360PS5_LIBRARY_SHARE_RANK
+    // Fix 254: the place of a copy on a network share, with one %s (the share's name).
+    {
+      const std::string key = R"(Network\sshare:\s%s)";
+      const size_t found = text.find("\n" + key + " = ");
+      Expect(found != std::string::npos, name + " translates " + key);
+      if (found != std::string::npos) {
+        const size_t from = found + 1 + key.size() + 3;
+        const std::string form = text.substr(from, text.find('\n', from) - from);
+        const size_t s = form.find("%s");
+        Expect(s != std::string::npos && form.find('%', s + 1) == std::string::npos, name + ": " + key + " has one %s: " + form);
+      }
+    }
+#endif
     if (name == "pl.txt")
       Expect(Has(text, "\n" R"(%d\sgames||few = %d\sgry)" "\n") && Has(text, "\n" R"(%d\sgames = %d\sgier)" "\n") &&
                  Has(text, "\n" R"(%d\sgame = %d\sgra)" "\n"),

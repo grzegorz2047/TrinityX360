@@ -1,0 +1,78 @@
+diff --git a/include/xbox360ps5/memexport_batch.hpp b/include/xbox360ps5/memexport_batch.hpp
+--- a/include/xbox360ps5/memexport_batch.hpp
++++ b/include/xbox360ps5/memexport_batch.hpp
+@@ -185,6 +185,39 @@ inline Settings Parse(const char* text, size_t size) {
+   return s;
+ }
+ 
++// Fix 246: the settings a title gets when memexport-batch.txt is absent. Halo: Reach (4D53085B):
++// on with fix 243's kick gate, as tested on the console (1.0.9-work-fix243/244, F1: 15 -> 20 fps
++// in the heavy memexport spot, 30 in light scenes, verify 0 differences in 811 periods). Every
++// other title (and no title yet, 0): off. The file, when present, decides alone.
++#define XBOX360PS5_FIX246_HALO_PRESET 1
++inline constexpr uint32_t kHaloReachTitle = 0x4D53085B;
++inline Settings PresetFor(uint32_t title_id) {
++  Settings s;
++  if (title_id == kHaloReachTitle) {
++    s.on = true;
++    s.kick_idle = true;
++  }
++  return s;
++}
++inline const char* PresetName(uint32_t title_id) {
++  return title_id == kHaloReachTitle ? "the preset for Halo: Reach (4D53085B)" : nullptr;
++}
++// Which settings apply: the file's when it exists (file_text non-null), else the title's preset.
++// `from` names the source for the switch line.
++inline Settings Choose(const char* file_text, size_t file_size, const char* file_path,
++                       uint32_t title_id, std::string& from) {
++  if (file_text) {
++    from = file_path;
++    return Parse(file_text, file_size);
++  }
++  if (const char* name = PresetName(title_id)) {
++    from = name;
++    return PresetFor(title_id);
++  }
++  from = "the default (no file)";
++  return Settings();
++}
++
+ // The line logged at every change of the switch.
+ inline std::string Describe(const Settings& s, const char* from, double at_s, bool latched) {
+   char text[640];
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h
+@@ -89,6 +89,7 @@ inline uint32_t PresetMode(uint32_t title_id) {
+   switch (title_id) {
+     case 0x545407F2:  // Grand Theft Auto IV
+     case 0x5454082B:  // Red Dead Redemption
++    case 0x4D53085B:  // Halo: Reach (fix 246, with fixes 235 and 243: 1.0.9-work-fix243/244)
+     case 0x454108E2:  // The Sims 3 (fix 215)
+       return kWorker;
+     default:
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -8565,13 +8565,17 @@ void VulkanCommandProcessor::MemexportBatchRefresh() {
+   mb_checked_ = now;
+   const char* const path = XBOX360PS5_DATA_ROOT "/memexport-batch.txt";
+   mb::Settings next;
+-  std::string from = "the default (no file)";
++  std::string from;
++  // Fix 246: without the file, the running title's preset (Halo: Reach: on, kick-idle on);
++  // a latch (fix 235) still keeps batching off for the run whatever the source.
++  const uint32_t mb_title = kernel_state_ ? kernel_state_->title_id() : 0;
+   if (FILE* file = std::fopen(path, "rb")) {
+     char text[1024] = {};
+     const size_t got = std::fread(text, 1, sizeof(text) - 1, file);
+     std::fclose(file);
+-    next = mb::Parse(text, got);
+-    from = path;
++    next = mb::Choose(text, got, path, mb_title, from);
++  } else {
++    next = mb::Choose(nullptr, 0, path, mb_title, from);
+   }
+   const double at_s =
+       std::chrono::duration<double>(now - mb_start_).count();

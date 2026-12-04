@@ -1,0 +1,2852 @@
+diff --git a/include/xbox360ps5/net_fs.hpp b/include/xbox360ps5/net_fs.hpp
+new file mode 100644
+index 0000000..7e543be
+--- /dev/null
++++ b/include/xbox360ps5/net_fs.hpp
+@@ -0,0 +1,848 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++// TrinityX360 fix 250 (issue #89): NetFs, reading games from a network share.
++//
++// The emulator's devices read "/smb/<share>/<path>" files through NetFs (the core's
++// MappedMemory::OpenForReading and xe::filesystem hooks). NetFs never talks SMB itself: a Link
++// carries its requests to the separate helper (smb-helper.elf, which holds the LGPL libsmb2), and
++// answers come back asynchronously, several in flight at once.
++//
++// Reading. A guest read is synchronous on the guest's thread (NtReadFile -> device -> ReadAt), so
++// every network round trip it waits for is a stall. NetFs keeps one RAM pool of fixed blocks
++// (256 KiB) and reads ahead of each sequential stream:
++// - a file has up to 4 streams (GTA IV reads several regions of one ISO in turn); a read that
++//   continues a stream grows its window from 1 MiB up to the limit, which follows the measured
++//   throughput (about 250 ms of data, 1-16 MiB), so Wi-Fi gets a deeper buffer by itself;
++// - the window is fetched in the background as contiguous requests of up to 1 MiB; the guest only
++//   waits for a block that is neither in the pool nor already asked for, and a read of a block
++//   already in flight waits for that answer instead of asking again;
++// - a read that continues no stream fetches only its own blocks;
++// - the pool is bounded (64 MiB by default); blocks in use or in flight are never evicted.
++// A read gives up after 20 s (a share that went away) and fails with ETIMEDOUT instead of hanging
++// the game. When the helper connection is replaced (helper restarted, the app's next process) the
++// file is opened again and must have the same size and time, or it is not read (as
++// ReadOnlyFilePool does for local files).
++//
++// Every 30 s of reading it reports one line, the measurement for the LAN/Wi-Fi console test:
++//   "Network share: read 412 MiB (96% without waiting), guest waits 31 (avg 4.1 ms, max 38 ms),
++//    network 430 MiB at 24.8 MiB/s, read ahead but unused 3 MiB, retries 0, failures 0"
++#include <algorithm>
++#include <cerrno>
++#include <chrono>
++#include <condition_variable>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <functional>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
++#include "xbox360ps5/net_share_store.hpp"
++#include "xbox360ps5/smb_protocol.h"
++
++namespace xbox360ps5::net_fs {
++
++using Clock = std::chrono::steady_clock;
++
++struct EntryInfo {
++  std::string name;
++  bool directory = false;
++  uint64_t size = 0;
++  uint64_t mtime = 0;  // seconds since 1970
++};
++
++// The way to the helper. Thread-safe. Metadata calls block; Read answers on the link's thread.
++class Link {
++ public:
++  virtual ~Link() = default;
++  virtual int32_t Mount(uint32_t share_id, const net_share::Share& share, std::string* message) = 0;
++  virtual int32_t Stat(uint32_t share_id, const std::string& path, EntryInfo* info) = 0;
++  virtual int32_t List(uint32_t share_id, const std::string& path, std::vector<EntryInfo>* entries,
++                       bool* truncated) = 0;
++  virtual int32_t Open(uint32_t share_id, const std::string& path, uint32_t* handle, uint64_t* size,
++                       uint64_t* mtime) = 0;
++  virtual void Close(uint32_t handle) = 0;
++  using ReadDone = std::function<void(int32_t status, std::vector<uint8_t>&& data)>;
++  // `done` runs exactly once, on the link's thread or (on an immediate failure) inline.
++  virtual void Read(uint32_t handle, uint64_t offset, uint32_t length, ReadDone done) = 0;
++  // Changes whenever the helper connection is replaced: handles and mounts from before are void.
++  virtual uint64_t Generation() const = 0;
++};
++
++struct Config {
++  size_t block = 256 * 1024;
++  size_t budget = 64 * 1024 * 1024;
++  size_t min_window = 1024 * 1024;
++  size_t max_window = 16 * 1024 * 1024;
++  size_t max_request = TXSM_MAX_READ;
++  size_t max_in_flight = 24 * 1024 * 1024;
++  int streams = 4;
++  double window_seconds = 0.25;
++  std::chrono::milliseconds read_timeout{20000};
++  std::chrono::milliseconds slow_notice{2000};
++  std::chrono::seconds report_every{30};
++  std::chrono::seconds mount_retry{5};
++  int max_open_files = 64;
++};
++
++struct Stats {
++  uint64_t guest_bytes = 0;     // bytes the guest read
++  uint64_t ready_bytes = 0;     // of those, read without waiting
++  uint64_t waits = 0;           // reads that had to wait
++  uint64_t wait_ns = 0;
++  uint64_t wait_max_ns = 0;
++  uint64_t net_bytes = 0;       // bytes the helper delivered
++  uint64_t requests = 0;
++  uint64_t unused_bytes = 0;    // read ahead, evicted without a guest read
++  uint64_t retries = 0;
++  uint64_t failures = 0;
++};
++
++inline std::string FormatReport(const Stats& s, double seconds) {
++  constexpr double kMiB = 1024.0 * 1024.0;
++  char line[400];
++  const double ready = s.guest_bytes ? 100.0 * double(s.ready_bytes) / double(s.guest_bytes) : 100.0;
++  const double avg_ms = s.waits ? double(s.wait_ns) / double(s.waits) / 1e6 : 0.0;
++  std::snprintf(line, sizeof(line),
++                "Network share: read %.0f MiB (%.0f%% without waiting), guest waits %llu (avg %.1f ms, max %.0f ms), "
++                "network %.0f MiB at %.1f MiB/s, read ahead but unused %.0f MiB, retries %llu, failures %llu",
++                double(s.guest_bytes) / kMiB, ready, static_cast<unsigned long long>(s.waits), avg_ms,
++                double(s.wait_max_ns) / 1e6, double(s.net_bytes) / kMiB,
++                seconds > 0 ? double(s.net_bytes) / kMiB / seconds : 0.0, double(s.unused_bytes) / kMiB,
++                static_cast<unsigned long long>(s.retries), static_cast<unsigned long long>(s.failures));
++  return line;
++}
++
++class NetFs;
++
++// One opened network file. Shared by every handle and mapping of the same path.
++class File {
++ public:
++  uint64_t size() const { return size_; }
++  uint64_t mtime() const { return mtime_; }
++  const std::string& path() const { return path_; }
++  // Blocking positioned read with read-ahead. false with errno set on failure (EIO, ETIMEDOUT).
++  bool Read(uint64_t offset, void* out, size_t length, size_t* count);
++
++ private:
++  friend class NetFs;
++  struct Stream {
++    uint64_t next = 0;
++    uint64_t window = 0;
++    uint64_t used = 0;
++    bool live = false;
++  };
++  NetFs* fs_ = nullptr;
++  std::string path_;  // "/smb/<share>/<relative>"
++  uint32_t share_id_ = 0;
++  std::string relative_;
++  uint64_t size_ = 0, mtime_ = 0;
++  uint64_t uid_ = 0;
++  // Guarded by NetFs::mutex_.
++  uint32_t handle_ = 0;
++  uint64_t generation_ = 0;
++  bool changed_ = false;
++  std::vector<Stream> streams_;
++  uint64_t stream_tick_ = 0;
++  uint64_t tick_ = 0;  // registry recency
++};
++
++class NetFs {
++ public:
++  NetFs(std::shared_ptr<Link> link, Config config = {}) : link_(std::move(link)), config_(config) {
++    started_ = report_at_ = rate_at_ = Clock::now();
++    state_->owner = this;
++  }
++  NetFs(const NetFs&) = delete;
++  NetFs& operator=(const NetFs&) = delete;
++  ~NetFs() {
++    // Answers still in flight hold the shared state, never `this` itself: wait for them a little,
++    // then cut them off (a late answer is dropped).
++    std::unique_lock<std::mutex> lock(state_->mutex);
++    state_->cv.wait_for(lock, std::chrono::seconds(2), [&] { return state_->in_flight == 0; });
++    state_->owner = nullptr;
++  }
++
++  void SetLog(std::function<void(const std::string&)> log) {
++    std::lock_guard<std::mutex> lock(log_mutex_);
++    log_ = std::move(log);
++  }
++
++  // The stored shares. Ids are stable for a name within this process.
++  void SetShares(const std::vector<net_share::Share>& shares) {
++    std::lock_guard<std::mutex> lock(meta_mutex_);
++    std::vector<ShareSlot> next;
++    for (const auto& share : shares) {
++      ShareSlot slot;
++      slot.share = share;
++      for (const auto& old : shares_)
++        if (net_share::SameName(old.share.name, share.name)) slot.id = old.id;
++      if (!slot.id) slot.id = ++last_share_id_;
++      next.push_back(std::move(slot));
++    }
++    shares_ = std::move(next);
++    meta_cache_.clear();
++  }
++
++  // Forget cached listings (the launcher's rescan).
++  void Refresh() {
++    std::lock_guard<std::mutex> lock(meta_mutex_);
++    meta_cache_.clear();
++    for (auto& slot : shares_) slot.failed_at = {};
++  }
++
++  // Connects the share (if needed) and reports why it failed, for the "Test connection" button.
++  int32_t Connect(const std::string& share_name, std::string* message) {
++    std::lock_guard<std::mutex> lock(meta_mutex_);
++    ShareSlot* slot = FindShare(share_name);
++    if (!slot) return TXSM_ENOTMOUNTED;
++    slot->failed_at = {};
++    const int32_t status = EnsureMounted(*slot);
++    if (message) *message = slot->message;
++    return status;
++  }
++
++  bool Stat(const std::string& path, EntryInfo* info, int32_t* status = nullptr) {
++    auto split = net_share::SplitNetPath(path);
++    int32_t result = TXSM_ENOENT;
++    if (split) {
++      std::lock_guard<std::mutex> lock(meta_mutex_);
++      if (ShareSlot* slot = FindShare(split->share_name)) {
++        // A name missing from its folder's listing does not exist: no round trip (the library
++        // looks for cover.png/.jpg beside every game).
++        const auto slash = path.rfind('/');
++        const auto parent = meta_cache_.find(path.substr(0, slash));
++        const bool listed_parent = !split->relative.empty() && parent != meta_cache_.end() && parent->second.list_done;
++        auto& cached = meta_cache_[path];
++        if (cached.stat_done) {
++          result = cached.stat_status;
++          if (result == TXSM_OK) *info = cached.stat;
++        } else if (listed_parent) {
++          result = TXSM_ENOENT;
++        } else if ((result = EnsureMounted(*slot)) == TXSM_OK) {
++          if (split->relative.empty()) {
++            info->name = split->share_name;
++            info->directory = true;
++            result = TXSM_OK;
++          } else {
++            result = link_->Stat(slot->id, split->relative, info);
++          }
++          if (result == TXSM_OK || result == TXSM_ENOENT) {
++            cached.stat_done = true;
++            cached.stat_status = result;
++            if (result == TXSM_OK) cached.stat = *info;
++          }
++        }
++      }
++    }
++    if (status) *status = result;
++    if (result != TXSM_OK) errno = result == TXSM_ENOENT ? ENOENT : EIO;
++    return result == TXSM_OK;
++  }
++
++  bool List(const std::string& path, std::vector<EntryInfo>* entries, int32_t* status = nullptr) {
++    auto split = net_share::SplitNetPath(path);
++    int32_t result = TXSM_ENOENT;
++    if (split) {
++      std::lock_guard<std::mutex> lock(meta_mutex_);
++      if (ShareSlot* slot = FindShare(split->share_name)) {
++        auto& cached = meta_cache_[path];
++        if (cached.list_done) {
++          *entries = cached.list;
++          result = TXSM_OK;
++        } else if ((result = EnsureMounted(*slot)) == TXSM_OK) {
++          bool truncated = false;
++          entries->clear();
++          result = link_->List(slot->id, split->relative, entries, &truncated);
++          if (result == TXSM_OK) {
++            if (truncated) Log("Network share: " + path + " has more entries than are listed");
++            cached.list_done = true;
++            cached.list = *entries;
++            for (const auto& entry : *entries) {
++              auto& child = meta_cache_[path + "/" + entry.name];
++              child.stat_done = true;
++              child.stat_status = TXSM_OK;
++              child.stat = entry;
++            }
++          }
++        }
++      }
++    }
++    if (status) *status = result;
++    if (result != TXSM_OK) errno = result == TXSM_ENOENT ? ENOENT : result == TXSM_ENOTDIR ? ENOTDIR : EIO;
++    return result == TXSM_OK;
++  }
++
++  // The same File for the same path while it is open anywhere (and up to max_open_files after).
++  std::shared_ptr<File> Open(const std::string& path, int32_t* status = nullptr) {
++    auto split = net_share::SplitNetPath(path);
++    int32_t result = TXSM_ENOENT;
++    std::shared_ptr<File> file;
++    if (split && !split->relative.empty()) {
++      std::lock_guard<std::mutex> meta(meta_mutex_);
++      {
++        std::lock_guard<std::mutex> lock(mutex_);
++        auto found = files_.find(path);
++        if (found != files_.end() && !found->second->changed_) {
++          found->second->tick_ = ++tick_;
++          if (status) *status = TXSM_OK;
++          return found->second;
++        }
++      }
++      if (ShareSlot* slot = FindShare(split->share_name); slot && (result = EnsureMounted(*slot)) == TXSM_OK) {
++        uint32_t handle = 0;
++        uint64_t size = 0, mtime = 0;
++        const uint64_t generation = link_->Generation();
++        result = link_->Open(slot->id, split->relative, &handle, &size, &mtime);
++        if (result == TXSM_OK) {
++          file = std::shared_ptr<File>(new File());
++          file->fs_ = this;
++          file->path_ = path;
++          file->share_id_ = slot->id;
++          file->relative_ = split->relative;
++          file->size_ = size;
++          file->mtime_ = mtime;
++          file->handle_ = handle;
++          file->generation_ = generation;
++          file->streams_.resize(size_t(std::max(1, config_.streams)));
++          std::vector<uint32_t> to_close;
++          {
++            std::lock_guard<std::mutex> lock(mutex_);
++            file->uid_ = ++last_uid_;
++            file->tick_ = ++tick_;
++            auto old = files_.find(path);
++            if (old != files_.end()) DropFileLocked(*old->second, &to_close);
++            files_[path] = file;
++            TrimFilesLocked(&to_close);
++          }
++          for (uint32_t h : to_close) link_->Close(h);
++        }
++      }
++    }
++    if (status) *status = result;
++    if (result != TXSM_OK) errno = result == TXSM_ENOENT ? ENOENT : result == TXSM_EISDIR ? EISDIR : EIO;
++    return file;
++  }
++
++  Stats TakeStats() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    Stats out = stats_;
++    stats_ = {};
++    return out;
++  }
++  Stats PeekStats() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return stats_;
++  }
++  size_t PoolBytes() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return pool_bytes_;
++  }
++  size_t InFlightBytes() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return in_flight_bytes_;
++  }
++  double RateBytesPerSecond() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return rate_;
++  }
++  // Milliseconds the oldest current guest wait has lasted (0 = none): the "waiting" notice.
++  int64_t WaitingMs() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (!waiters_) return 0;
++    return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - oldest_wait_).count();
++  }
++  const Config& config() const { return config_; }
++
++ private:
++  friend class File;
++
++  struct ShareSlot {
++    net_share::Share share;
++    uint32_t id = 0;
++    uint64_t mounted_generation = 0;
++    bool mounted = false;
++    Clock::time_point failed_at{};
++    int32_t failed_status = TXSM_OK;
++    std::string message;
++  };
++  struct MetaEntry {
++    bool stat_done = false;
++    int32_t stat_status = TXSM_OK;
++    EntryInfo stat;
++    bool list_done = false;
++    std::vector<EntryInfo> list;
++  };
++  enum class BlockState : uint8_t { kPending, kReady, kFailed };
++  struct Block {
++    BlockState state = BlockState::kPending;
++    std::vector<uint8_t> data;
++    int32_t status = TXSM_OK;
++    uint32_t pins = 0;
++    uint64_t tick = 0;
++    bool ahead = false;  // fetched by read-ahead
++    bool used = false;   // a guest read copied from it
++  };
++  struct Key {
++    uint64_t file;
++    uint64_t index;
++    bool operator==(const Key& o) const { return file == o.file && index == o.index; }
++  };
++  struct KeyHash {
++    size_t operator()(const Key& k) const { return std::hash<uint64_t>()(k.file * 0x9E3779B97F4A7C15ull ^ k.index); }
++  };
++  // What an answer in flight needs after the File or even the NetFs may be gone.
++  struct Shared {
++    std::mutex mutex;  // taken before NetFs::mutex_
++    std::condition_variable cv;
++    NetFs* owner = nullptr;
++    int in_flight = 0;
++  };
++
++  ShareSlot* FindShare(const std::string& name) {
++    for (auto& slot : shares_)
++      if (net_share::SameName(slot.share.name, name)) return &slot;
++    return nullptr;
++  }
++
++  // meta_mutex_ held.
++  int32_t EnsureMounted(ShareSlot& slot) {
++    const uint64_t generation = link_->Generation();
++    if (slot.mounted && slot.mounted_generation == generation) return TXSM_OK;
++    const auto now = Clock::now();
++    if (slot.failed_at != Clock::time_point{} && now - slot.failed_at < config_.mount_retry) return slot.failed_status;
++    std::string message;
++    const int32_t status = link_->Mount(slot.id, slot.share, &message);
++    slot.message = message;
++    if (status == TXSM_OK) {
++      slot.mounted = true;
++      slot.mounted_generation = link_->Generation();
++      slot.failed_at = {};
++      Log("Network share: connected \"" + slot.share.name + "\" (" + slot.share.server + ", share " + slot.share.share + ")");
++    } else {
++      slot.mounted = false;
++      slot.failed_at = now;
++      slot.failed_status = status;
++      Log("Network share: \"" + slot.share.name + "\" (" + slot.share.server + ") not connected: " +
++          txsm_status_text(status) + (message.empty() ? "" : " (" + message + ")"));
++    }
++    return status;
++  }
++
++  void Log(const std::string& line) {
++    std::function<void(const std::string&)> log;
++    {
++      std::lock_guard<std::mutex> lock(log_mutex_);
++      log = log_;
++    }
++    if (log) log(line);
++  }
++
++  // mutex_ held. Drops a file's idle blocks and gives back its helper handle.
++  void DropFileLocked(File& file, std::vector<uint32_t>* to_close) {
++    for (auto it = blocks_.begin(); it != blocks_.end();) {
++      if (it->first.file == file.uid_ && it->second.state != BlockState::kPending && it->second.pins == 0) {
++        pool_bytes_ -= std::min(pool_bytes_, config_.block);
++        it = blocks_.erase(it);
++      } else {
++        ++it;
++      }
++    }
++    if (file.handle_ && file.generation_ == link_->Generation()) to_close->push_back(file.handle_);
++    file.handle_ = 0;
++    file.changed_ = true;
++  }
++
++  // mutex_ held. Keeps at most max_open_files idle files.
++  void TrimFilesLocked(std::vector<uint32_t>* to_close) {
++    while (int(files_.size()) > config_.max_open_files) {
++      auto oldest = files_.end();
++      for (auto it = files_.begin(); it != files_.end(); ++it)
++        if (it->second.use_count() == 1 && (oldest == files_.end() || it->second->tick_ < oldest->second->tick_))
++          oldest = it;
++      if (oldest == files_.end()) return;
++      DropFileLocked(*oldest->second, to_close);
++      files_.erase(oldest);
++    }
++  }
++
++  // mutex_ held. Frees idle ready blocks, least recently used first, until `need` more bytes fit.
++  bool MakeRoomLocked(size_t need) {
++    while (pool_bytes_ + need > config_.budget) {
++      // Blocks the guest already read go first (oldest first), then read-ahead not reached yet.
++      auto victim = blocks_.end();
++      auto rank = [](const Block& b) { return b.ahead && !b.used ? 1 : 0; };
++      for (auto it = blocks_.begin(); it != blocks_.end(); ++it) {
++        if (it->second.state == BlockState::kPending || it->second.pins) continue;
++        if (victim == blocks_.end() || rank(it->second) < rank(victim->second) ||
++            (rank(it->second) == rank(victim->second) && it->second.tick < victim->second.tick))
++          victim = it;
++      }
++      if (victim == blocks_.end()) return false;
++      if (victim->second.ahead && !victim->second.used) stats_.unused_bytes += victim->second.data.size();
++      pool_bytes_ -= std::min(pool_bytes_, config_.block);
++      blocks_.erase(victim);
++    }
++    return true;
++  }
++
++  // mutex_ held. Window limit from the measured rate: about window_seconds of data.
++  size_t WindowLimitLocked() const {
++    const double want = rate_ * config_.window_seconds;
++    return std::clamp(size_t(want), config_.min_window, config_.max_window);
++  }
++
++  // mutex_ held. Matches a read to a stream and returns how far past its end to read ahead.
++  uint64_t StreamWindowLocked(File& file, uint64_t offset, uint64_t length) {
++    const uint64_t block = config_.block;
++    File::Stream* match = nullptr;
++    for (auto& s : file.streams_)
++      if (s.live && offset + block >= s.next && offset <= s.next + 2 * block) {
++        match = &s;
++        break;
++      }
++    if (!match) {
++      File::Stream* slot = &file.streams_[0];
++      for (auto& s : file.streams_) {
++        if (!s.live) {
++          slot = &s;
++          break;
++        }
++        if (s.used < slot->used) slot = &s;
++      }
++      *slot = {};
++      slot->live = true;
++      slot->next = offset + length;
++      slot->used = ++file.stream_tick_;
++      return 0;
++    }
++    match->window = std::min<uint64_t>(std::max<uint64_t>(match->window * 2, config_.min_window), WindowLimitLocked());
++    match->next = std::max(match->next, offset + length);
++    match->used = ++file.stream_tick_;
++    return match->window;
++  }
++
++  struct Request {
++    uint32_t handle;
++    uint64_t first, count;  // blocks
++  };
++
++  // mutex_ held. Marks missing blocks in [first, last] pending and groups them into requests.
++  // Read-ahead blocks stop at the in-flight and pool limits; demand blocks always go out.
++  void PlanLocked(File& file, uint64_t first, uint64_t last, bool ahead, std::vector<Request>* out) {
++    const uint64_t per_request = std::max<uint64_t>(1, config_.max_request / config_.block);
++    Request run{file.handle_, 0, 0};
++    for (uint64_t index = first; index <= last; ++index) {
++      const Key key{file.uid_, index};
++      auto found = blocks_.find(key);
++      bool missing = found == blocks_.end();
++      if (!missing && found->second.state == BlockState::kFailed && !found->second.pins) {
++        blocks_.erase(found);
++        pool_bytes_ -= std::min(pool_bytes_, config_.block);
++        missing = true;
++      }
++      if (missing && ahead &&
++          (in_flight_bytes_ + config_.block > config_.max_in_flight || !MakeRoomLocked(config_.block))) {
++        missing = false;
++        index = last;  // stop reading ahead here
++      }
++      if (missing) {
++        if (!ahead) MakeRoomLocked(config_.block);
++        Block& b = blocks_[key];
++        b.state = BlockState::kPending;
++        b.ahead = ahead;
++        b.tick = ++tick_;
++        pool_bytes_ += config_.block;
++        in_flight_bytes_ += config_.block;
++        if (run.count && run.first + run.count == index && run.count < per_request) {
++          ++run.count;
++        } else {
++          if (run.count) out->push_back(run);
++          run = {file.handle_, index, 1};
++        }
++      } else if (run.count) {
++        out->push_back(run);
++        run.count = 0;
++      }
++    }
++    if (run.count) out->push_back(run);
++  }
++
++  void Issue(const std::shared_ptr<File>& file, const std::vector<Request>& requests) {
++    for (const auto& r : requests) {
++      const uint64_t offset = r.first * config_.block;
++      const uint64_t length = std::min<uint64_t>(r.count * config_.block, file->size_ - offset);
++      std::shared_ptr<Shared> shared = state_;
++      {
++        std::lock_guard<std::mutex> lock(shared->mutex);
++        ++shared->in_flight;
++      }
++      {
++        std::lock_guard<std::mutex> lock(mutex_);
++        ++stats_.requests;
++      }
++      const uint64_t uid = file->uid_;
++      const uint64_t first = r.first, count = r.count;
++      link_->Read(r.handle, offset, uint32_t(length),
++                  [shared, uid, first, count, length](int32_t status, std::vector<uint8_t>&& data) {
++                    std::lock_guard<std::mutex> lock(shared->mutex);
++                    if (NetFs* fs = shared->owner) fs->Complete(uid, first, count, length, status, std::move(data));
++                    --shared->in_flight;
++                    shared->cv.notify_all();
++                  });
++    }
++  }
++
++  void Complete(uint64_t uid, uint64_t first, uint64_t count, uint64_t length, int32_t status,
++                std::vector<uint8_t>&& data) {
++    struct Notify {
++      std::condition_variable& cv;
++      ~Notify() { cv.notify_all(); }
++    } notify{ready_cv_};
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (status == TXSM_OK && data.size() != length) status = TXSM_EIO;
++    if (status == TXSM_OK) {
++      stats_.net_bytes += data.size();
++      rate_bytes_ += data.size();
++    }
++    for (uint64_t i = 0; i < count; ++i) {
++      in_flight_bytes_ -= std::min(in_flight_bytes_, config_.block);
++      auto found = blocks_.find(Key{uid, first + i});
++      if (found == blocks_.end() || found->second.state != BlockState::kPending) continue;
++      Block& b = found->second;
++      if (status != TXSM_OK) {
++        b.state = BlockState::kFailed;
++        b.status = status;
++        continue;
++      }
++      const size_t begin = size_t(i * config_.block);
++      const size_t end = std::min<size_t>(data.size(), begin + config_.block);
++      b.data.assign(data.begin() + std::ptrdiff_t(begin), data.begin() + std::ptrdiff_t(end));
++      b.state = BlockState::kReady;
++    }
++  }
++
++  // mutex_ held. Re-opens a file whose helper handle is from an older connection.
++  // Returns false (and marks it changed) when the file is gone or no longer the same.
++  bool RefreshHandle(const std::shared_ptr<File>& file, std::unique_lock<std::mutex>& lock) {
++    const uint64_t generation = link_->Generation();
++    if (file->generation_ == generation && file->handle_) return true;
++    if (file->changed_) return false;
++    lock.unlock();
++    int32_t status = TXSM_EIO;
++    uint32_t handle = 0;
++    uint64_t size = 0, mtime = 0;
++    {
++      std::lock_guard<std::mutex> meta(meta_mutex_);
++      for (auto& slot : shares_)
++        if (slot.id == file->share_id_ && (status = EnsureMounted(slot)) == TXSM_OK)
++          status = link_->Open(file->share_id_, file->relative_, &handle, &size, &mtime);
++    }
++    lock.lock();
++    if (status != TXSM_OK) return false;  // try again on the next read
++    if (size != file->size_ || mtime != file->mtime_) {
++      file->changed_ = true;
++      lock.unlock();
++      link_->Close(handle);
++      Log("Network share: " + file->path_ + " changed on the share; it is not read any more");
++      lock.lock();
++      return false;
++    }
++    file->handle_ = handle;
++    file->generation_ = link_->Generation();
++    return true;
++  }
++
++  bool Read(const std::shared_ptr<File>& file, uint64_t offset, void* out, size_t length, size_t* count) {
++    *count = 0;
++    if (offset >= file->size_ || !length) return true;
++    length = size_t(std::min<uint64_t>(length, file->size_ - offset));
++    const uint64_t block = config_.block;
++    const uint64_t first = offset / block;
++    const uint64_t last = (offset + length - 1) / block;
++    const uint64_t last_block = (file->size_ - 1) / block;
++    const auto started = Clock::now();
++    const auto deadline = started + config_.read_timeout;
++    bool waited = false, noticed = false;
++    int retries = 0;
++    std::unique_lock<std::mutex> lock(mutex_);
++    const uint64_t window = StreamWindowLocked(*file, offset, length);
++    bool planned_ahead = false;
++    for (;;) {
++      if (file->changed_) {
++        errno = EIO;
++        ++stats_.failures;
++        if (waited) --waiters_;
++        return false;
++      }
++      if (!RefreshHandle(file, lock)) {
++        if (file->changed_ || Clock::now() >= deadline) {
++          errno = file->changed_ ? EIO : ETIMEDOUT;
++          ++stats_.failures;
++          if (waited) --waiters_;
++          return false;
++        }
++        if (!waited) {
++          waited = true;
++          if (!waiters_++) oldest_wait_ = started;
++        }
++        ready_cv_.wait_for(lock, std::chrono::milliseconds(200));
++        continue;
++      }
++      std::vector<Request> requests;
++      PlanLocked(*file, first, last, false, &requests);
++      // Pinned before anything else is planned: making room for read-ahead must never evict a
++      // block this read is about to copy.
++      for (uint64_t i = first; i <= last; ++i) ++blocks_[Key{file->uid_, i}].pins;
++      if (!planned_ahead && window) {
++        planned_ahead = true;
++        const uint64_t ahead_last = std::min(last_block, (offset + length - 1 + window) / block);
++        if (ahead_last > last) PlanLocked(*file, last + 1, ahead_last, true, &requests);
++      }
++      if (!requests.empty()) {
++        lock.unlock();
++        Issue(file, requests);
++        lock.lock();
++      }
++      // Wait for every block of this read.
++      bool failed = false, ready = false;
++      int32_t fail_status = TXSM_OK;
++      for (;;) {
++        ready = true;
++        failed = false;
++        for (uint64_t i = first; i <= last && ready; ++i) {
++          const Block& b = blocks_[Key{file->uid_, i}];
++          if (b.state == BlockState::kPending) ready = false;
++          if (b.state == BlockState::kFailed) {
++            failed = true;
++            fail_status = b.status;
++          }
++        }
++        if (ready || Clock::now() >= deadline) break;
++        if (!waited) {
++          waited = true;
++          if (!waiters_++) oldest_wait_ = started;
++        }
++        if (!noticed && Clock::now() - started >= config_.slow_notice) {
++          noticed = true;
++          lock.unlock();
++          Log("Network share: waiting for " + file->path_ + " (the share is slow or not answering)");
++          lock.lock();
++          continue;
++        }
++        ready_cv_.wait_until(lock, std::min(deadline, Clock::now() + std::chrono::milliseconds(250)));
++      }
++      if (ready && !failed) break;
++      for (uint64_t i = first; i <= last; ++i) --blocks_[Key{file->uid_, i}].pins;
++      if (!ready || retries >= 2 || Clock::now() >= deadline) {
++        if (waited) --waiters_;
++        ++stats_.failures;
++        errno = ready ? EIO : ETIMEDOUT;
++        const std::string reason = ready ? txsm_status_text(fail_status) : "timed out";
++        lock.unlock();
++        Log("Network share: reading " + file->path_ + " failed: " + reason);
++        return false;
++      }
++      // A lost handle or connection: open it again and ask once more.
++      ++retries;
++      ++stats_.retries;
++      if (fail_status == TXSM_EBADHANDLE || fail_status == TXSM_EIO) file->generation_ = 0;
++    }
++    // Copy out.
++    auto* dst = static_cast<uint8_t*>(out);
++    uint64_t at = offset;
++    size_t left = length;
++    for (uint64_t i = first; i <= last; ++i) {
++      Block& b = blocks_[Key{file->uid_, i}];
++      const uint64_t begin = at - i * block;
++      const size_t take = size_t(std::min<uint64_t>(left, b.data.size() > begin ? b.data.size() - begin : 0));
++      if (take) std::memcpy(dst, b.data.data() + begin, take);
++      dst += take;
++      at += take;
++      left -= take;
++      b.used = true;
++      b.tick = ++tick_;
++      --b.pins;
++    }
++    *count = length - left;
++    const auto finished = Clock::now();
++    stats_.guest_bytes += *count;
++    if (waited) {
++      --waiters_;
++      const uint64_t ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(finished - started).count());
++      ++stats_.waits;
++      stats_.wait_ns += ns;
++      stats_.wait_max_ns = std::max(stats_.wait_max_ns, ns);
++    } else {
++      stats_.ready_bytes += *count;
++    }
++    // The measured rate (an average of the bytes delivered per second, smoothed).
++    const double since = std::chrono::duration<double>(finished - rate_at_).count();
++    if (since >= 1.0) {
++      const double now_rate = double(rate_bytes_) / since;
++      rate_ = rate_ * 0.6 + now_rate * 0.4;
++      rate_bytes_ = 0;
++      rate_at_ = finished;
++    }
++    std::string report;
++    if (finished - report_at_ >= config_.report_every) {
++      report = FormatReport(stats_, std::chrono::duration<double>(finished - report_at_).count());
++      stats_ = {};
++      report_at_ = finished;
++    }
++    lock.unlock();
++    if (!report.empty()) Log(report);
++    return true;
++  }
++
++  std::shared_ptr<Link> link_;
++  Config config_;
++  mutable std::mutex meta_mutex_;  // shares, mounts, listings (taken before mutex_)
++  std::vector<ShareSlot> shares_;
++  uint32_t last_share_id_ = 0;
++  std::unordered_map<std::string, MetaEntry> meta_cache_;
++
++  mutable std::mutex mutex_;  // blocks, files, statistics
++  std::condition_variable ready_cv_;  // a block changed state (with mutex_)
++  std::shared_ptr<Shared> state_ = std::make_shared<Shared>();
++  std::unordered_map<Key, Block, KeyHash> blocks_;
++  std::map<std::string, std::shared_ptr<File>> files_;
++  size_t pool_bytes_ = 0;
++  size_t in_flight_bytes_ = 0;
++  uint64_t tick_ = 0;
++  uint64_t last_uid_ = 0;
++  Stats stats_;
++  double rate_ = 16.0 * 1024 * 1024;  // a first guess until reads are measured
++  uint64_t rate_bytes_ = 0;
++  Clock::time_point started_, report_at_, rate_at_, oldest_wait_;
++  int waiters_ = 0;
++  std::mutex log_mutex_;
++  std::function<void(const std::string&)> log_;
++
++ public:
++  // For the File: its shared_ptr comes from the registry.
++  bool ReadFile(File* raw, uint64_t offset, void* out, size_t length, size_t* count) {
++    std::shared_ptr<File> file;
++    {
++      std::lock_guard<std::mutex> lock(mutex_);
++      auto found = files_.find(raw->path_);
++      if (found != files_.end() && found->second.get() == raw) file = found->second;
++    }
++    if (!file) {
++      // Trimmed from the registry while still held: wrap it without owning it.
++      file = std::shared_ptr<File>(std::shared_ptr<File>{}, raw);
++    }
++    return Read(file, offset, out, length, count);
++  }
++};
++
++inline bool File::Read(uint64_t offset, void* out, size_t length, size_t* count) {
++  return fs_->ReadFile(this, offset, out, length, count);
++}
++
++}  // namespace xbox360ps5::net_fs
+diff --git a/include/xbox360ps5/net_fs_link.hpp b/include/xbox360ps5/net_fs_link.hpp
+new file mode 100644
+index 0000000..30b69a2
+--- /dev/null
++++ b/include/xbox360ps5/net_fs_link.hpp
+@@ -0,0 +1,552 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++// TrinityX360 fix 250 (issue #89): the eboot's side of the link to the network-share helper.
++//
++// smb-helper.elf (fix 251) is a separate program: it holds libsmb2 (LGPL-2.1-or-later), which is
++// never linked into eboot.bin. It listens on 127.0.0.1:TXSM_PORT only. HelperLink connects to it;
++// when nothing listens it streams /app0/smb-helper.elf to the local payload loader (elfldr,
++// 127.0.0.1:9021, the way fix 186 starts lapy.elf) and waits for the port. Without a loader the
++// shares report "helper not running" and nothing else in the app changes.
++//
++// Requests carry ids; one reader thread takes the answers in any order and hands each to its
++// waiter. When the connection drops, every waiting request fails with TXSM_EIO, Generation()
++// moves on, and the next request connects again (NetFs then mounts and opens again).
++// The helper's TXSM_LOG lines go to the log through the same sink as NetFs's own lines.
++#if !defined(_WIN32)
++#include <arpa/inet.h>
++#include <fcntl.h>
++#include <netinet/in.h>
++#include <netinet/tcp.h>
++#include <poll.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <unistd.h>
++
++#include <atomic>
++#include <cerrno>
++#include <chrono>
++#include <condition_variable>
++#include <cstring>
++#include <fstream>
++#include <functional>
++#include <iterator>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include "xbox360ps5/net_fs.hpp"
++#include "xbox360ps5/smb_protocol.h"
++
++namespace xbox360ps5::net_fs {
++
++struct HelperOptions {
++  int port = TXSM_PORT;
++  int loader_port = 9021;                       // elfldr
++  std::string helper_elf = "/app0/smb-helper.elf";
++  bool start_helper = true;                     // false in host checks that start it themselves
++  std::string client_build;                     // the eboot's build label, for the helper's log
++  std::chrono::milliseconds start_wait{4000};   // for the port after streaming the ELF
++  std::chrono::milliseconds call_timeout{15000};
++  std::chrono::milliseconds mount_timeout{30000};
++  std::function<void(const std::string&)> log;
++};
++
++namespace link_detail {
++inline bool SendAll(int fd, const uint8_t* data, size_t size) {
++  while (size) {
++#ifdef MSG_NOSIGNAL
++    const ssize_t sent = ::send(fd, data, size, MSG_NOSIGNAL);
++#else
++    const ssize_t sent = ::send(fd, data, size, 0);
++#endif
++    if (sent < 0 && errno == EINTR) continue;
++    if (sent <= 0) return false;
++    data += sent;
++    size -= size_t(sent);
++  }
++  return true;
++}
++inline bool RecvAll(int fd, uint8_t* data, size_t size) {
++  while (size) {
++    const ssize_t got = ::recv(fd, data, size, 0);
++    if (got < 0 && errno == EINTR) continue;
++    if (got <= 0) return false;
++    data += got;
++    size -= size_t(got);
++  }
++  return true;
++}
++inline void QuietSocket(int fd) {
++#ifdef SO_NOSIGPIPE
++  int one = 1;
++  ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
++#endif
++  int nodelay = 1;
++  ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
++}
++inline void ReceiveTimeout(int fd, int ms) {
++  timeval tv{};
++  tv.tv_sec = ms / 1000;
++  tv.tv_usec = (ms % 1000) * 1000;
++  ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++}
++// -1 with errno (ECONNREFUSED when nothing listens).
++inline int ConnectLoopback(int port, int timeout_ms) {
++  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
++  if (fd < 0) return -1;
++  sockaddr_in address{};
++  address.sin_family = AF_INET;
++  address.sin_port = htons(uint16_t(port));
++  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++  const int flags = ::fcntl(fd, F_GETFL, 0);
++  ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
++  int result = ::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address));
++  if (result != 0 && errno == EINPROGRESS) {
++    pollfd p{fd, POLLOUT, 0};
++    result = ::poll(&p, 1, timeout_ms) == 1 ? 0 : -1;
++    int error = result == 0 ? 0 : ETIMEDOUT;
++    socklen_t length = sizeof(error);
++    if (result == 0) ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length);
++    if (error) {
++      errno = error;
++      result = -1;
++    }
++  }
++  if (result != 0) {
++    const int error = errno;
++    ::close(fd);
++    errno = error;
++    return -1;
++  }
++  ::fcntl(fd, F_SETFL, flags);
++  QuietSocket(fd);
++  return fd;
++}
++}  // namespace link_detail
++
++class HelperLink : public Link {
++ public:
++  explicit HelperLink(HelperOptions options) : options_(std::move(options)) {}
++  ~HelperLink() override {
++    std::thread reader;
++    {
++      std::lock_guard<std::mutex> lock(connect_mutex_);
++      stopping_ = true;
++      CloseSocket();
++      reader = std::move(reader_);
++    }
++    if (reader.joinable()) reader.join();
++  }
++
++  uint64_t Generation() const override { return generation_.load(); }
++  // Why the last connection attempt failed ("" after a success), for the share screen.
++  std::string LastProblem() const {
++    std::lock_guard<std::mutex> lock(connect_mutex_);
++    return problem_;
++  }
++
++  int32_t Mount(uint32_t share_id, const net_share::Share& s, std::string* message) override {
++    std::vector<uint8_t> payload(16 + 6 * (2 + TXSM_MAX_STRING));
++    txsm_cursor c = txsm_cursor_make(payload.data(), payload.size());
++    txsm_put_u32(&c, share_id);
++    for (const std::string* field : {&s.server, &s.share, &s.user, &s.password, &s.domain})
++      txsm_put_str(&c, field->data(), field->size());
++    txsm_put_u8(&c, uint8_t(s.security));
++    if (!c.ok) return TXSM_ETOOBIG;
++    payload.resize(c.at);
++    std::vector<uint8_t> answer;
++    const int32_t status = Call(TXSM_MOUNT, payload, &answer, options_.mount_timeout);
++    std::fill(payload.begin(), payload.end(), 0);  // the password
++    if (message) {
++      message->clear();
++      txsm_cursor a = txsm_cursor_make(answer.data(), answer.size());
++      const char* text;
++      const size_t n = txsm_get_str(&a, &text);
++      if (a.ok) message->assign(text, n);
++      if (message->empty() && status != TXSM_OK) *message = problem_copy();
++    }
++    return status;
++  }
++
++  int32_t Stat(uint32_t share_id, const std::string& path, EntryInfo* info) override {
++    std::vector<uint8_t> answer;
++    const int32_t status = Call(TXSM_STAT, PathPayload(share_id, path), &answer, options_.call_timeout);
++    if (status != TXSM_OK) return status;
++    txsm_cursor a = txsm_cursor_make(answer.data(), answer.size());
++    const uint8_t kind = txsm_get_u8(&a);
++    info->size = txsm_get_u64(&a);
++    info->mtime = txsm_get_u64(&a);
++    info->directory = kind == TXSM_KIND_DIR;
++    const auto slash = path.rfind('/');
++    info->name = slash == std::string::npos ? path : path.substr(slash + 1);
++    return a.ok ? TXSM_OK : TXSM_EPROTO;
++  }
++
++  int32_t List(uint32_t share_id, const std::string& path, std::vector<EntryInfo>* entries,
++               bool* truncated) override {
++    std::vector<uint8_t> answer;
++    const int32_t status = Call(TXSM_LIST, PathPayload(share_id, path), &answer, options_.call_timeout);
++    if (status != TXSM_OK) return status;
++    txsm_cursor a = txsm_cursor_make(answer.data(), answer.size());
++    *truncated = txsm_get_u8(&a) != 0;
++    const uint32_t count = txsm_get_u32(&a);
++    if (count > TXSM_MAX_LIST) return TXSM_EPROTO;
++    entries->clear();
++    entries->reserve(count);
++    for (uint32_t i = 0; i < count && a.ok; ++i) {
++      EntryInfo e;
++      const char* name;
++      const size_t n = txsm_get_str(&a, &name);
++      e.name.assign(name, n);
++      e.directory = txsm_get_u8(&a) == TXSM_KIND_DIR;
++      e.size = txsm_get_u64(&a);
++      e.mtime = txsm_get_u64(&a);
++      if (!e.name.empty() && e.name != "." && e.name != ".." && e.name.find('/') == std::string::npos)
++        entries->push_back(std::move(e));
++    }
++    return a.ok ? TXSM_OK : TXSM_EPROTO;
++  }
++
++  int32_t Open(uint32_t share_id, const std::string& path, uint32_t* handle, uint64_t* size,
++               uint64_t* mtime) override {
++    std::vector<uint8_t> answer;
++    const int32_t status = Call(TXSM_OPEN, PathPayload(share_id, path), &answer, options_.call_timeout);
++    if (status != TXSM_OK) return status;
++    txsm_cursor a = txsm_cursor_make(answer.data(), answer.size());
++    *handle = txsm_get_u32(&a);
++    *size = txsm_get_u64(&a);
++    *mtime = txsm_get_u64(&a);
++    return a.ok ? TXSM_OK : TXSM_EPROTO;
++  }
++
++  void Close(uint32_t handle) override {
++    uint8_t payload[4];
++    txsm_cursor c = txsm_cursor_make(payload, sizeof(payload));
++    txsm_put_u32(&c, handle);
++    Send(TXSM_CLOSE, payload, sizeof(payload), nullptr, /*connect=*/false);
++  }
++
++  void Read(uint32_t handle, uint64_t offset, uint32_t length, ReadDone done) override {
++    if (length > TXSM_MAX_READ) {
++      done(TXSM_ETOOBIG, {});
++      return;
++    }
++    uint8_t payload[16];
++    txsm_cursor c = txsm_cursor_make(payload, sizeof(payload));
++    txsm_put_u32(&c, handle);
++    txsm_put_u64(&c, offset);
++    txsm_put_u32(&c, length);
++    auto shared_done = std::make_shared<ReadDone>(std::move(done));
++    Send(TXSM_READ, payload, sizeof(payload),
++         [shared_done, length](int32_t status, const uint8_t* data, size_t size) {
++           std::vector<uint8_t> bytes;
++           if (status == TXSM_OK) {
++             txsm_cursor a = txsm_cursor_make(const_cast<uint8_t*>(data), size);
++             const uint32_t count = txsm_get_u32(&a);
++             const uint8_t* body = count <= length ? txsm_get_bytes(&a, count) : nullptr;
++             if (body)
++               bytes.assign(body, body + count);
++             else
++               status = TXSM_EPROTO;
++           }
++           (*shared_done)(status, std::move(bytes));
++         });
++  }
++
++  // Asks a running helper to exit (the launcher's "restart helper"; host checks).
++  void Shutdown() {
++    std::vector<uint8_t> answer;
++    Call(TXSM_SHUTDOWN, {}, &answer, std::chrono::milliseconds(3000), /*connect=*/false);
++  }
++
++ private:
++  using Handler = std::function<void(int32_t status, const uint8_t* payload, size_t size)>;
++
++  std::string problem_copy() {
++    std::lock_guard<std::mutex> lock(connect_mutex_);
++    return problem_;
++  }
++
++  void Log(const std::string& line) {
++    if (options_.log) options_.log(line);
++  }
++
++  static std::vector<uint8_t> PathPayload(uint32_t share_id, const std::string& path) {
++    std::vector<uint8_t> payload(4 + 2 + path.size());
++    txsm_cursor c = txsm_cursor_make(payload.data(), payload.size());
++    txsm_put_u32(&c, share_id);
++    txsm_put_str(&c, path.data(), path.size());
++    payload.resize(c.ok ? c.at : 0);
++    return payload;
++  }
++
++  // A blocking request. The answer's payload after the status goes to *answer.
++  int32_t Call(uint16_t type, const std::vector<uint8_t>& payload, std::vector<uint8_t>* answer,
++               std::chrono::milliseconds timeout, bool connect = true) {
++    struct Wait {
++      std::mutex mutex;
++      std::condition_variable cv;
++      bool done = false;
++      int32_t status = TXSM_ETIMEDOUT;
++      std::vector<uint8_t> data;
++    };
++    auto wait = std::make_shared<Wait>();
++    if (payload.empty() && type != TXSM_PING && type != TXSM_SHUTDOWN) return TXSM_ETOOBIG;
++    const uint32_t id = Send(type, payload.data(), payload.size(),
++                             [wait](int32_t status, const uint8_t* data, size_t size) {
++                               std::lock_guard<std::mutex> lock(wait->mutex);
++                               wait->status = status;
++                               wait->data.assign(data, data + size);
++                               wait->done = true;
++                               wait->cv.notify_all();
++                             },
++                             connect);
++    std::unique_lock<std::mutex> lock(wait->mutex);
++    if (!wait->cv.wait_for(lock, timeout, [&] { return wait->done; })) {
++      lock.unlock();
++      Forget(id);
++      return TXSM_ETIMEDOUT;
++    }
++    *answer = std::move(wait->data);
++    return wait->status;
++  }
++
++  void Forget(uint32_t id) {
++    std::lock_guard<std::mutex> lock(pending_mutex_);
++    pending_.erase(id);
++  }
++
++  // Sends one request; `handler` gets the answer (or TXSM_EIO when the link is lost first).
++  // Returns the id (0 when it failed at once; the handler has then run already).
++  uint32_t Send(uint16_t type, const uint8_t* payload, size_t size, Handler handler, bool connect = true) {
++    int fd = -1;
++    uint32_t id = 0;
++    {
++      std::lock_guard<std::mutex> lock(connect_mutex_);
++      if (fd_ < 0 && connect) ConnectLocked();
++      fd = fd_;
++      id = ++last_id_;
++      if (!id) id = ++last_id_;
++    }
++    if (fd < 0) {
++      if (handler) handler(TXSM_ENOHELPER, nullptr, 0);
++      return 0;
++    }
++    if (handler) {
++      std::lock_guard<std::mutex> lock(pending_mutex_);
++      pending_[id] = std::move(handler);
++    }
++    uint8_t header[TXSM_HEADER_SIZE];
++    txsm_header_write(header, type, id, uint32_t(size));
++    bool sent;
++    {
++      std::lock_guard<std::mutex> lock(send_mutex_);
++      sent = link_detail::SendAll(fd, header, sizeof(header)) && (!size || link_detail::SendAll(fd, payload, size));
++    }
++    if (!sent) {
++      std::lock_guard<std::mutex> lock(connect_mutex_);
++      if (fd_ == fd) CloseSocket();  // the reader thread fails the pending requests
++    }
++    return id;
++  }
++
++  // connect_mutex_ held.
++  void CloseSocket() {
++    if (fd_ >= 0) {
++      ::shutdown(fd_, SHUT_RDWR);
++      // The reader thread closes the descriptor when it sees the end.
++      fd_ = -1;
++    }
++  }
++
++  bool StreamHelper() {
++    std::ifstream input(options_.helper_elf, std::ios::binary);
++    if (!input) {
++      problem_ = "the helper " + options_.helper_elf + " is missing";
++      return false;
++    }
++    std::vector<uint8_t> elf((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
++    const int fd = link_detail::ConnectLoopback(options_.loader_port, 1500);
++    if (fd < 0) {
++      problem_ = "the payload loader (elfldr, port " + std::to_string(options_.loader_port) + ") is not running";
++      return false;
++    }
++    const bool ok = link_detail::SendAll(fd, elf.data(), elf.size());
++    ::shutdown(fd, SHUT_WR);
++    ::close(fd);
++    if (!ok) problem_ = "the payload loader did not take the helper";
++    return ok;
++  }
++
++  // HELLO on a fresh socket, before the reader thread runs. TXSM_OK, TXSM_EVERSION or TXSM_EIO.
++  int32_t Hello(int fd, std::string* helper_build) {
++    std::vector<uint8_t> payload(8 + options_.client_build.size());
++    txsm_cursor c = txsm_cursor_make(payload.data(), payload.size());
++    txsm_put_u32(&c, TXSM_VERSION);
++    txsm_put_str(&c, options_.client_build.data(), std::min<size_t>(options_.client_build.size(), 200));
++    payload.resize(c.at);
++    uint8_t header[TXSM_HEADER_SIZE];
++    txsm_header_write(header, TXSM_HELLO, 1, uint32_t(payload.size()));
++    link_detail::ReceiveTimeout(fd, 3000);
++    if (!link_detail::SendAll(fd, header, sizeof(header)) || !link_detail::SendAll(fd, payload.data(), payload.size()))
++      return TXSM_EIO;
++    for (;;) {
++      txsm_header h;
++      if (!link_detail::RecvAll(fd, header, sizeof(header)) || !txsm_header_read(header, &h)) return TXSM_EIO;
++      std::vector<uint8_t> body(h.length);
++      if (h.length && !link_detail::RecvAll(fd, body.data(), body.size())) return TXSM_EIO;
++      if (h.type == TXSM_LOG) {
++        HandleLog(body);
++        continue;
++      }
++      if (h.type != (TXSM_HELLO | TXSM_ANSWER)) return TXSM_EPROTO;
++      txsm_cursor a = txsm_cursor_make(body.data(), body.size());
++      const int32_t status = txsm_get_i32(&a);
++      const uint32_t version = txsm_get_u32(&a);
++      const char* build;
++      const size_t n = txsm_get_str(&a, &build);
++      const char* library;
++      const size_t m = txsm_get_str(&a, &library);
++      if (a.ok) *helper_build = std::string(build, n) + ", " + std::string(library, m);
++      link_detail::ReceiveTimeout(fd, 0);
++      if (!a.ok) return TXSM_EPROTO;
++      if (status != TXSM_OK || version != TXSM_VERSION) return TXSM_EVERSION;
++      return TXSM_OK;
++    }
++  }
++
++  // connect_mutex_ held.
++  void ConnectLocked() {
++    if (stopping_) return;
++    if (reader_.joinable()) {
++      // The previous reader ended (or is ending) with its connection.
++      std::thread old = std::move(reader_);
++      connect_mutex_.unlock();
++      old.join();
++      connect_mutex_.lock();
++      if (fd_ >= 0 || stopping_) return;
++    }
++    const auto now = std::chrono::steady_clock::now();
++    if (last_failure_ != std::chrono::steady_clock::time_point{} && now - last_failure_ < std::chrono::seconds(2))
++      return;  // do not hammer a missing helper from every read
++    bool started = false;
++    for (int attempt = 0; attempt < 2; ++attempt) {
++      int fd = link_detail::ConnectLoopback(options_.port, 500);
++      if (fd < 0 && options_.start_helper && !started) {
++        started = true;
++        if (StreamHelper()) {
++          const auto until = std::chrono::steady_clock::now() + options_.start_wait;
++          while (fd < 0 && std::chrono::steady_clock::now() < until) {
++            std::this_thread::sleep_for(std::chrono::milliseconds(50));
++            fd = link_detail::ConnectLoopback(options_.port, 500);
++          }
++          if (fd < 0) problem_ = "the helper did not start";
++        }
++      } else if (fd < 0 && problem_.empty()) {
++        problem_ = "the helper is not running";
++      }
++      if (fd < 0) break;
++      std::string build;
++      const int32_t hello = Hello(fd, &build);
++      if (hello == TXSM_OK) {
++        fd_ = fd;
++        problem_.clear();
++        last_failure_ = {};
++        ++generation_;
++        Log("Network share: helper connected (" + build + ")");
++        reader_ = std::thread([this, fd] { ReaderLoop(fd); });
++        return;
++      }
++      if (hello == TXSM_EVERSION && attempt == 0 && options_.start_helper) {
++        // An older or newer helper from another build: ask it to leave, then start ours.
++        Log("Network share: helper of another version (" + build + "); restarting it");
++        uint8_t header[TXSM_HEADER_SIZE];
++        txsm_header_write(header, TXSM_SHUTDOWN, 2, 0);
++        link_detail::SendAll(fd, header, sizeof(header));
++        ::close(fd);
++        std::this_thread::sleep_for(std::chrono::milliseconds(400));
++        started = false;
++        continue;
++      }
++      ::close(fd);
++      problem_ = hello == TXSM_EVERSION ? "the helper is of another version" : "the helper did not answer";
++      break;
++    }
++    last_failure_ = now;
++    Log("Network share: no helper: " + problem_);
++  }
++
++  void HandleLog(const std::vector<uint8_t>& body) {
++    txsm_cursor a = txsm_cursor_make(const_cast<uint8_t*>(body.data()), body.size());
++    const char* text;
++    const size_t n = txsm_get_str(&a, &text);
++    if (!a.ok) return;
++    std::string line = "Network share helper: " + std::string(text, n);
++    std::string redacted;
++    if (net_share::RedactLine(line, &redacted)) line = redacted;
++    Log(line);
++  }
++
++  void ReaderLoop(int fd) {
++    std::vector<uint8_t> body;
++    for (;;) {
++      uint8_t raw[TXSM_HEADER_SIZE];
++      txsm_header h;
++      if (!link_detail::RecvAll(fd, raw, sizeof(raw)) || !txsm_header_read(raw, &h)) break;
++      body.resize(h.length);
++      if (h.length && !link_detail::RecvAll(fd, body.data(), body.size())) break;
++      if (h.type == TXSM_LOG) {
++        HandleLog(body);
++        continue;
++      }
++      if (!(h.type & TXSM_ANSWER)) continue;
++      Handler handler;
++      {
++        std::lock_guard<std::mutex> lock(pending_mutex_);
++        auto found = pending_.find(h.id);
++        if (found == pending_.end()) continue;  // timed out and forgotten
++        handler = std::move(found->second);
++        pending_.erase(found);
++      }
++      txsm_cursor a = txsm_cursor_make(body.data(), body.size());
++      const int32_t status = txsm_get_i32(&a);
++      if (!a.ok)
++        handler(TXSM_EPROTO, nullptr, 0);
++      else
++        handler(status, body.data() + a.at, body.size() - a.at);
++    }
++    {
++      std::lock_guard<std::mutex> lock(connect_mutex_);
++      if (fd_ == fd) {
++        fd_ = -1;
++        Log("Network share: helper connection lost");
++      }
++    }
++    ::close(fd);
++    std::map<uint32_t, Handler> lost;
++    {
++      std::lock_guard<std::mutex> lock(pending_mutex_);
++      lost.swap(pending_);
++    }
++    for (auto& entry : lost) entry.second(TXSM_EIO, nullptr, 0);
++  }
++
++  HelperOptions options_;
++  mutable std::mutex connect_mutex_;
++  int fd_ = -1;
++  bool stopping_ = false;
++  uint32_t last_id_ = 0;
++  std::string problem_;
++  std::chrono::steady_clock::time_point last_failure_{};
++  std::thread reader_;
++  std::atomic<uint64_t> generation_{0};
++  std::mutex send_mutex_;
++  std::mutex pending_mutex_;
++  std::map<uint32_t, Handler> pending_;
++};
++
++}  // namespace xbox360ps5::net_fs
++#endif  // !_WIN32
+diff --git a/include/xbox360ps5/net_path_io.hpp b/include/xbox360ps5/net_path_io.hpp
+new file mode 100644
+index 0000000..f6629ea
+--- /dev/null
++++ b/include/xbox360ps5/net_path_io.hpp
+@@ -0,0 +1,240 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++// TrinityX360 fix 250 (issue #89): one place that answers "exists / size / list / read" for a game
++// path, local or on a network share ("/smb/<share>/..."), for the core's launch path and the
++// library. Local paths keep their std::filesystem / stdio behaviour; network paths go through the
++// process's NetFs (made on first use from <data-root>/network-shares.txt, with the helper link).
++//
++// Nothing here writes to a share: the library is read-only there.
++#include <cstdint>
++#include <cstdio>
++#include <filesystem>
++#include <functional>
++#include <memory>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "xbox360ps5/app_identity.hpp"
++#include "xbox360ps5/build_version.hpp"
++#include "xbox360ps5/net_fs.hpp"
++#include "xbox360ps5/net_share_store.hpp"
++#if !defined(_WIN32)
++#include "xbox360ps5/net_fs_link.hpp"
++#endif
++
++namespace xbox360ps5::net_path {
++
++namespace detail {
++struct Global {
++  std::mutex mutex;
++  std::shared_ptr<net_fs::NetFs> fs;
++  std::function<void(const std::string&)> log;
++  std::function<std::shared_ptr<net_fs::Link>()> make_link;  // host checks put a fake here
++  std::filesystem::path store = net_share::StorePath(XBOX360PS5_DATA_ROOT);
++  bool loaded = false;
++  std::vector<net_share::Share> shares;
++};
++inline Global& Get() {
++  static Global global;
++  return global;
++}
++}  // namespace detail
++
++inline bool IsNet(const std::filesystem::path& path) { return net_share::IsNetPath(path.generic_string()); }
++inline bool IsNet(const std::string& path) { return net_share::IsNetPath(path); }
++inline bool IsNet(const char* path) { return net_share::IsNetPath(path); }
++
++// The log sink for NetFs and the helper's lines (canary_game_main sets XELOGW at start).
++inline void SetLog(std::function<void(const std::string&)> log) {
++  auto& g = detail::Get();
++  std::lock_guard<std::mutex> lock(g.mutex);
++  g.log = log;
++  if (g.fs) g.fs->SetLog(std::move(log));
++}
++
++// For the host checks: where the store is and how the link is made.
++inline void Configure(const std::filesystem::path& store, std::function<std::shared_ptr<net_fs::Link>()> make_link) {
++  auto& g = detail::Get();
++  std::lock_guard<std::mutex> lock(g.mutex);
++  g.store = store;
++  g.make_link = std::move(make_link);
++  g.fs.reset();
++  g.loaded = false;
++}
++
++// Where the store is (<data-root>/network-shares.txt).
++inline std::filesystem::path StoreFile() {
++  auto& g = detail::Get();
++  std::lock_guard<std::mutex> lock(g.mutex);
++  return g.store;
++}
++
++// The stored shares (read once; Reload() after the store was saved).
++inline std::vector<net_share::Share> Shares() {
++  auto& g = detail::Get();
++  std::lock_guard<std::mutex> lock(g.mutex);
++  if (!g.loaded) {
++    int skipped = 0;
++    net_share::ReadStore(g.store, g.shares, &skipped);
++    net_share::Secrets::Get().Set(g.shares);
++    g.loaded = true;
++    if (skipped && g.log) g.log("Network shares: " + std::to_string(skipped) + " stored share(s) not valid, ignored");
++  }
++  return g.shares;
++}
++
++// The process's NetFs, or null when no share is stored.
++inline std::shared_ptr<net_fs::NetFs> Fs() {
++  const auto shares = Shares();
++  auto& g = detail::Get();
++  std::lock_guard<std::mutex> lock(g.mutex);
++  if (shares.empty()) return nullptr;
++  if (!g.fs) {
++    std::shared_ptr<net_fs::Link> link;
++    if (g.make_link) {
++      link = g.make_link();
++    } else {
++#if !defined(_WIN32)
++      net_fs::HelperOptions options;
++      options.client_build = kBuildVersionLabel;
++      options.log = g.log;
++      link = std::make_shared<net_fs::HelperLink>(options);
++#endif
++    }
++    if (!link) return nullptr;
++    g.fs = std::make_shared<net_fs::NetFs>(link);
++    g.fs->SetLog(g.log);
++    g.fs->SetShares(shares);
++  }
++  return g.fs;
++}
++
++// After the store changed (the web page or the launcher saved it): re-read it and give NetFs the
++// new list; listings are forgotten, open files keep reading.
++inline void Reload() {
++  auto& g = detail::Get();
++  std::shared_ptr<net_fs::NetFs> fs;
++  {
++    std::lock_guard<std::mutex> lock(g.mutex);
++    g.loaded = false;
++    fs = g.fs;
++  }
++  const auto shares = Shares();
++  if (fs) fs->SetShares(shares);
++}
++
++// Forget cached listings and failed connections (the library's rescan).
++inline void Refresh() {
++  auto& g = detail::Get();
++  std::shared_ptr<net_fs::NetFs> fs;
++  {
++    std::lock_guard<std::mutex> lock(g.mutex);
++    fs = g.fs;
++  }
++  if (fs) fs->Refresh();
++}
++
++inline std::string Generic(const std::filesystem::path& path) {
++  std::string text = path.generic_string();
++  while (text.size() > 1 && text.back() == '/') text.pop_back();
++  return text;
++}
++
++inline std::optional<net_fs::EntryInfo> Stat(const std::filesystem::path& path) {
++  if (!IsNet(path)) {
++    std::error_code error;
++    const auto status = std::filesystem::status(path, error);
++    if (error || !std::filesystem::exists(status)) return std::nullopt;
++    net_fs::EntryInfo info;
++    info.name = path.filename().string();
++    info.directory = std::filesystem::is_directory(status);
++    if (!info.directory) info.size = std::filesystem::file_size(path, error);
++    return info;
++  }
++  auto fs = Fs();
++  net_fs::EntryInfo info;
++  if (!fs || !fs->Stat(Generic(path), &info)) return std::nullopt;
++  return info;
++}
++
++inline bool Exists(const std::filesystem::path& path) { return Stat(path).has_value(); }
++inline bool IsDirectory(const std::filesystem::path& path) {
++  const auto info = Stat(path);
++  return info && info->directory;
++}
++inline bool IsRegularFile(const std::filesystem::path& path) {
++  const auto info = Stat(path);
++  return info && !info->directory;
++}
++inline std::optional<uint64_t> FileSize(const std::filesystem::path& path) {
++  const auto info = Stat(path);
++  if (!info || info->directory) return std::nullopt;
++  return info->size;
++}
++
++// A network folder's entries (names only, no "." or ".."); empty on failure.
++inline std::vector<net_fs::EntryInfo> List(const std::filesystem::path& path) {
++  std::vector<net_fs::EntryInfo> entries;
++  auto fs = Fs();
++  if (fs) fs->List(Generic(path), &entries);
++  return entries;
++}
++
++// A file opened to be read at offsets: a local FILE* or a network File.
++class Reader {
++ public:
++  explicit Reader(const std::filesystem::path& path) {
++    if (IsNet(path)) {
++      if (auto fs = Fs()) file_ = fs->Open(Generic(path));
++      if (file_) size_ = file_->size();
++    } else {
++      local_ = std::fopen(path.string().c_str(), "rb");
++      if (local_ && std::fseek(local_, 0, SEEK_END) == 0) {
++        const long end = std::ftell(local_);
++        size_ = end > 0 ? uint64_t(end) : 0;
++      }
++    }
++  }
++  ~Reader() {
++    if (local_) std::fclose(local_);
++  }
++  Reader(const Reader&) = delete;
++  Reader& operator=(const Reader&) = delete;
++  bool ok() const { return local_ || file_; }
++  uint64_t size() const { return size_; }
++  // Up to `length` bytes at `offset`; *got says how many (short at the end of the file).
++  bool ReadAt(uint64_t offset, void* out, size_t length, size_t* got) {
++    *got = 0;
++    if (file_) return file_->Read(offset, out, length, got);
++    if (!local_) return false;
++    if (std::fseek(local_, long(offset), SEEK_SET) != 0) return false;
++    *got = std::fread(out, 1, length, local_);
++    return true;
++  }
++  // Exactly `length` bytes at `offset`.
++  bool ReadExact(uint64_t offset, void* out, size_t length) {
++    size_t got = 0;
++    return ReadAt(offset, out, length, &got) && got == length;
++  }
++
++ private:
++  std::FILE* local_ = nullptr;
++  std::shared_ptr<net_fs::File> file_;
++  uint64_t size_ = 0;
++};
++
++// The first `limit` bytes (or the whole file when shorter). false when it cannot be read.
++inline bool ReadHead(const std::filesystem::path& path, size_t limit, std::vector<uint8_t>& out) {
++  Reader reader(path);
++  out.clear();
++  if (!reader.ok()) return false;
++  out.resize(size_t(std::min<uint64_t>(limit, reader.size())));
++  size_t got = 0;
++  if (!reader.ReadAt(0, out.data(), out.size(), &got)) return false;
++  out.resize(got);
++  return true;
++}
++
++}  // namespace xbox360ps5::net_path
+diff --git a/include/xbox360ps5/net_share_store.hpp b/include/xbox360ps5/net_share_store.hpp
+new file mode 100644
+index 0000000..7ad04aa
+--- /dev/null
++++ b/include/xbox360ps5/net_share_store.hpp
+@@ -0,0 +1,473 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++// TrinityX360 fix 250 (issue #89): the network shares a player added, kept apart from the game paths.
++//
++// - The store is its own file, <data-root>/network-shares.txt (mode 0600). It is the only place that
++//   holds a server's address, user name and password. Nothing else reads it: game_paths.txt, the
++//   recent list, covers, logs and the bug-report and saves ZIPs only ever see "/smb/<name>/...".
++// - A share's games root is "/smb/<name>[/<folder>]". It passes NormalizeGamePath (an absolute
++//   path), and /smb does not exist on the console, so it never meets a real folder.
++// - The password is kept in plain text (the console has no secret storage the app can use; the
++//   user chose this on 2026-12-02). It is never shown back, logged or sent anywhere but the helper.
++// - Redact() runs on every log line (the logger calls it) and removes the stored passwords and any
++//   "smb://user:password@" or "password=" form a user may have pasted somewhere.
++#include <algorithm>
++#include <atomic>
++#include <cctype>
++#include <cstdint>
++#include <cstdio>
++#include <filesystem>
++#include <fstream>
++#include <memory>
++#include <mutex>
++#include <optional>
++#include <sstream>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace xbox360ps5::net_share {
++
++inline constexpr char kStoreName[] = "network-shares.txt";
++inline constexpr std::string_view kNetRoot = "/smb";
++inline constexpr size_t kMaxShares = 16;
++
++enum class Security : uint8_t { kAuto = 0, kSign = 1, kEncrypt = 2 };
++
++struct Share {
++  std::string name;    // the library's name for it: "/smb/<name>"
++  std::string server;  // IP address or host name
++  std::string share;   // the share on the server
++  std::string folder;  // a folder in the share holding the games ("" = the share's top)
++  std::string user;    // "" = guest
++  std::string domain;  // usually ""
++  std::string password;
++  Security security = Security::kAuto;
++};
++
++inline bool SameName(std::string_view a, std::string_view b) {
++  if (a.size() != b.size()) return false;
++  for (size_t i = 0; i < a.size(); ++i)
++    if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
++      return false;
++  return true;
++}
++
++// A share-relative folder: '\\' becomes '/', outer '/' and spaces go, empty parts are dropped.
++// Returns nullopt for "." or ".." parts or control characters.
++inline std::optional<std::string> NormalizeFolder(std::string_view in) {
++  std::string out;
++  std::string part;
++  auto flush = [&]() -> bool {
++    // Each part loses outer spaces (a stray space typed on the on-screen keyboard).
++    const auto first = part.find_first_not_of(' ');
++    part = first == std::string::npos ? std::string{} : part.substr(first, part.find_last_not_of(' ') - first + 1);
++    if (part.empty()) return true;
++    if (part == "." || part == "..") return false;
++    if (!out.empty()) out += '/';
++    out += part;
++    part.clear();
++    return true;
++  };
++  for (char ch : in) {
++    const auto c = static_cast<unsigned char>(ch);
++    if (c < 0x20 || c == 0x7F) return std::nullopt;
++    if (ch == '/' || ch == '\\') {
++      if (!flush()) return std::nullopt;
++    } else {
++      part += ch;
++    }
++  }
++  if (!flush()) return std::nullopt;
++  if (out.size() > 512) return std::nullopt;
++  return out;
++}
++
++// The reasons Validate gives (English; net_share_web::Translate gives them in the interface's
++// language).
++inline constexpr char kBadName[] = "Enter a name of 1 to 32 characters: letters, digits, spaces, '-', '_' or '.'.";
++inline constexpr char kBadServer[] = "Enter the server's IP address or name.";
++inline constexpr char kBadShare[] = "Enter the share's name, without slashes.";
++inline constexpr char kBadFolder[] = "The folder must be a path inside the share, such as Games/Xbox360.";
++inline constexpr char kBadAccount[] = "The user name, domain or password is too long or has a line break.";
++
++// English reason or "" when the share can be saved.
++inline std::string Validate(const Share& s) {
++  if (s.name.empty() || s.name.size() > 32 || s.name.front() == '.' || s.name.front() == ' ' || s.name.back() == ' ')
++    return kBadName;
++  for (char ch : s.name)
++    if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '-' || ch == '_' || ch == '.' || ch == ' '))
++      return kBadName;
++  if (s.server.empty() || s.server.size() > 253) return kBadServer;
++  for (char ch : s.server)
++    if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '-' || ch == '.' || ch == ':' || ch == '[' ||
++          ch == ']' || ch == '_'))
++      return kBadServer;
++  if (s.share.empty() || s.share.size() > 80) return kBadShare;
++  for (char ch : s.share) {
++    const auto c = static_cast<unsigned char>(ch);
++    if (c < 0x20 || c == 0x7F || ch == '/' || ch == '\\') return kBadShare;
++  }
++  if (!NormalizeFolder(s.folder) || *NormalizeFolder(s.folder) != s.folder) return kBadFolder;
++  for (const std::string* field : {&s.user, &s.domain, &s.password}) {
++    if (field->size() > 256) return kBadAccount;
++    for (char ch : *field)
++      if (ch == '\n' || ch == '\r' || ch == '\0') return kBadAccount;
++  }
++  return {};
++}
++
++// "/smb/<name>" or "/smb/<name>/<folder>": the games root the library scans.
++inline std::string RootPath(const Share& s) {
++  std::string root = std::string(kNetRoot) + "/" + s.name;
++  if (!s.folder.empty()) root += "/" + s.folder;
++  return root;
++}
++
++inline bool IsNetPath(std::string_view path) {
++  return path.size() > kNetRoot.size() + 1 && path.compare(0, kNetRoot.size(), kNetRoot) == 0 &&
++         path[kNetRoot.size()] == '/';
++}
++
++struct NetPath {
++  std::string share_name;
++  std::string relative;  // share-relative, '/'-separated, "" = the share's top
++};
++
++// Splits "/smb/<name>[/rest]" (a normalised path). Rejects ".." and empty parts in the rest.
++inline std::optional<NetPath> SplitNetPath(std::string_view path) {
++  if (!IsNetPath(path)) return std::nullopt;
++  std::string_view rest = path.substr(kNetRoot.size() + 1);
++  const auto slash = rest.find('/');
++  NetPath out;
++  out.share_name = std::string(rest.substr(0, slash));
++  if (out.share_name.empty()) return std::nullopt;
++  if (slash != std::string_view::npos) {
++    auto folder = NormalizeFolder(rest.substr(slash + 1));
++    if (!folder) return std::nullopt;
++    out.relative = *folder;
++  }
++  return out;
++}
++
++inline const char* SecurityName(Security s) {
++  return s == Security::kSign ? "sign" : s == Security::kEncrypt ? "encrypt" : "auto";
++}
++
++inline std::string FormatStore(const std::vector<Share>& shares) {
++  std::string out =
++      "# TrinityX360 network shares (fix 250). This file holds passwords: keep it private.\n"
++      "# Edit it in the app (Settings > Game folders) or on the settings web page.\n";
++  for (const auto& s : shares) {
++    out += "\n[share]\n";
++    out += "name=" + s.name + "\n";
++    out += "server=" + s.server + "\n";
++    out += "share=" + s.share + "\n";
++    out += "folder=" + s.folder + "\n";
++    out += "user=" + s.user + "\n";
++    out += "domain=" + s.domain + "\n";
++    out += "password=" + s.password + "\n";
++    out += std::string("security=") + SecurityName(s.security) + "\n";
++  }
++  return out;
++}
++
++// Reads the store's text. Unknown keys are ignored (a newer build's store stays readable), an
++// invalid share is skipped and counted in *skipped. Names are unique (case-insensitive); the first wins.
++inline std::vector<Share> ParseStore(std::string_view text, int* skipped = nullptr) {
++  std::vector<Share> out;
++  std::optional<Share> current;
++  int bad = 0;
++  auto finish = [&]() {
++    if (!current) return;
++    bool clash = false;
++    for (const auto& s : out) clash = clash || SameName(s.name, current->name);
++    if (Validate(*current).empty() && !clash && out.size() < kMaxShares)
++      out.push_back(*current);
++    else
++      ++bad;
++    current.reset();
++  };
++  size_t at = 0;
++  while (at <= text.size()) {
++    auto end = text.find('\n', at);
++    if (end == std::string_view::npos) end = text.size();
++    std::string_view line = text.substr(at, end - at);
++    at = end + 1;
++    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
++    if (line == "[share]") {
++      finish();
++      current.emplace();
++      if (end == text.size()) break;
++      continue;
++    }
++    if (!current || line.empty() || line.front() == '#') {
++      if (end == text.size()) break;
++      continue;
++    }
++    const auto eq = line.find('=');
++    if (eq != std::string_view::npos) {
++      const std::string_view key = line.substr(0, eq);
++      const std::string value(line.substr(eq + 1));  // kept as is: a password may hold spaces or '='
++      if (key == "name") current->name = value;
++      else if (key == "server") current->server = value;
++      else if (key == "share") current->share = value;
++      else if (key == "folder") current->folder = value;
++      else if (key == "user") current->user = value;
++      else if (key == "domain") current->domain = value;
++      else if (key == "password") current->password = value;
++      else if (key == "security")
++        current->security = value == "sign" ? Security::kSign : value == "encrypt" ? Security::kEncrypt : Security::kAuto;
++    }
++    if (end == text.size()) break;
++  }
++  finish();
++  if (skipped) *skipped = bad;
++  return out;
++}
++
++inline std::filesystem::path StorePath(const std::filesystem::path& data_root) { return data_root / kStoreName; }
++
++inline bool ReadStore(const std::filesystem::path& file, std::vector<Share>& shares, int* skipped = nullptr) {
++  std::ifstream input(file, std::ios::binary);
++  if (!input) {
++    shares.clear();
++    return false;
++  }
++  std::ostringstream text;
++  text << input.rdbuf();
++  shares = ParseStore(text.str(), skipped);
++  return true;
++}
++
++inline void OwnerOnly(const std::filesystem::path& file) {
++  std::error_code ignored;
++  std::filesystem::permissions(file, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
++                               std::filesystem::perm_options::replace, ignored);
++}
++
++// Written beside it and renamed over it; the file is made owner-only (0600) before the password
++// goes in, and again after the rename.
++inline bool WriteStore(const std::filesystem::path& file, const std::vector<Share>& shares) {
++  const std::filesystem::path temporary = file.string() + ".tmp";
++  {
++    std::ofstream create(temporary, std::ios::binary | std::ios::trunc);
++    if (!create) return false;
++  }
++  OwnerOnly(temporary);
++  {
++    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
++    output << FormatStore(shares);
++    output.close();
++    if (!output) {
++      std::error_code ignored;
++      std::filesystem::remove(temporary, ignored);
++      return false;
++    }
++  }
++  std::error_code error;
++  std::filesystem::rename(temporary, file, error);
++  if (error) {
++    std::filesystem::remove(temporary, error);
++    return false;
++  }
++  OwnerOnly(file);
++  return true;
++}
++
++// A file that never goes into a ZIP, a web download or a listing: the store and its temporary.
++inline bool IsPrivateFile(std::string_view file_name) {
++  return file_name == kStoreName || file_name == std::string(kStoreName) + ".tmp";
++}
++
++inline int HexValue(char c) {
++  if (c >= '0' && c <= '9') return c - '0';
++  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
++  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
++  return -1;
++}
++
++inline std::string PercentDecode(std::string_view in) {
++  std::string out;
++  for (size_t i = 0; i < in.size(); ++i) {
++    if (in[i] == '%' && i + 2 < in.size()) {
++      const int hi = HexValue(in[i + 1]);
++      const int lo = HexValue(in[i + 2]);
++      if (hi >= 0 && lo >= 0) {
++        out += static_cast<char>(hi * 16 + lo);
++        i += 2;
++        continue;
++      }
++    }
++    out += in[i];
++  }
++  return out;
++}
++
++// A pasted "smb://[domain;][user[:password]@]server[:port]/share[/folder]" (or "\\server\share\folder")
++// filled into the form's fields. The URL itself is never stored. The name is left as it was.
++inline bool ParseSmbUrl(std::string_view url, Share& out) {
++  while (!url.empty() && std::isspace(static_cast<unsigned char>(url.front()))) url.remove_prefix(1);
++  while (!url.empty() && std::isspace(static_cast<unsigned char>(url.back()))) url.remove_suffix(1);
++  std::string_view rest;
++  if (url.size() > 6 && (url.substr(0, 6) == "smb://" || url.substr(0, 6) == "SMB://")) {
++    rest = url.substr(6);
++  } else if (url.size() > 2 && url.substr(0, 2) == "\\\\") {
++    rest = url.substr(2);
++  } else {
++    return false;
++  }
++  std::string_view authority = rest.substr(0, rest.find_first_of("/\\"));
++  std::string_view path = authority.size() < rest.size() ? rest.substr(authority.size() + 1) : std::string_view{};
++  Share s = out;
++  s.user.clear();
++  s.password.clear();
++  s.domain.clear();
++  const auto at = authority.rfind('@');
++  if (at != std::string_view::npos) {
++    std::string_view who = authority.substr(0, at);
++    authority = authority.substr(at + 1);
++    const auto semi = who.find(';');
++    if (semi != std::string_view::npos) {
++      s.domain = PercentDecode(who.substr(0, semi));
++      who = who.substr(semi + 1);
++    }
++    const auto colon = who.find(':');
++    s.user = PercentDecode(who.substr(0, colon));
++    if (colon != std::string_view::npos) s.password = PercentDecode(who.substr(colon + 1));
++  }
++  // Drop a port (":445"); SMB always uses 445 here. Keep a bracketed IPv6 address whole.
++  if (!authority.empty() && authority.front() == '[') {
++    const auto close = authority.find(']');
++    if (close == std::string_view::npos) return false;
++    authority = authority.substr(0, close + 1);
++  } else if (const auto colon = authority.find(':'); colon != std::string_view::npos) {
++    authority = authority.substr(0, colon);
++  }
++  s.server = PercentDecode(authority);
++  std::string decoded = PercentDecode(path);
++  std::replace(decoded.begin(), decoded.end(), '\\', '/');
++  const auto slash = decoded.find('/');
++  s.share = decoded.substr(0, slash);
++  auto folder = NormalizeFolder(slash == std::string::npos ? std::string_view{} : std::string_view(decoded).substr(slash + 1));
++  if (!folder || s.server.empty() || s.share.empty()) return false;
++  s.folder = *folder;
++  out = std::move(s);
++  return true;
++}
++
++// --- Log redaction --------------------------------------------------------------------------------
++// The passwords of the stored shares, set when the store is read or saved. Passwords shorter than
++// 4 characters are not searched for (they would hide ordinary words); the code never logs a
++// password anyway, this is the second line of defence.
++class Secrets {
++ public:
++  static Secrets& Get() {
++    static Secrets instance;
++    return instance;
++  }
++  void Set(const std::vector<Share>& shares) {
++    auto next = std::make_shared<std::vector<std::string>>();
++    for (const auto& s : shares)
++      if (s.password.size() >= 4) next->push_back(s.password);
++    std::lock_guard<std::mutex> lock(mutex_);
++    list_ = std::move(next);
++    any_.store(!list_->empty(), std::memory_order_release);
++  }
++  std::shared_ptr<const std::vector<std::string>> List() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return list_;
++  }
++  bool Any() const { return any_.load(std::memory_order_acquire); }
++
++ private:
++  mutable std::mutex mutex_;
++  std::shared_ptr<const std::vector<std::string>> list_ = std::make_shared<std::vector<std::string>>();
++  std::atomic<bool> any_{false};
++};
++
++inline bool ContainsNoCase(std::string_view hay, std::string_view needle, size_t from, size_t* at) {
++  for (size_t i = from; i + needle.size() <= hay.size(); ++i) {
++    bool same = true;
++    for (size_t j = 0; j < needle.size() && same; ++j)
++      same = std::tolower(static_cast<unsigned char>(hay[i + j])) == std::tolower(static_cast<unsigned char>(needle[j]));
++    if (same) {
++      *at = i;
++      return true;
++    }
++  }
++  return false;
++}
++
++// Cheap test first: most lines hold none of the markers and no stored password.
++inline bool NeedsRedaction(std::string_view line, const std::vector<std::string>& secrets) {
++  size_t at;
++  if (ContainsNoCase(line, "smb://", 0, &at) || ContainsNoCase(line, "password", 0, &at) ||
++      ContainsNoCase(line, "passwd", 0, &at))
++    return true;
++  for (const auto& secret : secrets)
++    if (line.find(secret) != std::string_view::npos) return true;
++  return false;
++}
++
++inline std::string Redact(std::string_view line, const std::vector<std::string>& secrets) {
++  std::string out(line);
++  // 1. Stored passwords anywhere in the line.
++  for (const auto& secret : secrets) {
++    if (secret.empty()) continue;
++    for (size_t at = out.find(secret); at != std::string::npos; at = out.find(secret, at + 3))
++      out.replace(at, secret.size(), "***");
++  }
++  // 2. "smb://user:password@host": the part between ':' and '@' of the authority.
++  size_t from = 0, at;
++  while (ContainsNoCase(out, "smb://", from, &at)) {
++    const size_t begin = at + 6;
++    size_t end = begin;
++    while (end < out.size() && out[end] != '/' && out[end] != ' ' && out[end] != '"' && out[end] != '\'') ++end;
++    const auto authority = std::string_view(out).substr(begin, end - begin);
++    const auto amp = authority.rfind('@');
++    if (amp != std::string_view::npos) {
++      const auto colon = authority.find(':');
++      if (colon != std::string_view::npos && colon < amp && authority.substr(colon + 1, amp - colon - 1) != "***")
++        out.replace(begin + colon + 1, amp - colon - 1, "***");
++    }
++    from = begin;
++  }
++  // 3. "password=value", "password: value", "\"password\":\"value\"" (any case, also "passwd").
++  for (std::string_view key : {std::string_view("password"), std::string_view("passwd")}) {
++    from = 0;
++    while (ContainsNoCase(out, key, from, &at)) {
++      size_t v = at + key.size();
++      while (v < out.size() && (out[v] == '"' || out[v] == '\'')) ++v;
++      while (v < out.size() && out[v] == ' ') ++v;
++      if (v < out.size() && (out[v] == '=' || out[v] == ':')) {
++        ++v;
++        while (v < out.size() && (out[v] == ' ' || out[v] == '"' || out[v] == '\'')) ++v;
++        size_t e = v;
++        while (e < out.size() && out[e] != ' ' && out[e] != '"' && out[e] != '\'' && out[e] != '&' && out[e] != ',' &&
++               out[e] != '}' && out[e] != '\n')
++          ++e;
++        if (e > v && std::string_view(out).substr(v, e - v) != "***") out.replace(v, e - v, "***");
++      }
++      from = at + key.size();
++    }
++  }
++  return out;
++}
++
++// What the logger calls on every line: unchanged unless it needs redaction.
++inline bool RedactLine(std::string_view line, std::string* out) {
++  if (!Secrets::Get().Any()) {
++    // No stored password: no lock on the logger's path, only the markers.
++    static const std::vector<std::string> none;
++    if (!NeedsRedaction(line, none)) return false;
++    *out = Redact(line, none);
++    return *out != line;
++  }
++  const auto secrets = Secrets::Get().List();
++  if (!NeedsRedaction(line, *secrets)) return false;
++  *out = Redact(line, *secrets);
++  return *out != line;
++}
++
++}  // namespace xbox360ps5::net_share
+diff --git a/include/xbox360ps5/smb_protocol.h b/include/xbox360ps5/smb_protocol.h
+new file mode 100644
+index 0000000..797aad0
+--- /dev/null
++++ b/include/xbox360ps5/smb_protocol.h
+@@ -0,0 +1,264 @@
++/* SPDX-License-Identifier: MIT */
++/* TrinityX360 fix 250/251 (issue #89): the framed protocol between eboot.bin (NetFs, MIT) and the
++ * separate network-share helper smb-helper.elf (MIT main + LGPL libsmb2). It is our own protocol,
++ * written for this project; nothing in it comes from libsmb2. One copy of this header is compiled
++ * into both programs (assemble copies it to include/xbox360ps5/smb_protocol.h) and into the host checks.
++ *
++ * Transport: TCP on 127.0.0.1:TXSM_PORT only. Every message is a 16-byte header followed by
++ * `length` payload bytes. Integers are little-endian. A string is u16 byte count + UTF-8 bytes (no
++ * NUL). Every request carries an id; the answer has the same id and type | TXSM_ANSWER, and answers
++ * may come in any order. The helper may also send TXSM_LOG lines (id 0) at any time.
++ *
++ * Every answer's payload starts with an i32 status (TXSM_OK or a TXSM_E* code below).
++ *
++ *   HELLO    u32 version, str client_build              -> u32 version, str helper_build, str library
++ *   MOUNT    u32 share, str server, str share_name, str user, str password, str domain, u8 security
++ *                                                       -> str message (empty when OK)
++ *   UNMOUNT  u32 share                                  -> (status only)
++ *   STAT     u32 share, str path                        -> u8 kind, u64 size, u64 mtime
++ *   LIST     u32 share, str path                        -> u8 truncated, u32 count,
++ *                                                          count x (str name, u8 kind, u64 size, u64 mtime)
++ *   OPEN     u32 share, str path                        -> u32 handle, u64 size, u64 mtime
++ *   READ     u32 handle, u64 offset, u32 length         -> u32 count, count bytes
++ *   CLOSE    u32 handle                                 -> (status only)
++ *   PING     (empty)                                    -> (status only)
++ *   SHUTDOWN (empty)                                    -> (status only), then the helper exits
++ *   LOG      (helper -> eboot, no answer)               str line (never holds a password)
++ *
++ * Paths are share-relative with '/' separators and no leading '/', ".." or empty parts.
++ * The password travels only in MOUNT and is never written anywhere by the helper. */
++#ifndef TXSM_PROTOCOL_H
++#define TXSM_PROTOCOL_H
++
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++#define TXSM_MAGIC 0x4D535854u /* "TXSM" */
++#define TXSM_VERSION 1u
++#define TXSM_PORT 9369
++#define TXSM_HEADER_SIZE 16u
++#define TXSM_MAX_READ (1024u * 1024u)
++#define TXSM_MAX_PAYLOAD (TXSM_MAX_READ + 64u)
++#define TXSM_MAX_STRING 1024u
++#define TXSM_MAX_LIST 8192u
++
++enum txsm_type {
++  TXSM_HELLO = 1,
++  TXSM_MOUNT = 2,
++  TXSM_UNMOUNT = 3,
++  TXSM_STAT = 4,
++  TXSM_LIST = 5,
++  TXSM_OPEN = 6,
++  TXSM_READ = 7,
++  TXSM_CLOSE = 8,
++  TXSM_PING = 9,
++  TXSM_SHUTDOWN = 10,
++  TXSM_LOG = 0x40,
++  TXSM_ANSWER = 0x8000
++};
++
++enum txsm_status {
++  TXSM_OK = 0,
++  TXSM_EPROTO = -1,      /* malformed message */
++  TXSM_EVERSION = -2,    /* protocol version mismatch */
++  TXSM_ENOTMOUNTED = -3, /* share id not mounted */
++  TXSM_EAUTH = -4,       /* user name or password refused */
++  TXSM_EHOST = -5,       /* server unreachable or name not resolved */
++  TXSM_ESHARE = -6,      /* no such share */
++  TXSM_ENOENT = -7,      /* no such file or folder */
++  TXSM_EIO = -8,         /* read failed, connection lost */
++  TXSM_EBADHANDLE = -9,  /* handle unknown (helper restarted or session lost) */
++  TXSM_ETOOBIG = -10,    /* request too large */
++  TXSM_EBUSY = -11,      /* too many open files or requests */
++  TXSM_ENOTDIR = -12,
++  TXSM_EISDIR = -13,
++  TXSM_ETIMEDOUT = -14,
++  TXSM_ENOHELPER = -15   /* eboot side only: no helper answers on the port (none could start) */
++};
++
++enum txsm_kind { TXSM_KIND_FILE = 1, TXSM_KIND_DIR = 2 };
++enum txsm_security { TXSM_SECURITY_AUTO = 0, TXSM_SECURITY_SIGN = 1, TXSM_SECURITY_ENCRYPT = 2 };
++
++typedef struct txsm_header {
++  uint32_t magic;
++  uint16_t type;
++  uint16_t flags;
++  uint32_t id;
++  uint32_t length;
++} txsm_header;
++
++/* A bounded cursor over a byte buffer. Every put/get checks the bounds; after the first failure
++ * `ok` stays 0 and later calls do nothing, so a caller checks `ok` once at the end. */
++typedef struct txsm_cursor {
++  uint8_t* data;
++  size_t size;
++  size_t at;
++  int ok;
++} txsm_cursor;
++
++static inline txsm_cursor txsm_cursor_make(void* data, size_t size) {
++  txsm_cursor c;
++  c.data = (uint8_t*)data;
++  c.size = size;
++  c.at = 0;
++  c.ok = 1;
++  return c;
++}
++
++static inline int txsm_room(txsm_cursor* c, size_t n) {
++  if (!c->ok || n > c->size || c->at > c->size - n) {
++    c->ok = 0;
++    return 0;
++  }
++  return 1;
++}
++
++static inline void txsm_put_u8(txsm_cursor* c, uint8_t v) {
++  if (txsm_room(c, 1)) c->data[c->at++] = v;
++}
++static inline void txsm_put_u16(txsm_cursor* c, uint16_t v) {
++  if (!txsm_room(c, 2)) return;
++  c->data[c->at++] = (uint8_t)v;
++  c->data[c->at++] = (uint8_t)(v >> 8);
++}
++static inline void txsm_put_u32(txsm_cursor* c, uint32_t v) {
++  int i;
++  if (!txsm_room(c, 4)) return;
++  for (i = 0; i < 4; ++i) c->data[c->at++] = (uint8_t)(v >> (8 * i));
++}
++static inline void txsm_put_u64(txsm_cursor* c, uint64_t v) {
++  int i;
++  if (!txsm_room(c, 8)) return;
++  for (i = 0; i < 8; ++i) c->data[c->at++] = (uint8_t)(v >> (8 * i));
++}
++static inline void txsm_put_i32(txsm_cursor* c, int32_t v) { txsm_put_u32(c, (uint32_t)v); }
++static inline void txsm_put_bytes(txsm_cursor* c, const void* p, size_t n) {
++  if (!txsm_room(c, n)) return;
++  if (n) memcpy(c->data + c->at, p, n);
++  c->at += n;
++}
++static inline void txsm_put_str(txsm_cursor* c, const char* s, size_t n) {
++  if (n > TXSM_MAX_STRING) {
++    c->ok = 0;
++    return;
++  }
++  txsm_put_u16(c, (uint16_t)n);
++  txsm_put_bytes(c, s, n);
++}
++
++static inline uint8_t txsm_get_u8(txsm_cursor* c) {
++  return txsm_room(c, 1) ? c->data[c->at++] : 0;
++}
++static inline uint16_t txsm_get_u16(txsm_cursor* c) {
++  uint16_t v;
++  if (!txsm_room(c, 2)) return 0;
++  v = (uint16_t)(c->data[c->at] | (c->data[c->at + 1] << 8));
++  c->at += 2;
++  return v;
++}
++static inline uint32_t txsm_get_u32(txsm_cursor* c) {
++  uint32_t v = 0;
++  int i;
++  if (!txsm_room(c, 4)) return 0;
++  for (i = 0; i < 4; ++i) v |= (uint32_t)c->data[c->at++] << (8 * i);
++  return v;
++}
++static inline uint64_t txsm_get_u64(txsm_cursor* c) {
++  uint64_t v = 0;
++  int i;
++  if (!txsm_room(c, 8)) return 0;
++  for (i = 0; i < 8; ++i) v |= (uint64_t)c->data[c->at++] << (8 * i);
++  return v;
++}
++static inline int32_t txsm_get_i32(txsm_cursor* c) { return (int32_t)txsm_get_u32(c); }
++/* Points *s at the string's bytes inside the buffer (not NUL-terminated) and returns its length. */
++static inline size_t txsm_get_str(txsm_cursor* c, const char** s) {
++  size_t n = txsm_get_u16(c);
++  *s = "";
++  if (!c->ok) return 0;
++  if (n > TXSM_MAX_STRING || !txsm_room(c, n)) {
++    c->ok = 0;
++    return 0;
++  }
++  *s = (const char*)(c->data + c->at);
++  c->at += n;
++  return n;
++}
++static inline const uint8_t* txsm_get_bytes(txsm_cursor* c, size_t n) {
++  const uint8_t* p;
++  if (!txsm_room(c, n)) return NULL;
++  p = c->data + c->at;
++  c->at += n;
++  return p;
++}
++
++static inline void txsm_header_write(uint8_t out[TXSM_HEADER_SIZE], uint16_t type, uint32_t id,
++                                     uint32_t length) {
++  txsm_cursor c = txsm_cursor_make(out, TXSM_HEADER_SIZE);
++  txsm_put_u32(&c, TXSM_MAGIC);
++  txsm_put_u16(&c, type);
++  txsm_put_u16(&c, 0);
++  txsm_put_u32(&c, id);
++  txsm_put_u32(&c, length);
++}
++
++/* 1 = a valid header, 0 = not one (wrong magic, or a payload larger than TXSM_MAX_PAYLOAD). */
++static inline int txsm_header_read(const uint8_t in[TXSM_HEADER_SIZE], txsm_header* h) {
++  txsm_cursor c = txsm_cursor_make((void*)in, TXSM_HEADER_SIZE);
++  h->magic = txsm_get_u32(&c);
++  h->type = txsm_get_u16(&c);
++  h->flags = txsm_get_u16(&c);
++  h->id = txsm_get_u32(&c);
++  h->length = txsm_get_u32(&c);
++  return c.ok && h->magic == TXSM_MAGIC && h->length <= TXSM_MAX_PAYLOAD;
++}
++
++/* A share-relative path the helper accepts: not empty is allowed (the share's root), no leading
++ * '/', no backslash, no control characters, no empty, "." or ".." component, at most
++ * TXSM_MAX_STRING bytes. */
++static inline int txsm_path_ok(const char* p, size_t n) {
++  size_t start = 0, i;
++  if (n > TXSM_MAX_STRING) return 0;
++  if (n == 0) return 1;
++  if (p[0] == '/' || p[n - 1] == '/') return 0;
++  for (i = 0; i <= n; ++i) {
++    if (i < n) {
++      unsigned char ch = (unsigned char)p[i];
++      if (ch < 0x20 || ch == 0x7F || ch == '\\') return 0;
++      if (ch != '/') continue;
++    }
++    {
++      size_t len = i - start;
++      if (len == 0) return 0;
++      if (len == 1 && p[start] == '.') return 0;
++      if (len == 2 && p[start] == '.' && p[start + 1] == '.') return 0;
++    }
++    start = i + 1;
++  }
++  return 1;
++}
++
++static inline const char* txsm_status_text(int32_t status) {
++  switch (status) {
++    case TXSM_OK: return "ok";
++    case TXSM_EPROTO: return "protocol error";
++    case TXSM_EVERSION: return "helper version mismatch";
++    case TXSM_ENOTMOUNTED: return "share not connected";
++    case TXSM_EAUTH: return "user name or password refused";
++    case TXSM_EHOST: return "server not reachable";
++    case TXSM_ESHARE: return "share not found";
++    case TXSM_ENOENT: return "not found";
++    case TXSM_EIO: return "read failed";
++    case TXSM_EBADHANDLE: return "file handle lost";
++    case TXSM_ETOOBIG: return "request too large";
++    case TXSM_EBUSY: return "helper busy";
++    case TXSM_ENOTDIR: return "not a folder";
++    case TXSM_EISDIR: return "is a folder";
++    case TXSM_ETIMEDOUT: return "timed out";
++    case TXSM_ENOHELPER: return "network helper not running";
++    default: return "unknown error";
++  }
++}
++
++#endif /* TXSM_PROTOCOL_H */
+diff --git a/port/readonly_file_pool.hpp b/port/readonly_file_pool.hpp
+index 8982411..3767d8f 100644
+--- a/port/readonly_file_pool.hpp
++++ b/port/readonly_file_pool.hpp
+@@ -75,6 +75,10 @@ class ReadOnlyFilePool {
+ class PooledReadOnlyFileHandle final : public xe::filesystem::FileHandle {
+  public:
+   static std::unique_ptr<xe::filesystem::FileHandle> Open(const std::filesystem::path& path) {
++    // TrinityX360 fix 250: a file on a network share ("/smb/...") has no descriptor to pool; it is
++    // read through NetFs (FileHandle::OpenExisting's read-only network branch).
++    if (path.generic_string().rfind("/smb/", 0) == 0)
++      return xe::filesystem::FileHandle::OpenExisting(path, xe::filesystem::FileAccess::kGenericRead);
+     struct stat identity{};
+     if (!ReadOnlyFilePool::Get().Inspect(path, identity)) return nullptr;
+     return std::unique_ptr<xe::filesystem::FileHandle>(new PooledReadOnlyFileHandle(path, identity));
+diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
+index d921ed4..f35ede4 100644
+--- a/src/canary_game_main.cpp
++++ b/src/canary_game_main.cpp
+@@ -213,6 +213,7 @@ int PictureState();  // 1: a picture with content was shown; -1: only black for
+ #include "xbox360ps5/option_groups.hpp"  // fix 149: the Emulation (advanced) page's notice
+ #include "xbox360ps5/picture_features.hpp"  // fix 213: integer scaling and scanlines
+ #include "xbox360ps5/elevate_probe.hpp"  // fix 186c: optional UID-0 elevation probe (issue #80)
++#include "xbox360ps5/net_path_io.hpp"  // fix 250: games on a network share (issue #89)
+ #include "third_party/imgui/imgui.h"
+ #include <algorithm>
+ #include <atomic>
+@@ -3212,6 +3213,8 @@ int main(int argc, char** argv) {
+   // of the title runs without arguments, so the game starts once; a restart
+   // into the same game keeps it forwarded through launch-once.txt.
+   for (int i = 0; i < argc && i < 16 && argv && argv[i]; ++i) XELOGW("Start argument {}: {}", i, argv[i]);
++  // Fix 250 (issue #89): NetFs's and the share helper's lines go to this log.
++  xbox360ps5::net_path::SetLog([](const std::string& line) { XELOGW("{}", line); });
+   const auto forward = xbox360ps5::forward::Parse(argc, argv);
+   std::string game_txt;
+   if (forward.rom.empty()) {
+@@ -3234,7 +3237,8 @@ int main(int argc, char** argv) {
+     if (std::getline(input, line)) { if (!line.empty() && line.back() == '\r') line.pop_back(); game = line; }
+   }
+   // An explicit path starts that game at once; otherwise the library opens.
+-  if (!game.empty() && !std::filesystem::is_regular_file(game, error)) {
++  if (!game.empty() && !std::filesystem::is_regular_file(game, error) &&
++      !xbox360ps5::net_path::IsRegularFile(game)) {  // fix 250: or a file on a network share
+     XELOGE("Configured game {} does not exist; opening the library", game.string());
+     game.clear();
+   }
+diff --git a/.deps/xenia-canary/src/xenia/base/filesystem_posix.cc b/.deps/xenia-canary/src/xenia/base/filesystem_posix.cc
+index cf124bd..2c05dc9 100644
+--- a/.deps/xenia-canary/src/xenia/base/filesystem_posix.cc
++++ b/.deps/xenia-canary/src/xenia/base/filesystem_posix.cc
+@@ -16,6 +16,9 @@
+ #include "xbox360ps5/write_trace.hpp"  // fix 148g
+ #include <chrono>  // fix 148g
+ #include <vector>  // fix 148g
++#if XE_PLATFORM_PS5
++#include "xbox360ps5/net_path_io.hpp"  // fix 250
++#endif
+ 
+ #include <assert.h>
+ #include <dirent.h>
+@@ -254,8 +257,57 @@ class PosixFileHandle : public FileHandle {
+   uint64_t writes_ = 0, next_offset_ = 0;  // fix 148g
+ };
+ 
++#if XE_PLATFORM_PS5
++// TrinityX360 fix 250 (issue #89): a file on a network share, read through NetFs.
++class NetShareFileHandle : public FileHandle {
++ public:
++  NetShareFileHandle(const std::filesystem::path& path, std::shared_ptr<xbox360ps5::net_fs::File> file)
++      : FileHandle(path), file_(std::move(file)) {}
++  bool Read(size_t file_offset, void* buffer, size_t buffer_length, size_t* out_bytes_read) override {
++    return file_->Read(file_offset, buffer, buffer_length, out_bytes_read);
++  }
++  bool Write(size_t, const void*, size_t, size_t* out_bytes_written) override {
++    *out_bytes_written = 0;
++    errno = EROFS;
++    return false;
++  }
++  bool SetLength(size_t) override {
++    errno = EROFS;
++    return false;
++  }
++  void Flush() override {}
++
++ private:
++  std::shared_ptr<xbox360ps5::net_fs::File> file_;
++};
++
++static FileInfo NetShareInfo(const std::filesystem::path& parent, const xbox360ps5::net_fs::EntryInfo& entry) {
++  FileInfo info{};
++  info.type = entry.directory ? FileInfo::Type::kDirectory : FileInfo::Type::kFile;
++  info.total_size = entry.directory ? 0 : size_t(entry.size);
++  info.path = parent;
++  info.name = entry.name;
++  const uint64_t time = convertUnixtimeToWinFiletime(time_t(entry.mtime));
++  info.create_timestamp = info.access_timestamp = info.write_timestamp = time;
++  return info;
++}
++#endif
++
+ std::unique_ptr<FileHandle> FileHandle::OpenExisting(
+     const std::filesystem::path& path, uint32_t desired_access) {
++#if XE_PLATFORM_PS5
++  if (xbox360ps5::net_path::IsNet(path)) {  // fix 250: read-only
++    if (desired_access & (FileAccess::kGenericWrite | FileAccess::kGenericAll | FileAccess::kFileWriteData |
++                          FileAccess::kFileAppendData)) {
++      errno = EROFS;
++      return nullptr;
++    }
++    auto fs = xbox360ps5::net_path::Fs();
++    auto file = fs ? fs->Open(xbox360ps5::net_path::Generic(path)) : nullptr;
++    if (!file) return nullptr;
++    return std::make_unique<NetShareFileHandle>(path, std::move(file));
++  }
++#endif
+   int open_access = 0;
+   if (desired_access & FileAccess::kGenericRead) {
+     open_access |= O_RDONLY;
+@@ -308,6 +360,15 @@ std::unique_ptr<FileHandle> FileHandle::OpenExisting(
+ }
+ 
+ std::optional<FileInfo> GetInfo(const std::filesystem::path& path) {
++#if XE_PLATFORM_PS5
++  if (xbox360ps5::net_path::IsNet(path)) {  // fix 250
++    const auto entry = xbox360ps5::net_path::Stat(path);
++    if (!entry) return {};
++    auto info = NetShareInfo(path.parent_path(), *entry);
++    info.name = path.filename();
++    return info;
++  }
++#endif
+   FileInfo info{};
+   struct stat st;
+   if (stat(path.c_str(), &st) == 0) {
+@@ -331,6 +392,12 @@ std::optional<FileInfo> GetInfo(const std::filesystem::path& path) {
+ 
+ std::vector<FileInfo> ListFiles(const std::filesystem::path& path) {
+   std::vector<FileInfo> result;
++#if XE_PLATFORM_PS5
++  if (xbox360ps5::net_path::IsNet(path)) {  // fix 250
++    for (const auto& entry : xbox360ps5::net_path::List(path)) result.push_back(NetShareInfo(path, entry));
++    return result;
++  }
++#endif
+ 
+   DIR* dir = opendir(path.c_str());
+   if (!dir) {
+diff --git a/.deps/xenia-canary/src/xenia/base/logging.cc b/.deps/xenia-canary/src/xenia/base/logging.cc
+index 4776260..02e048e 100644
+--- a/.deps/xenia-canary/src/xenia/base/logging.cc
++++ b/.deps/xenia-canary/src/xenia/base/logging.cc
+@@ -38,6 +38,9 @@
+ #include "xenia/base/threading.h"
+ #if XE_PLATFORM_PS5
+ #include "xbox360ps5/hang_watch.hpp"  // fix 47: the log's progress
++#if XE_PLATFORM_PS5
++#include "xbox360ps5/net_share_store.hpp"  // fix 250: network-share passwords never reach the log
++#endif
+ #include "xbox360ps5/log_ring.hpp"    // fix 154: a full ring drops lines
+ #endif
+ 
+@@ -724,6 +727,15 @@ void logging::internal::AppendLogLine(LogLevel log_level,
+   if (!logger_ || !written) {
+     return;
+   }
++#if XE_PLATFORM_PS5
++  // TrinityX360 fix 250: a stored share password or a pasted "smb://user:password@" never reaches
++  // the log or the recent lines (bug reports).
++  std::string redacted;
++  if (xbox360ps5::net_share::RedactLine(std::string_view(thread_log_buffer_, written), &redacted)) {
++    logging::AppendLogLine(log_level, prefix_char, redacted, LogSrc::Uncategorized);
++    return;
++  }
++#endif
+   // Xbox360PS5: the caller has checked the line's source; a line reaches
+   // this point for the log, for the recent lines, or for both.
+   if (IsKept(log_level, LogSrc::Uncategorized)) {
+@@ -746,8 +758,15 @@ void logging::AppendLogLine(LogLevel log_level, const char prefix_char,
+   if (!str.size()) {
+     return;
+   }
++#if XE_PLATFORM_PS5
++  std::string redacted;  // fix 250
++  const std::string_view line =
++      xbox360ps5::net_share::RedactLine(str, &redacted) ? std::string_view(redacted) : str;
++#else
++  const std::string_view line = str;
++#endif
+   if (IsKept(log_level, log_mask)) {
+-    RememberLine(prefix_char, str.data(), str.size());
++    RememberLine(prefix_char, line.data(), line.size());
+   }
+   if (!GoesToLog(log_level, log_mask)) {
+     return;
+@@ -758,7 +777,7 @@ void logging::AppendLogLine(LogLevel log_level, const char prefix_char,
+   }
+ #endif
+   logger_->AppendLine(xe::threading::current_thread_id(), prefix_char,
+-                      str.data(), str.size());
++                      line.data(), line.size());
+ }
+ 
+ void FatalError(const std::string_view str) {
+diff --git a/.deps/xenia-canary/src/xenia/base/mapped_memory_posix.cc b/.deps/xenia-canary/src/xenia/base/mapped_memory_posix.cc
+index 1ef2c69..94239b6 100644
+--- a/.deps/xenia-canary/src/xenia/base/mapped_memory_posix.cc
++++ b/.deps/xenia-canary/src/xenia/base/mapped_memory_posix.cc
+@@ -25,6 +25,7 @@
+ #include <sys/disk.h>
+ #include <sys/ioctl.h>
+ #include "disc_relay.hpp"
++#include "xbox360ps5/net_path_io.hpp"  // fix 250
+ #endif
+ 
+ #include "xenia/base/filesystem.h"
+@@ -372,9 +373,51 @@ class DiscDriveMemory : public MappedMemory {
+ };
+ #endif
+ 
++#if XE_PLATFORM_PS5
++// TrinityX360 fix 250 (issue #89): a game on a network share ("/smb/<share>/..."). Nothing is
++// mapped: ReadAt goes through NetFs (its block pool and read-ahead) to the separate helper
++// smb-helper.elf; slices share the open file.
++class NetShareMemory : public MappedMemory {
++ public:
++  NetShareMemory(std::shared_ptr<xbox360ps5::net_fs::File> file, uint64_t start, size_t length)
++      : MappedMemory(nullptr, length), file_(std::move(file)), start_(start) {}
++
++  bool ReadAt(size_t offset, void* buffer, size_t length) const override {
++    if (offset > size() || length > size() - offset) return false;
++    size_t got = 0;
++    return file_->Read(start_ + offset, buffer, length, &got) && got == length;
++  }
++
++  std::unique_ptr<MappedMemory> Slice(size_t offset, size_t length) override {
++    if (offset > size() || length > size() - offset) return nullptr;
++    return std::make_unique<NetShareMemory>(file_, start_ + offset, length);
++  }
++
++  static std::unique_ptr<MappedMemory> Open(const std::filesystem::path& path, size_t offset, size_t length) {
++    auto fs = xbox360ps5::net_path::Fs();
++    int32_t status = TXSM_ENOTMOUNTED;
++    auto file = fs ? fs->Open(xbox360ps5::net_path::Generic(path), &status) : nullptr;
++    if (!file) {
++      XELOGE("Network share: {} cannot be opened: {}", path, txsm_status_text(status));
++      return nullptr;
++    }
++    if (offset > file->size()) return nullptr;
++    const uint64_t available = file->size() - offset;
++    const size_t view = length ? size_t(std::min<uint64_t>(length, available)) : size_t(available);
++    XELOGI("Network share: {} opened for reading ({} bytes)", path, file->size());
++    return std::make_unique<NetShareMemory>(std::move(file), offset, view);
++  }
++
++ private:
++  std::shared_ptr<xbox360ps5::net_fs::File> file_;
++  uint64_t start_;
++};
++#endif
++
+ std::unique_ptr<MappedMemory> MappedMemory::OpenForReading(
+     const std::filesystem::path& path) {
+ #if XE_PLATFORM_PS5
++  if (xbox360ps5::net_path::IsNet(path)) return NetShareMemory::Open(path, 0, 0);  // fix 250
+   bool is_descriptor = false;
+   if (auto disc = DiscDriveMemory::Open(path, is_descriptor); disc || is_descriptor) return disc;
+   return PosixMappedMemory::OpenUnmapped(path);
+@@ -389,6 +432,16 @@ std::unique_ptr<MappedMemory> MappedMemory::OpenForReading(
+ std::unique_ptr<MappedMemory> MappedMemory::Open(
+     const std::filesystem::path& path, Mode mode, size_t offset,
+     size_t length) {
++#if XE_PLATFORM_PS5
++  // Fix 250: a network share is read-only and never mapped.
++  if (xbox360ps5::net_path::IsNet(path)) {
++    if (mode != Mode::kRead) {
++      XELOGE("Network share: {} cannot be opened for writing (network games are read-only)", path);
++      return nullptr;
++    }
++    return NetShareMemory::Open(path, offset, length);
++  }
++#endif
+   int open_flags = 0;
+   switch (mode) {
+     case Mode::kRead:
+diff --git a/.deps/xenia-canary/src/xenia/emulator.cc b/.deps/xenia-canary/src/xenia/emulator.cc
+index 1411a44..e462d5c 100644
+--- a/.deps/xenia-canary/src/xenia/emulator.cc
++++ b/.deps/xenia-canary/src/xenia/emulator.cc
+@@ -87,6 +87,9 @@ void LoaderStage(const char* stage) {
+ #include "xenia/vfs/devices/null_device.h"
+ #include "xenia/vfs/devices/xcontent_container_device.h"
+ #include "xenia/vfs/virtual_file_system.h"
++#if XE_PLATFORM_PS5
++#include "xbox360ps5/net_path_io.hpp"  // fix 250
++#endif
+ 
+ #if XE_PLATFORM_WIN32
+ #include "xenia/kernel/util/network_adapter_manager_win.h"
+@@ -534,8 +537,50 @@ X_STATUS Emulator::MountPath(const std::filesystem::path& path,
+   return X_STATUS_SUCCESS;
+ }
+ 
++#if XE_PLATFORM_PS5
++// TrinityX360 fix 250 (issue #89): a game on a network share is classified from reads through
++// NetFs, by the same magic numbers as a local file below (no FILE* exists for it).
++static Emulator::FileSignatureType NetShareFileSignature(const std::filesystem::path& path) {
++  using Type = Emulator::FileSignatureType;
++  xbox360ps5::net_path::Reader reader(path);
++  char magic[4];
++  if (!reader.ok() || reader.size() < sizeof(magic) || !reader.ReadExact(0, magic, sizeof(magic))) {
++    XELOGE("Network share: {} cannot be read to find its kind", path);
++    return Type::Unknown;
++  }
++  switch (make_fourcc(magic[0], magic[1], magic[2], magic[3])) {
++    case xe::cpu::kXEX0Signature: return Type::XEX0;
++    case xe::cpu::kXEXQSignature: return Type::XEXQ;
++    case xe::cpu::kXEXHSignature: return Type::XEXH;
++    case xe::cpu::kXEX25Signature: return Type::XEX25;
++    case xe::cpu::kXEX1Signature: return Type::XEX1;
++    case xe::cpu::kXEX2Signature: return Type::XEX2;
++    case xe::vfs::kCONSignature: return Type::CON;
++    case xe::vfs::kLIVESignature: return Type::LIVE;
++    case xe::vfs::kPIRSSignature: return Type::PIRS;
++    case xe::vfs::kXSFSignature: return Type::XISO;
++    case xe::cpu::kXBESignature: return Type::XBE;
++    case xe::cpu::kElfSignature: return Type::ELF;
++    default: break;
++  }
++  if (xe::kernel::kEXESignature == make_fourcc(magic[0], magic[1], 0, 0)) return Type::EXE;
++  if (reader.ReadExact(reader.size() - sizeof(magic), magic, sizeof(magic)) &&
++      xe::vfs::kZarMagic == make_fourcc(magic[0], magic[1], magic[2], magic[3]))
++    return Type::ZAR;
++  XELOGI("Checking XISO header: {}", path);
++  if (vfs::DiscImageDevice::ProbeHeaderAt(
++          [&reader](uint64_t offset, void* out, size_t length) { return reader.ReadExact(offset, out, length); }))
++    return Type::XISO;
++  XELOGE("Network share: {} is not a game this app can start", path);
++  return Type::Unknown;
++}
++#endif
++
+ Emulator::FileSignatureType Emulator::GetFileSignature(
+     const std::filesystem::path& path) {
++#if XE_PLATFORM_PS5
++  if (xbox360ps5::net_path::IsNet(path)) return NetShareFileSignature(path);  // fix 250
++#endif
+   // Xbox360PS5: close every probe path, including short/unreadable files.
+   const std::unique_ptr<FILE, decltype(&fclose)> file(
+       xe::filesystem::OpenFile(path, "rb"), &fclose);
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xam/xcontent/xcontent_package_container.cc b/.deps/xenia-canary/src/xenia/kernel/xam/xcontent/xcontent_package_container.cc
+index 3adc8ad..a7a61ad 100644
+--- a/.deps/xenia-canary/src/xenia/kernel/xam/xcontent/xcontent_package_container.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xam/xcontent/xcontent_package_container.cc
+@@ -97,7 +97,10 @@ ContentPackageContainer::~ContentPackageContainer() {
+ 
+ bool ContentPackageContainer::LoadPackage(
+     const std::filesystem::path& package_path, MappedMemory::Mode open_mode) {
+-  if (std::filesystem::file_size(package_path) <
++  // TrinityX360 fix 250: the size through GetInfo, which also answers for a package on a network
++  // share (and gives no exception for a file that went away).
++  const auto package_info = xe::filesystem::GetInfo(package_path);
++  if (!package_info || package_info->total_size <
+       sizeof(XContentHeader) + sizeof(XContentMetadata)) {
+     return false;
+   }
+diff --git a/.deps/xenia-canary/src/xenia/vfs/devices/disc_image_device.cc b/.deps/xenia-canary/src/xenia/vfs/devices/disc_image_device.cc
+index 40f34bf..c6258e7 100644
+--- a/.deps/xenia-canary/src/xenia/vfs/devices/disc_image_device.cc
++++ b/.deps/xenia-canary/src/xenia/vfs/devices/disc_image_device.cc
+@@ -36,6 +36,17 @@ DiscImageDevice::DiscImageDevice(const std::string_view mount_path,
+ 
+ DiscImageDevice::~DiscImageDevice() = default;
+ 
++bool DiscImageDevice::ProbeHeaderAt(const std::function<bool(uint64_t, void*, size_t)>& read) {
++  char magic[20];
++  for (size_t game_offset : kGameOffsets) {
++    if (read(game_offset + 32 * kXESectorSize, magic, sizeof(magic)) &&
++        std::memcmp(magic, "MICROSOFT*XBOX*MEDIA", sizeof(magic)) == 0) {
++      return true;
++    }
++  }
++  return false;
++}
++
+ bool DiscImageDevice::ProbeHeader(FILE* file) {
+   if (!file) return false;
+   char magic[20];
+diff --git a/.deps/xenia-canary/src/xenia/vfs/devices/disc_image_device.h b/.deps/xenia-canary/src/xenia/vfs/devices/disc_image_device.h
+index 213d7d2..c392fb6 100644
+--- a/.deps/xenia-canary/src/xenia/vfs/devices/disc_image_device.h
++++ b/.deps/xenia-canary/src/xenia/vfs/devices/disc_image_device.h
+@@ -12,6 +12,7 @@
+ 
+ #include <memory>
+ #include <cstdio>
++#include <functional>  // fix 250
+ #include <string>
+ 
+ #include "xenia/base/mapped_memory.h"
+@@ -33,6 +34,9 @@ class DiscImageDevice : public Device {
+   // Xbox360PS5: format detection reads only candidate volume signatures.
+   // Directory parsing and mapping are deferred to Initialize, at mount time.
+   static bool ProbeHeader(FILE* file);
++  // TrinityX360 fix 250: the same test through a reader (a network share's file):
++  // read(offset, buffer, length) gives true when all `length` bytes were read.
++  static bool ProbeHeaderAt(const std::function<bool(uint64_t, void*, size_t)>& read);
+ 
+   bool Initialize() override;
+   void Dump(StringBuffer* string_buffer) override;
+diff --git a/.deps/xenia-canary/src/xenia/vfs/devices/host_path_device.cc b/.deps/xenia-canary/src/xenia/vfs/devices/host_path_device.cc
+index d4f3f3b..0df192f 100644
+--- a/.deps/xenia-canary/src/xenia/vfs/devices/host_path_device.cc
++++ b/.deps/xenia-canary/src/xenia/vfs/devices/host_path_device.cc
+@@ -30,7 +30,8 @@ HostPathDevice::HostPathDevice(const std::string_view mount_path,
+ HostPathDevice::~HostPathDevice() = default;
+ 
+ bool HostPathDevice::Initialize() {
+-  if (!std::filesystem::exists(host_path_)) {
++  // TrinityX360 fix 250: GetInfo also finds a folder on a network share ("/smb/...").
++  if (!std::filesystem::exists(host_path_) && !xe::filesystem::GetInfo(host_path_)) {
+     if (!read_only_) {
+       // Create the path.
+       std::filesystem::create_directories(host_path_);
+diff --git a/.deps/xenia-canary/src/xenia/vfs/devices/xcontent_devices/svod_container_device.cc b/.deps/xenia-canary/src/xenia/vfs/devices/xcontent_devices/svod_container_device.cc
+index 034ca20..b7a7550 100644
+--- a/.deps/xenia-canary/src/xenia/vfs/devices/xcontent_devices/svod_container_device.cc
++++ b/.deps/xenia-canary/src/xenia/vfs/devices/xcontent_devices/svod_container_device.cc
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include "xenia/vfs/devices/xcontent_devices/svod_container_device.h"
++#include "xenia/base/filesystem.h"  // fix 250
+ #include "xenia/base/logging.h"
+ #include "xenia/vfs/devices/xcontent_devices/svod_container_entry.h"
+ 
+@@ -35,7 +36,8 @@ SvodContainerDevice::Result SvodContainerDevice::LoadHostFiles(
+     const size_t data_file_count) {
+   std::filesystem::path data_fragment_path = host_path_;
+   data_fragment_path += ".data";
+-  if (!std::filesystem::exists(data_fragment_path)) {
++  // TrinityX360 fix 250: GetInfo also finds the data folder on a network share.
++  if (!std::filesystem::exists(data_fragment_path) && !filesystem::GetInfo(data_fragment_path)) {
+     XELOGE("SVOD container is multi-file, but path {} does not exist.",
+            data_fragment_path);
+     return Result::kFileMismatch;
