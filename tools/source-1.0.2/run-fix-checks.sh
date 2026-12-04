@@ -299,6 +299,11 @@ checks=(
   check-net-private-files.cpp      # fix 255
   check-kinect-tuner.cpp           # fix 256
   check-mem-guest-offsets.cpp      # fix 263
+  check-draw-memo.cpp              # fix 268
+  check-texture-set-memo.cpp       # fix 269
+  check-draw-targets-skip.cpp      # fix 270
+  check-noop-draw.cpp              # fix 271
+  check-thread-reclaim.cpp         # fix 272
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -582,6 +587,11 @@ declare -A fix_of=(
   [check-net-private-files.cpp]=255
   [check-kinect-tuner.cpp]=256
   [check-mem-guest-offsets.cpp]=263
+  [check-draw-memo.cpp]=268
+  [check-texture-set-memo.cpp]=269
+  [check-draw-targets-skip.cpp]=270
+  [check-noop-draw.cpp]=271
+  [check-thread-reclaim.cpp]=272
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
 # line in build/fix-checks/<check>.includes for compile-one.sh.
