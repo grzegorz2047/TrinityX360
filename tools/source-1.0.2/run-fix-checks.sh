@@ -273,6 +273,10 @@ checks=(
   check-xna-context-and-xam-wait.cpp  # fix 222
   check-jit-upstream-small.cpp     # fix 223
   check-gpu-upstream-small.cpp     # fix 224
+  check-memexport-batch.cpp        # fix 235
+  check-memexport-kick-idle.cpp    # fix 243
+  check-fence-wait.cpp             # fix 244
+  check-halo-preset.cpp            # fix 246
   check-vulkan-tess-control-points.cpp # fix 224b
   check-kernel-upstream-small.cpp  # fix 225
   check-xam-net-upstream-small.cpp # fix 226
@@ -564,6 +568,10 @@ declare -A fix_of=(
   [check-circle-exit.cpp]=240
   [check-kinect-optional.cpp]=241
   [check-power-guard.cpp]=242
+  [check-memexport-batch.cpp]=235
+  [check-memexport-kick-idle.cpp]=243
+  [check-fence-wait.cpp]=244
+  [check-halo-preset.cpp]=246
   [check-smb-protocol.cpp]=250
   [check-net-share-store.cpp]=250
   [check-net-read-ahead.cpp]=250
