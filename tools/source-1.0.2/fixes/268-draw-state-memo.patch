@@ -1,0 +1,603 @@
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -2510,6 +2510,11 @@ void VulkanCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
+   const bool constant_bits_changed =
+       index < RegisterFile::kRegisterCount &&
+       register_file_->values[index] != value;
++  // Fix 268: a changed register outside the constants and the per-draw vertex range moves the
++  // draw-state generation (xbox360ps5/draw_memo.hpp); the memos of IssueDrawInner then miss.
++  if (constant_bits_changed && xbox360ps5::draw_memo::MovesGeneration(index)) {
++    draw_memo_generation_.Move();
++  }
+   CommandProcessor::WriteRegister(index, value);
+ 
+   // Preserve all base register effects, but bool/loop, tessellation and clip
+@@ -2597,6 +2602,22 @@ static_assert(register_run::kFloatFirst == XE_GPU_REG_SHADER_CONSTANT_000_X &&
+                   XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031 &&
+               register_run::kBoolLoopLast == XE_GPU_REG_SHADER_CONSTANT_LOOP_31,
+               "fix 103: the constant ranges of register_table.inc");
++#endif  // XE_PLATFORM_PS5
++namespace draw_memo_ranges = xbox360ps5::draw_memo;
++static_assert(draw_memo_ranges::kFloatFirst == XE_GPU_REG_SHADER_CONSTANT_000_X &&
++                  draw_memo_ranges::kFloatLast == XE_GPU_REG_SHADER_CONSTANT_511_W &&
++                  draw_memo_ranges::kFetchFirst == XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 &&
++                  draw_memo_ranges::kFetchLast == XE_GPU_REG_SHADER_CONSTANT_FETCH_31_5 &&
++                  draw_memo_ranges::kBoolLoopFirst == XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031 &&
++                  draw_memo_ranges::kBoolLoopLast == XE_GPU_REG_SHADER_CONSTANT_LOOP_31 &&
++                  draw_memo_ranges::kVtxIndexFirst == XE_GPU_REG_VGT_MAX_VTX_INDX &&
++                  XE_GPU_REG_VGT_MIN_VTX_INDX == draw_memo_ranges::kVtxIndexFirst + 1 &&
++                  draw_memo_ranges::kVtxIndexLast == XE_GPU_REG_VGT_INDX_OFFSET &&
++                  draw_memo_ranges::kFlushFetchFirst ==
++                      XE_GPU_REG_SHADER_CONSTANT_FLUSH_FETCH_0 &&
++                  draw_memo_ranges::kFlushFetchLast == XE_GPU_REG_SHADER_CONSTANT_FLUSH_FETCH_2,
++              "fix 268: the register ranges of register_table.inc");
++#if XE_PLATFORM_PS5
+ void VulkanCommandProcessor::WriteRegisterRangeFromRing(xe::RingBuffer* ring,
+                                                         uint32_t base,
+                                                         uint32_t num_registers) {
+@@ -5584,6 +5605,48 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+             regs, primitive_polygonal, normalized_depth_control,
+             normalized_color_mask, host_depth_polygon_offset);
+ 
++    // Hybrid occlusion query draw, counting coverage into the Total counter.
++    // Only depth or stencil tested draws w/o depth writes, so scene geometry
++    // keeps early depth rejection, and nothing can fail without a test anyway.
++    // Surveys never count for a report.
++    zpd_hybrid = zpd_hybrid_supported_ && active_segment_.report_measuring() &&
++                 !viz_survey && !normalized_depth_control.z_write_enable &&
++                 (normalized_depth_control.z_enable ||
++                  normalized_depth_control.stencil_enable);
++
++    // Fix 268: the modifications and translations of the last draw again while the draw-state
++    // generation and every other input are the same (only valid translations are remembered).
++    const bool memo_state =
++        draw_memo_settings_.on(xbox360ps5::draw_memo::kState);
++    auto modification_key =
++        xbox360ps5::draw_memo::ZeroKey<DrawMemoModificationKey>();
++    DrawMemoModificationValue modification_memo;
++    if (memo_state) {
++      if (!i) ++draw_memo_stats_.draws;
++      modification_key.generation = draw_memo_generation_.value;
++      modification_key.vertex_shader = vertex_shader;
++      modification_key.pixel_shader = pixel_shader;
++      modification_key.initiator = xbox360ps5::draw_memo::InitiatorKeyBits(
++          regs.Get<reg::VGT_DRAW_INITIATOR>().value);
++      modification_key.host_vertex_shader_type =
++          uint32_t(primitive_processing_result.host_vertex_shader_type);
++      modification_key.interpolator_mask = interpolator_mask;
++      modification_key.ps_param_gen_pos = ps_param_gen_pos;
++      modification_key.depth_control = normalized_depth_control.value;
++      modification_key.color_mask = normalized_color_mask;
++      modification_key.flags =
++          (apply_host_depth_polygon_offset ? 1u : 0u) | (zpd_hybrid ? 2u : 0u) |
++          (render_target_cache_->IsDrawScaleNative() ? 4u : 0u);
++    }
++    if (memo_state &&
++        draw_memo_modifications_.Find(modification_key, modification_memo)) {
++      vertex_shader_modification = SpirvShaderTranslator::Modification(
++          modification_memo.vertex_modification);
++      pixel_shader_modification = SpirvShaderTranslator::Modification(
++          modification_memo.pixel_modification);
++      vertex_shader_translation = modification_memo.vertex_translation;
++      pixel_shader_translation = modification_memo.pixel_translation;
++    } else {
+     // Shader modifications.
+     vertex_shader_modification =
+         pipeline_cache_->GetCurrentVertexShaderModification(
+@@ -5595,14 +5658,6 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+                            normalized_depth_control, normalized_color_mask,
+                            apply_host_depth_polygon_offset)
+                      : SpirvShaderTranslator::Modification(0);
+-    // Hybrid occlusion query draw, counting coverage into the Total counter.
+-    // Only depth or stencil tested draws w/o depth writes, so scene geometry
+-    // keeps early depth rejection, and nothing can fail without a test anyway.
+-    // Surveys never count for a report.
+-    zpd_hybrid = zpd_hybrid_supported_ && active_segment_.report_measuring() &&
+-                 !viz_survey && !normalized_depth_control.z_write_enable &&
+-                 (normalized_depth_control.z_enable ||
+-                  normalized_depth_control.stencil_enable);
+     if (zpd_hybrid && pixel_shader) {
+       pixel_shader_modification.pixel.zpd_total = 1;
+       // The counter buffer write disables early depth/stencil anyway.
+@@ -5626,6 +5681,13 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+                                                   pixel_shader_translation)) {
+       return false;
+     }
++    if (memo_state) {
++      draw_memo_modifications_.Store(
++          modification_key,
++          {vertex_shader_modification.value, pixel_shader_modification.value,
++           vertex_shader_translation, pixel_shader_translation});
++    }
++    }  // fix 268: the modifications memo missed
+ 
+     // Obtain the samplers. Note that the bindings don't depend on the shader
+     // modification, so if on the second iteration of this loop it becomes
+@@ -5717,12 +5779,39 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+   VulkanRenderTargetCache::RenderPassKey render_pass_key =
+       render_target_cache_->last_update_render_pass_key();
+   VulkanPipelineCache::Pipeline* pipeline;
+-  if (!pipeline_cache_->ConfigurePipeline(
+-          vertex_shader_translation, pixel_shader_translation,
+-          primitive_processing_result, normalized_depth_control,
+-          normalized_color_mask, render_pass_key, zpd_hybrid, viz_survey,
+-          &pipeline)) {
+-    return false;
++  // Fix 268: the pipeline of the last draw again while the draw-state generation and every
++  // other input of ConfigurePipeline are the same (a found pipeline has no other effect; a
++  // pipeline whose creation failed stops the draw below as it would after the lookup).
++  const bool memo_state = draw_memo_settings_.on(xbox360ps5::draw_memo::kState);
++  auto pipeline_key = xbox360ps5::draw_memo::ZeroKey<DrawMemoPipelineKey>();
++  if (memo_state) {
++    pipeline_key.generation = draw_memo_generation_.value;
++    pipeline_key.vertex_translation = vertex_shader_translation;
++    pipeline_key.pixel_translation = pixel_shader_translation;
++    pipeline_key.initiator = xbox360ps5::draw_memo::InitiatorKeyBits(
++        regs.Get<reg::VGT_DRAW_INITIATOR>().value);
++    pipeline_key.host_primitive_type =
++        uint32_t(primitive_processing_result.host_primitive_type);
++    pipeline_key.host_vertex_shader_type =
++        uint32_t(primitive_processing_result.host_vertex_shader_type);
++    pipeline_key.primitive_reset =
++        primitive_processing_result.host_primitive_reset_enabled ? 1 : 0;
++    pipeline_key.depth_control = normalized_depth_control.value;
++    pipeline_key.color_mask = normalized_color_mask;
++    pipeline_key.render_pass_key = render_pass_key.key;
++    pipeline_key.flags = (zpd_hybrid ? 1u : 0u) | (viz_survey ? 2u : 0u);
++  }
++  if (!memo_state || !draw_memo_pipeline_.Find(pipeline_key, pipeline)) {
++    if (!pipeline_cache_->ConfigurePipeline(
++            vertex_shader_translation, pixel_shader_translation,
++            primitive_processing_result, normalized_depth_control,
++            normalized_color_mask, render_pass_key, zpd_hybrid, viz_survey,
++            &pipeline)) {
++      return false;
++    }
++    if (memo_state) {
++      draw_memo_pipeline_.Store(pipeline_key, pipeline);
++    }
+   }
+ 
+   // Xbox360PS5: a failed real compile must never turn its retained stand-in
+@@ -5903,6 +5992,25 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+   // Needs to be split before the counter index goes into system constants.
+   UpdateQuerySegment(draw_resolution_scale_x * draw_resolution_scale_y,
+                      zpd_hybrid, viz_survey);
++  // Fix 268: the host viewport of the last draw again while the draw-state generation, the
++  // draw's scale and the other arguments are the same.
++  auto viewport_key = xbox360ps5::draw_memo::ZeroKey<DrawMemoViewportKey>();
++  if (memo_state) {
++    viewport_key.generation = draw_memo_generation_.value;
++    viewport_key.scale_x = draw_resolution_scale_x;
++    viewport_key.scale_y = draw_resolution_scale_y;
++    viewport_key.depth_control = normalized_depth_control.value;
++    viewport_key.render_pass_key = render_pass_key.key;
++    viewport_key.flags =
++        (host_render_targets_used ? 1u : 0u) |
++        (host_render_targets_used &&
++                 render_target_cache_->depth_float24_convert_in_pixel_shader()
++             ? 2u
++             : 0u) |
++        (pixel_shader && pixel_shader->writes_depth() ? 4u : 0u) |
++        (window_offset_tiles != 0 ? 8u : 0u);
++  }
++  if (!memo_state || !draw_memo_viewport_.Find(viewport_key, viewport_info)) {
+   draw_util::GetViewportInfoArgs gviargs{};
+   gviargs.Setup(
+       draw_resolution_scale_x, draw_resolution_scale_y,
+@@ -5925,6 +6033,10 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+   gviargs.SetupRegisterValues(regs, window_offset_tiles != 0);
+ 
+   draw_util::GetHostViewportInfo(&gviargs, viewport_info);
++  if (memo_state) {
++    draw_memo_viewport_.Store(viewport_key, viewport_info);
++  }
++  }  // fix 268: the viewport memo missed
+   draw_timer.Mark(fc::kDrawPipeline);  // fix 73: from the targets on, the pipeline and its binding
+   // Update dynamic graphics pipeline state.
+   UpdateDynamicState(viewport_info, primitive_polygonal,
+@@ -8552,6 +8664,59 @@ void VulkanCommandProcessor::MemexportBatchBeforeDraw(
+   EndSubmission(false);
+ }
+ 
++// Fix 268: draw-memo.txt in the title folder at most once a second (logged at each change; a
++// change forgets every memo), and the line every 30 s while a piece is on or did anything.
++void VulkanCommandProcessor::DrawMemoRefresh() {
++  namespace dm = xbox360ps5::draw_memo;
++  const auto now = std::chrono::steady_clock::now();
++  if (!draw_memo_logged_) {
++    draw_memo_start_ = now;
++    draw_memo_summary_ = now;
++  } else if (now - draw_memo_checked_ < std::chrono::seconds(1)) {
++    return;
++  }
++  draw_memo_checked_ = now;
++  const char* const path = XBOX360PS5_DATA_ROOT "/draw-memo.txt";
++  dm::Settings next;
++  const char* from = "the default (no file)";
++  if (FILE* file = std::fopen(path, "rb")) {
++    char text[512] = {};
++    const size_t got = std::fread(text, 1, sizeof(text) - 1, file);
++    std::fclose(file);
++    next = dm::Parse(text, got);
++    from = path;
++  }
++  const double at_s =
++      std::chrono::duration<double>(now - draw_memo_start_).count();
++  if (!draw_memo_logged_ || next != draw_memo_settings_) {
++    XELOGW("{}", dm::Describe(next, from, at_s));
++    draw_memo_settings_ = next;
++    draw_memo_logged_ = true;
++    DrawMemoReset();
++  }
++  const double window =
++      std::chrono::duration<double>(now - draw_memo_summary_).count();
++  if (window >= 30.0) {
++    dm::Stats& s = draw_memo_stats_;
++    s.generation_moves = draw_memo_generation_.moves;
++    s.modification_hits = draw_memo_modifications_.hits;
++    s.modification_misses = draw_memo_modifications_.misses;
++    s.pipeline_hits = draw_memo_pipeline_.hits;
++    s.pipeline_misses = draw_memo_pipeline_.misses;
++    s.viewport_hits = draw_memo_viewport_.hits;
++    s.viewport_misses = draw_memo_viewport_.misses;
++    if (draw_memo_settings_.pieces || s.draws) {
++      XELOGW("{}", dm::SummaryLine(s, draw_memo_settings_, window));
++    }
++    draw_memo_stats_ = dm::Stats();
++    draw_memo_generation_.moves = 0;
++    draw_memo_modifications_.ResetCounts();
++    draw_memo_pipeline_.ResetCounts();
++    draw_memo_viewport_.ResetCounts();
++    draw_memo_summary_ = now;
++  }
++}
++
+ // The switch file, at most once a second (logged at each change), and the line every 30 s.
+ void VulkanCommandProcessor::MemexportBatchRefresh() {
+   namespace mb = xbox360ps5::memexport_batch;
+@@ -9662,6 +9827,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+   fix142i::Refresh();  // fix 142i: the switch and the line
+   Fix142iDeliver();    // fix 142i: the copies the GPU has made since
+   MemexportBatchRefresh();  // fix 235: the switch and the line
++  DrawMemoRefresh();  // fix 268: the switch and the line
+   if (submission_open_) {
+     mb_exports_in_submission_ = 0;
+     mb_submission_end_ns_ = xbox360ps5::frame_cost::NowNs();
+@@ -10031,6 +10197,8 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+ 
+       render_target_cache_->ClearCache();
+ 
++      DrawMemoReset();  // fix 268: nothing remembered outlives the caches
++
+       // Not clearing the pipeline layouts and the descriptor set layouts as
+       // they're referenced by pipelines, which are not destroyed.
+ 
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+@@ -61,6 +61,7 @@
+ #if XE_PLATFORM_PS5
+ #include "xbox360ps5/frame_cost.hpp"  // fix 49
+ #endif
++#include "xbox360ps5/draw_memo.hpp"  // fix 268
+ 
+ namespace xe {
+ namespace gpu {
+@@ -601,6 +602,8 @@ class VulkanCommandProcessor final : public CommandProcessor {
+                             uint32_t length = 0) override;
+   void FlushMemexportBatch(uint32_t cause);
+   void MemexportBatchRefresh();
++  // Fix 268 (xbox360ps5/draw_memo.hpp): draw-memo.txt at most once a second, the 30 s line.
++  void DrawMemoRefresh();
+   bool MemexportBatchBuffer();
+   void MemexportBatchFreeBuffer();
+   void MemexportBatchLatch(const char* why, uint32_t address);
+@@ -1299,6 +1302,71 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   std::string mb_from_;
+ #endif
+ 
++  // Fix 268 (xbox360ps5/draw_memo.hpp, GPU thread): the draw-state generation, moved by
++  // WriteRegister on a changed register outside the constants and the per-draw vertex range,
++  // and the memos of IssueDrawInner, each keyed by it and the inputs that are not registers.
++  // The switch (draw-memo.txt) is off unless the file says otherwise.
++  struct DrawMemoModificationKey {
++    uint64_t generation;
++    const void* vertex_shader;
++    const void* pixel_shader;
++    uint32_t initiator;  // draw_memo::InitiatorKeyBits
++    uint32_t host_vertex_shader_type;
++    uint32_t interpolator_mask;
++    uint32_t ps_param_gen_pos;
++    uint32_t depth_control;  // normalized
++    uint32_t color_mask;     // normalized
++    uint32_t flags;  // 1 polygon offset in the shader, 2 hybrid query, 4 native-scale draw
++    uint32_t padding;
++  };
++  struct DrawMemoModificationValue {
++    uint64_t vertex_modification;
++    uint64_t pixel_modification;
++    VulkanShader::VulkanTranslation* vertex_translation;
++    VulkanShader::VulkanTranslation* pixel_translation;
++  };
++  struct DrawMemoPipelineKey {
++    uint64_t generation;
++    const void* vertex_translation;
++    const void* pixel_translation;
++    uint32_t initiator;
++    uint32_t host_primitive_type;
++    uint32_t host_vertex_shader_type;
++    uint32_t primitive_reset;
++    uint32_t depth_control;
++    uint32_t color_mask;
++    uint32_t render_pass_key;
++    uint32_t flags;  // 1 hybrid query, 2 VIZ survey
++  };
++  struct DrawMemoViewportKey {
++    uint64_t generation;
++    uint32_t scale_x, scale_y;
++    uint32_t depth_control;
++    uint32_t render_pass_key;
++    uint32_t flags;  // 1 host RTs, 2 float24 in the shader, 4 shader depth, 8 window offset
++    uint32_t padding;
++  };
++  xbox360ps5::draw_memo::Settings draw_memo_settings_;
++  xbox360ps5::draw_memo::Generation draw_memo_generation_;
++  xbox360ps5::draw_memo::Memo<DrawMemoModificationKey, DrawMemoModificationValue>
++      draw_memo_modifications_;
++  xbox360ps5::draw_memo::Memo<DrawMemoPipelineKey, VulkanPipelineCache::Pipeline*>
++      draw_memo_pipeline_;
++  xbox360ps5::draw_memo::Memo<DrawMemoViewportKey, draw_util::ViewportInfo>
++      draw_memo_viewport_;
++  xbox360ps5::draw_memo::Stats draw_memo_stats_;
++  std::chrono::steady_clock::time_point draw_memo_checked_, draw_memo_summary_,
++      draw_memo_start_;
++  bool draw_memo_logged_ = false;
++  // Forgets every memo (the switch changed, the caches were cleared).
++  void DrawMemoReset() {
++    draw_memo_modifications_.Reset();
++    draw_memo_pipeline_.Reset();
++    draw_memo_viewport_.Reset();
++    draw_memo_generation_.Move();
++    ++draw_memo_stats_.resets;
++  }
++
+   // Resolve downscale compute pipeline for scaled resolution readback,
+   // reversing the scaled resolve buffer packing back to 1x on the GPU.
+   // Set 0 - source storage buffer, set 1 - destination storage buffer, both
+diff --git a/include/xbox360ps5/draw_memo.hpp b/include/xbox360ps5/draw_memo.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/draw_memo.hpp
+@@ -0,0 +1,230 @@
++// SPDX-License-Identifier: MIT
++// Fix 268 of the source rebuild (tools/source-1.0.2/fixes/268-draw-state-memo.patch): the GPU
++// thread remembers what it worked out for the last draw and reuses it while nothing it reads has
++// changed.
++//
++// VulkanCommandProcessor::IssueDrawInner works out, for every draw, the shader modifications and
++// translations, the pipeline (PipelineDescription from about 40 registers, then a lookup) and the
++// host viewport, though most draws of a scene change no render state since the draw before them.
++// Grand Theft Auto IV at 1x on 1.0.10_candidate_1 records 257,542 draws a second; their own time
++// is 1.9 us each, 91 ms/s of it in "pipeline" (fix 73's parts).
++//
++// A generation number moves whenever a register outside the shader constants (float, fetch,
++// bool/loop) and the per-draw vertex range (VGT_INDX_OFFSET, VGT_MIN/MAX_VTX_INDX, the
++// SHADER_CONSTANT_FLUSH_FETCH words) gets a different value; every register write of the Vulkan
++// command processor passes VulkanCommandProcessor::WriteRegister (fix 103's runs call it for
++// those registers). Each memo keeps the generation it was worked out at and every input that is
++// not a register (shader and translation pointers, the primitive processor's results, the render
++// pass, the bits of VGT_DRAW_INITIATOR the packet writes straight into the register file). An
++// equal key means the function would give the same answer. The excluded registers are read only
++// by DrawExtentEstimator's CPU vertex path, which no memo covers.
++//
++// The switch: draw-memo.txt in the title folder, read at most once a second; absent = all off.
++// Words: "state" (this fix), "all"/"on"/"1" (every piece this build has), "off"/"0".
++// Every 30 s, while a piece is on, a line counts hits, misses and generation moves.
++// No Xenia headers: tools/check-draw-memo.cpp drives it.
++#pragma once
++#define XBOX360PS5_DRAW_MEMO_STATE 1  // fix 268
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <type_traits>
++#include <vector>
++
++namespace xbox360ps5 {
++namespace draw_memo {
++
++// The pieces, one bit each, and the switch file's words for them.
++enum Piece : uint32_t {
++  kState = 1u << 0,  // fix 268: modifications, translations, pipeline, viewport
++};
++struct PieceWord {
++  const char* word;
++  uint32_t bit;
++  const char* name;  // in the switch line
++};
++inline const std::vector<PieceWord>& PieceWords() {
++  static const std::vector<PieceWord> words = {
++      {"state", kState, "draw state (268)"},
++  };
++  return words;
++}
++inline uint32_t KnownPieces() {
++  uint32_t all = 0;
++  for (const PieceWord& w : PieceWords()) all |= w.bit;
++  return all;
++}
++
++struct Settings {
++  uint32_t pieces = 0;          // Piece bits
++  uint32_t not_understood = 0;  // words the parser did not know
++  bool on(Piece p) const { return (pieces & p) != 0; }
++  bool operator==(const Settings& o) const { return pieces == o.pieces; }
++  bool operator!=(const Settings& o) const { return !(*this == o); }
++};
++
++// Words separated by blanks (CRLF too); "#" starts a comment to the end of its line. Read in
++// order: "off"/"0" clears every piece, "all"/"on"/"1" sets every piece this build has, a
++// piece's word sets that piece.
++inline Settings Parse(const char* text, size_t size) {
++  Settings s;
++  std::vector<std::string> words;
++  std::string word;
++  bool comment = false;
++  for (size_t i = 0; i <= size; ++i) {
++    const char c = i < size ? text[i] : '\n';
++    if (c == '\n') comment = false;
++    if (c == '#') comment = true;
++    if (comment || c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\0') {
++      if (!word.empty()) words.push_back(word);
++      word.clear();
++    } else {
++      word += c;
++    }
++  }
++  for (const std::string& w : words) {
++    if (w == "off" || w == "0") {
++      s.pieces = 0;
++      continue;
++    }
++    if (w == "all" || w == "on" || w == "1") {
++      s.pieces = KnownPieces();
++      continue;
++    }
++    bool known = false;
++    for (const PieceWord& p : PieceWords()) {
++      if (w == p.word) {
++        s.pieces |= p.bit;
++        known = true;
++      }
++    }
++    if (!known) ++s.not_understood;
++  }
++  return s;
++}
++
++inline std::string Describe(const Settings& s, const char* from, double at_s) {
++  std::string on, off;
++  for (const PieceWord& p : PieceWords()) {
++    std::string& list = (s.pieces & p.bit) ? on : off;
++    if (!list.empty()) list += ", ";
++    list += p.name;
++  }
++  char text[512];
++  std::snprintf(text, sizeof(text),
++                "Draw memo (fix 268): on: %s; off: %s; %u words not understood; from %s at "
++                "+%.1f s",
++                on.empty() ? "nothing" : on.c_str(), off.empty() ? "nothing" : off.c_str(),
++                s.not_understood, from, at_s);
++  return text;
++}
++
++// The register ranges that do not move the generation (registers.h / register_table.inc; the
++// command processor checks them against XE_GPU_REG_* with static_assert).
++constexpr uint32_t kFloatFirst = 0x4000, kFloatLast = 0x47FF;   // SHADER_CONSTANT_000_X-511_W
++constexpr uint32_t kFetchFirst = 0x4800, kFetchLast = 0x48BF;   // SHADER_CONSTANT_FETCH_00_0-31_5
++constexpr uint32_t kBoolLoopFirst = 0x4900, kBoolLoopLast = 0x4927;  // BOOL_000_031-LOOP_31
++constexpr uint32_t kVtxIndexFirst = 0x2100, kVtxIndexLast = 0x2102;  // VGT_MAX/MIN_VTX_INDX, INDX_OFFSET
++constexpr uint32_t kFlushFetchFirst = 0x5000, kFlushFetchLast = 0x5002;  // SHADER_CONSTANT_FLUSH_FETCH
++
++// Whether a changed value of this register moves the draw-state generation.
++inline bool MovesGeneration(uint32_t index) {
++  return !((index >= kFloatFirst && index <= kFloatLast) ||
++           (index >= kFetchFirst && index <= kFetchLast) ||
++           (index >= kBoolLoopFirst && index <= kBoolLoopLast) ||
++           (index >= kVtxIndexFirst && index <= kVtxIndexLast) ||
++           (index >= kFlushFetchFirst && index <= kFlushFetchLast));
++}
++
++// The bits of VGT_DRAW_INITIATOR the memos depend on: prim_type, source_select, major_mode,
++// index_size, not_eop (bits 0-15). The index count (16-31) changes on almost every draw and no
++// memoized function reads it. DRAW_INDX writes the register straight into the register file, so
++// it is in the keys, not in the generation.
++inline uint32_t InitiatorKeyBits(uint32_t vgt_draw_initiator) { return vgt_draw_initiator & 0xFFFF; }
++
++// The draw-state generation (GPU thread only).
++struct Generation {
++  uint64_t value = 1;
++  uint64_t moves = 0;  // for the 30 s line
++  void Move() {
++    ++value;
++    ++moves;
++  }
++  // A register write: `old_value` is what the register file held before it.
++  void OnWrite(uint32_t index, uint32_t old_value, uint32_t new_value) {
++    if (old_value != new_value && MovesGeneration(index)) Move();
++  }
++};
++
++// A key with its padding zeroed, so two keys compare by their bytes.
++template <class Key>
++inline Key ZeroKey() {
++  static_assert(std::is_trivially_copyable<Key>::value, "a memo key is compared as bytes");
++  Key key;
++  std::memset(static_cast<void*>(&key), 0, sizeof(key));
++  return key;
++}
++
++// One remembered answer. Find gives it back when the key is equal byte for byte.
++template <class Key, class Value>
++struct Memo {
++  static_assert(std::is_trivially_copyable<Key>::value, "a memo key is compared as bytes");
++  bool valid = false;
++  Key key;
++  Value value;
++  uint64_t hits = 0, misses = 0;
++  bool Find(const Key& k, Value& out) {
++    if (valid && std::memcmp(&key, &k, sizeof(Key)) == 0) {
++      out = value;
++      ++hits;
++      return true;
++    }
++    ++misses;
++    return false;
++  }
++  void Store(const Key& k, const Value& v) {
++    key = k;
++    value = v;
++    valid = true;
++  }
++  void Reset() { valid = false; }
++  void ResetCounts() { hits = misses = 0; }
++};
++
++// The 30 s line's numbers (GPU thread).
++struct Stats {
++  uint64_t draws = 0;  // draws that reached the memos
++  uint64_t generation_moves = 0;
++  uint64_t modification_hits = 0, modification_misses = 0;
++  uint64_t pipeline_hits = 0, pipeline_misses = 0;
++  uint64_t viewport_hits = 0, viewport_misses = 0;
++  uint64_t resets = 0;  // all memos forgotten (switch change, caches cleared)
++};
++
++inline double Percent(uint64_t part, uint64_t whole) {
++  return whole ? 100.0 * double(part) / double(whole) : 0.0;
++}
++
++inline std::string SummaryLine(const Stats& s, const Settings& settings, double window_s) {
++  char text[768];
++  std::snprintf(
++      text, sizeof(text),
++      "Draw memo, last %.0f s (fix 268, %s): %llu draws, %llu generation moves; draw state: "
++      "modifications %llu hits / %llu misses (%.0f%%), pipeline %llu / %llu (%.0f%%), viewport "
++      "%llu / %llu (%.0f%%); %llu resets",
++      window_s, settings.on(kState) ? "state on" : "state off", (unsigned long long)s.draws,
++      (unsigned long long)s.generation_moves, (unsigned long long)s.modification_hits,
++      (unsigned long long)s.modification_misses,
++      Percent(s.modification_hits, s.modification_hits + s.modification_misses),
++      (unsigned long long)s.pipeline_hits, (unsigned long long)s.pipeline_misses,
++      Percent(s.pipeline_hits, s.pipeline_hits + s.pipeline_misses),
++      (unsigned long long)s.viewport_hits, (unsigned long long)s.viewport_misses,
++      Percent(s.viewport_hits, s.viewport_hits + s.viewport_misses),
++      (unsigned long long)s.resets);
++  return text;
++}
++
++}  // namespace draw_memo
++}  // namespace xbox360ps5

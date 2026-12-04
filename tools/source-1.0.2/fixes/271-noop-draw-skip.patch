@@ -1,0 +1,138 @@
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -5475,6 +5475,29 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+     OnVIZSurveyDraw(false);
+   }
+ 
++  // Fix 271 (xbox360ps5/draw_memo.hpp): a draw that writes no colour, depth or stencil, exports
++  // nothing and is counted by no query changes nothing; it is not recorded.
++  if (draw_memo_settings_.on(xbox360ps5::draw_memo::kNoop)) {
++    ++draw_memo_stats_.noop_checked;
++    const reg::RB_DEPTHCONTROL noop_depth_control =
++        draw_util::GetNormalizedDepthControl(regs);
++    xbox360ps5::draw_memo::DrawOutputs outputs;
++    outputs.color_mask = pixel_shader ? draw_util::GetNormalizedColorMask(
++                                            regs, pixel_shader->writes_color_targets())
++                                      : 0;
++    outputs.depth_write = noop_depth_control.z_write_enable != 0;
++    outputs.stencil = noop_depth_control.stencil_enable != 0;
++    outputs.memory_export = !memexport_ranges_.empty();
++    outputs.occlusion_query = active_segment_.report_measuring() ||
++                              active_segment_.segment_active;
++    outputs.viz_query =
++        viz_survey || regs.Get<reg::PA_SC_VIZ_QUERY>().viz_query_ena != 0;
++    if (xbox360ps5::draw_memo::IsNoOpDraw(outputs)) {
++      ++draw_memo_stats_.noop_skipped;
++      return true;
++    }
++  }
++
+   uint32_t ps_param_gen_pos = UINT32_MAX;
+   uint32_t interpolator_mask =
+       pixel_shader ? (vertex_shader->writes_interpolators() &
+diff --git a/include/xbox360ps5/draw_memo.hpp b/include/xbox360ps5/draw_memo.hpp
+--- a/include/xbox360ps5/draw_memo.hpp
++++ b/include/xbox360ps5/draw_memo.hpp
+@@ -20,14 +20,15 @@
+ // by DrawExtentEstimator's CPU vertex path, which no memo covers.
+ //
+ // The switch: draw-memo.txt in the title folder, read at most once a second; absent = all off.
+-// Words: "state" (this fix), "textures" (fix 269), "targets" (fix 270), "all"/"on"/"1" (every
+-// piece this build has), "off"/"0".
++// Words: "state" (this fix), "textures" (fix 269), "targets" (fix 270), "noop" (fix 271),
++// "all"/"on"/"1" (every piece this build has), "off"/"0".
+ // Every 30 s, while a piece is on, a line counts hits, misses and generation moves.
+ // No Xenia headers: tools/check-draw-memo.cpp drives it.
+ #pragma once
+ #define XBOX360PS5_DRAW_MEMO_STATE 1  // fix 268
+ #define XBOX360PS5_DRAW_MEMO_TEXTURES 1  // fix 269
+ #define XBOX360PS5_DRAW_MEMO_TARGETS 1  // fix 270
++#define XBOX360PS5_DRAW_MEMO_NOOP 1  // fix 271
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstdio>
+@@ -44,6 +45,7 @@ enum Piece : uint32_t {
+   kState = 1u << 0,  // fix 268: modifications, translations, pipeline, viewport
+   kTextures = 1u << 1,  // fix 269: texture bindings per submission (texture_set_memo.hpp)
+   kTargets = 1u << 2,   // fix 270: the render-target cache's Update skipped
++  kNoop = 1u << 3,      // fix 271: draws that change nothing are not recorded
+ };
+ struct PieceWord {
+   const char* word;
+@@ -55,6 +57,7 @@ inline const std::vector<PieceWord>& PieceWords() {
+       {"state", kState, "draw state (268)"},
+       {"textures", kTextures, "texture bindings (269)"},
+       {"targets", kTargets, "render-target updates (270)"},
++      {"noop", kNoop, "no-op draws (271)"},
+   };
+   return words;
+ }
+@@ -159,6 +162,24 @@ inline bool TargetsUpdateSkippable(bool host_render_targets, bool clip_disable)
+   return host_render_targets && !clip_disable;
+ }
+ 
++// Fix 271: a draw that writes no colour (normalized colour mask 0: no pixel shader, or every
++// target's write mask off), no depth (RB_DEPTHCONTROL z_write_enable, counted even with the
++// depth test off) and no stencil (stencil_enable), exports nothing to memory and is counted by
++// no occlusion or VIZ query leaves nothing behind: it is not recorded. (A draw without
++// rasterization and exports already returned before it was recorded.)
++struct DrawOutputs {
++  uint32_t color_mask;     // normalized
++  bool depth_write;        // normalized z_write_enable
++  bool stencil;            // normalized stencil_enable
++  bool memory_export;      // vertex or pixel shader memexport ranges
++  bool occlusion_query;    // a host query segment open or about to open (ZPD report, VIZ)
++  bool viz_query;          // PA_SC_VIZ_QUERY viz_query_ena, or a VIZ survey draw
++};
++inline bool IsNoOpDraw(const DrawOutputs& d) {
++  return !d.color_mask && !d.depth_write && !d.stencil && !d.memory_export &&
++         !d.occlusion_query && !d.viz_query;
++}
++
+ // The draw-state generation (GPU thread only).
+ struct Generation {
+   uint64_t value = 1;
+@@ -222,6 +243,8 @@ struct Stats {
+   // Fix 270.
+   uint64_t targets_skipped = 0, targets_updated = 0, targets_not_eligible = 0,
+            targets_forgotten = 0;
++  // Fix 271.
++  uint64_t noop_checked = 0, noop_skipped = 0;
+ };
+ 
+ inline double Percent(uint64_t part, uint64_t whole) {
+@@ -232,16 +255,18 @@ inline std::string SummaryLine(const Stats& s, const Settings& settings, double
+   char text[1024];
+   std::snprintf(
+       text, sizeof(text),
+-      "Draw memo, last %.0f s (fix 268, %s; fix 269, %s; fix 270, %s): %llu draws, %llu "
+-      "generation moves; "
++      "Draw memo, last %.0f s (fix 268, %s; fix 269, %s; fix 270, %s; fix 271, %s): %llu "
++      "draws, %llu generation moves; "
+       "draw state: modifications %llu hits / %llu misses (%.0f%%), pipeline %llu / %llu "
+       "(%.0f%%), viewport %llu / %llu (%.0f%%); %llu resets; texture bindings: %llu hits / %llu "
+       "misses (%.0f%%), %llu kept, %llu not kept, %llu not looked up; render-target "
+       "updates: %llu skipped, %llu run (%.0f%% skipped), %llu not skippable (interlock or "
+-      "clipping off), %llu times forgotten",
++      "clipping off), %llu times forgotten; no-op draws: %llu of %llu checked not recorded "
++      "(%.1f%%)",
+       window_s, settings.on(kState) ? "state on" : "state off",
+       settings.on(kTextures) ? "textures on" : "textures off",
+-      settings.on(kTargets) ? "targets on" : "targets off", (unsigned long long)s.draws,
++      settings.on(kTargets) ? "targets on" : "targets off",
++      settings.on(kNoop) ? "noop on" : "noop off", (unsigned long long)s.draws,
+       (unsigned long long)s.generation_moves, (unsigned long long)s.modification_hits,
+       (unsigned long long)s.modification_misses,
+       Percent(s.modification_hits, s.modification_hits + s.modification_misses),
+@@ -256,7 +281,9 @@ inline std::string SummaryLine(const Stats& s, const Settings& settings, double
+       (unsigned long long)s.texture_skipped, (unsigned long long)s.targets_skipped,
+       (unsigned long long)s.targets_updated,
+       Percent(s.targets_skipped, s.targets_skipped + s.targets_updated),
+-      (unsigned long long)s.targets_not_eligible, (unsigned long long)s.targets_forgotten);
++      (unsigned long long)s.targets_not_eligible, (unsigned long long)s.targets_forgotten,
++      (unsigned long long)s.noop_skipped, (unsigned long long)s.noop_checked,
++      Percent(s.noop_skipped, s.noop_checked));
+   return text;
+ }
+ 
