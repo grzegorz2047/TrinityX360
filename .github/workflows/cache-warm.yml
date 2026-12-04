@@ -1,0 +1,36 @@
+name: Warm the build caches for the current line
+
+# GitHub Actions scopes caches by branch: a run can restore its own branch's caches and the
+# default branch's (main), never a sibling's. Every fix/* branch is new, so without caches on main
+# each one built cold: ccache 0 hits, RADV and the Mesa packages rebuilt, about 30 min.
+# This workflow runs on main and calls the current line's build-source-1.0.2.yml with
+# checkout_ref = that line and warm: true. The build then saves its caches (RADV driver and payload
+# SDK, Vulkan SDK shader tools, source drops, ccache of the compile and of the host checks) in
+# main's scope, where every fix branch restores them. warm: true builds and saves only; it
+# uploads no artifact.
+#
+# A new version line: change both refs below (the uses: ref must be a literal) and push to main;
+# the push re-warms. Push the line's build-source-1.0.2.yml (with the checkout_ref and warm inputs)
+# before this file, or the run fails on unknown inputs. The daily run keeps the caches current as the line moves, and keeps them
+# from being evicted (10 GB per repository, least recently used first).
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * *'
+  push:
+    branches: [main]
+    paths: ['.github/workflows/cache-warm.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cache-warm
+  cancel-in-progress: false
+
+jobs:
+  warm:
+    uses: grzegorz2047/TrinityX360/.github/workflows/build-source-1.0.2.yml@fix/1.0.10-integration1
+    with:
+      checkout_ref: fix/1.0.10-integration1
+      warm: true
