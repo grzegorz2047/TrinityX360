@@ -1,0 +1,194 @@
+diff --git a/platform/ps5/memory_ps5.cpp b/platform/ps5/memory_ps5.cpp
+--- a/platform/ps5/memory_ps5.cpp
++++ b/platform/ps5/memory_ps5.cpp
+@@ -8,7 +8,9 @@
+ #include "xenia/base/memory.h"
+ #include "xbox360ps5/gpu_diagnostics.hpp"
+ #include <cstdio>
++#include <algorithm>
+ #include <atomic>
++#include <iterator>
+ #include <cstring>
+ #include <ctime>
+ #include <map>
+@@ -43,7 +45,14 @@ constexpr int kFixed = 0x10, kReadWrite = 3, kCpuMemory = 12;
+ // 0x2_FFFF_FFFF); the title's heap starts at 0x20_0000_0000. Mappings without
+ // a required address go between the guest address space and that heap.
+ constexpr uintptr_t kAnywhereStart = 0x1400000000ull, kAnywhereEnd = 0x2000000000ull;
+-struct Object { int64_t start; size_t bytes; };
++// Fix 263: an object's direct memory comes in pieces, by offset. A file mapping
++// gets a piece when a view first reaches offsets no piece holds (in whole 64 KiB
++// units, zeroed as a new file's pages are), so offsets no view maps cost
++// nothing: the guest mapping (memory.cc, 0x11FFFFFFF bytes) has 1808 MiB of
++// them (0x7F000000-0x7FFFFFFF and 0x90000000-0xFFFFFFFF). Views of the same
++// offsets still map the same pages. An AllocFixed object is one piece.
++struct Piece { int64_t start; size_t bytes; };
++struct Object { size_t bytes; std::map<size_t, Piece> pieces; };
+ struct View {
+   size_t size; int handle; bool owns_object;
+   std::vector<uint8_t> access;  // Per 4 KiB guest page.
+@@ -122,25 +131,97 @@ void* Reserve(uintptr_t wanted, size_t bytes) {
+   }
+   return nullptr;
+ }
++bool AllocatePiece(size_t bytes, Piece& piece) {
++  piece.bytes = bytes;
++  const int32_t result = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(),
++      bytes, kUnit, kCpuMemory, &piece.start);
++  if (result) { Note("allocate-direct", 0, bytes, result); return false; }
++  return true;
++}
++// An object backed whole at once (AllocFixed's).
+ bool CreateObject(size_t bytes, Object& object) {
+   object.bytes = RoundUp(bytes, kUnit);
+-  const int32_t result = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(),
+-      object.bytes, kUnit, kCpuMemory, &object.start);
+-  if (result) { Note("allocate-direct", 0, object.bytes, result); return false; }
++  Piece piece{};
++  if (!AllocatePiece(object.bytes, piece)) return false;
++  object.pieces.emplace(0, piece);
+   return true;
+ }
+-void* MapObject(const Object& object, size_t offset, uintptr_t wanted, size_t bytes) {
++void ReleaseObject(const Object& object) {
++  for (const auto& [offset, piece] : object.pieces) sceKernelReleaseDirectMemory(piece.start, piece.bytes);
++}
++// Direct memory mapped at `at`, inside a range Reserve gave.
++bool MapDirect(int64_t start, uintptr_t at, size_t bytes) {
++  void* mapped = reinterpret_cast<void*>(at);
++  const int32_t result = sceKernelMapDirectMemory(&mapped, bytes, kReadWrite, kFixed, start, kPage);
++  if (result || mapped != reinterpret_cast<void*>(at)) {
++    Note("map-direct", at, bytes, result);
++    if (!result) sceKernelMunmap(mapped, bytes);
++    return false;
++  }
++  return true;
++}
++// Fix 263: the file mappings' pieces held now, for the log.
++size_t file_backed = 0;
++void NoteBacked(size_t offset, size_t bytes, size_t object_bytes) {
++  static std::atomic<unsigned> notes{0};
++  if (notes.fetch_add(1, std::memory_order_relaxed) >= 32) return;
++  char text[192];
++  std::snprintf(text, sizeof(text),
++                "[X360] MEMORY backed offsets %llx-%llx of a %llx-byte file mapping (%llu MiB for file mappings)\n",
++                static_cast<unsigned long long>(offset), static_cast<unsigned long long>(offset + bytes),
++                static_cast<unsigned long long>(object_bytes),
++                static_cast<unsigned long long>(file_backed >> 20));
++  sceKernelDebugOutText(0, text);
++}
++// Gives every offset in [offset, offset + bytes) a piece. A new piece runs from
++// the 64 KiB unit of the first offset without one to the end of the range's
++// last unit, or to the next piece, and is zeroed through a mapping of its own.
++bool Back(Object& object, size_t offset, size_t bytes) {
++  for (size_t at = offset; at < offset + bytes;) {
++    const auto next = object.pieces.upper_bound(at);
++    if (next != object.pieces.begin()) {
++      const auto held = std::prev(next);
++      const size_t held_end = held->first + held->second.bytes;
++      if (at < held_end) { at = held_end; continue; }
++    }
++    const size_t first = at / kUnit * kUnit;
++    size_t end = std::min(RoundUp(offset + bytes, kUnit), object.bytes);
++    if (next != object.pieces.end()) end = std::min(end, next->first);
++    Piece piece{};
++    if (!AllocatePiece(end - first, piece)) return false;
++    void* whole = Reserve(0, piece.bytes);
++    if (!whole || !MapDirect(piece.start, reinterpret_cast<uintptr_t>(whole), piece.bytes)) {
++      if (whole) sceKernelMunmap(whole, piece.bytes);
++      sceKernelReleaseDirectMemory(piece.start, piece.bytes);
++      return false;
++    }
++    std::memset(whole, 0, piece.bytes);
++    sceKernelMunmap(whole, piece.bytes);
++    object.pieces.emplace(first, piece);
++    file_backed += piece.bytes;
++    NoteBacked(first, piece.bytes, object.bytes);
++    at = end;
++  }
++  return true;
++}
++// Maps offsets [offset, offset + bytes) of an object at `wanted` (anywhere
++// when zero), a piece at a time, after backing the offsets without one.
++void* MapObject(Object& object, size_t offset, uintptr_t wanted, size_t bytes) {
++  if (!Back(object, offset, bytes)) return nullptr;
+   void* reserved = Reserve(wanted, bytes);
+   if (!reserved) return nullptr;
+-  void* mapped = reserved;
+-  const int32_t result = sceKernelMapDirectMemory(&mapped, bytes, kReadWrite, kFixed,
+-      object.start + static_cast<int64_t>(offset), kPage);
+-  if (result || mapped != reserved) {
+-    Note("map-direct", reinterpret_cast<uintptr_t>(reserved), bytes, result);
+-    sceKernelMunmap(result ? reserved : mapped, bytes);
+-    return nullptr;
++  const uintptr_t base = reinterpret_cast<uintptr_t>(reserved);
++  for (size_t at = offset; at < offset + bytes;) {
++    const auto piece = std::prev(object.pieces.upper_bound(at));
++    const size_t length = std::min(offset + bytes, piece->first + piece->second.bytes) - at;
++    if (!MapDirect(piece->second.start + static_cast<int64_t>(at - piece->first), base + (at - offset),
++                   length)) {
++      sceKernelMunmap(reserved, bytes);
++      return nullptr;
++    }
++    at += length;
+   }
+-  return mapped;
++  return reserved;
+ }
+ // Applies the union of the guest pages' access to the kernel pages of a range.
+ bool Apply(uintptr_t base, View& view, size_t first_guest, size_t guest_count) {
+@@ -216,24 +297,18 @@ bool IsWritableExecutableMemorySupported() { return true; }
+ 
+ FileMappingHandle CreateFileMappingHandle(const std::filesystem::path&, size_t length, PageAccess, bool) {
+   std::lock_guard lock(guard);
+-  Object object{};
+-  if (!length || !CreateObject(length, object)) return kFileMappingHandleInvalid;
+-  // Callers expect zero pages, as a new file gives them.
+-  if (void* whole = MapObject(object, 0, 0, object.bytes)) {
+-    std::memset(whole, 0, object.bytes);
+-    sceKernelMunmap(whole, object.bytes);
+-  } else {
+-    sceKernelReleaseDirectMemory(object.start, object.bytes);
+-    return kFileMappingHandleInvalid;
+-  }
+-  objects.emplace(next_handle, object);
++  // Fix 263: no direct memory yet; MapFileView backs (and zeroes, as a new
++  // file's pages are) the offsets its views reach.
++  if (!length) return kFileMappingHandleInvalid;
++  objects.emplace(next_handle, Object{RoundUp(length, kUnit), {}});
+   return next_handle++;
+ }
+ void CloseFileMappingHandle(FileMappingHandle handle, const std::filesystem::path&) {
+   std::lock_guard lock(guard);
+   auto i = objects.find(handle);
+   if (i == objects.end()) return;
+-  sceKernelReleaseDirectMemory(i->second.start, i->second.bytes);
++  for (const auto& [offset, piece] : i->second.pieces) file_backed -= piece.bytes;
++  ReleaseObject(i->second);
+   objects.erase(i);
+ }
+ void* MapFileView(FileMappingHandle handle, void* address, size_t length, PageAccess access, size_t offset) {
+@@ -265,12 +340,12 @@ void* AllocFixed(void* address, size_t length, AllocationType type, PageAccess a
+   if (!CreateObject(bytes, object)) return nullptr;
+   void* mapped = MapObject(object, 0, wanted, bytes);
+   if (!mapped) {
+-    sceKernelReleaseDirectMemory(object.start, object.bytes);
++    ReleaseObject(object);
+     Note("alloc-fixed", wanted, bytes, -1);
+     return nullptr;
+   }
+   std::memset(mapped, 0, bytes);
+-  objects.emplace(next_handle, object);
++  objects.emplace(next_handle, std::move(object));
+   return AddView(mapped, bytes, next_handle++, true,
+                  type == AllocationType::kReserve ? PageAccess::kNoAccess : access);
+ }
+@@ -305,7 +380,7 @@ bool DeallocFixed(void* address, size_t length, DeallocationType type) {
+   if (sceKernelMunmap(address, i->second.size)) return false;
+   const auto object = objects.find(i->second.handle);
+   if (object != objects.end()) {
+-    sceKernelReleaseDirectMemory(object->second.start, object->second.bytes);
++    ReleaseObject(object->second);
+     objects.erase(object);
+   }
+   views.erase(i);
