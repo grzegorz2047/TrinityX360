@@ -133,6 +133,17 @@ int main(int argc, char** argv) {
 
   std::string message;
   CHECK(fs.Connect("nas", &message) == TXSM_OK);
+  {
+    // Fix 254g: the helper's build string carries the version label it was built with
+    // (check-smb-helper-samba.sh builds it with SMB_HELPER_VERSION=9.9.9-check-254g).
+    std::lock_guard<std::mutex> lock(log_mutex);
+    bool labelled = false;
+    for (const std::string& line : log)
+      labelled = labelled || (line.find("Network share: helper connected (smb-helper libsmb2-") == 0 &&
+                              line.find("(TrinityX360 v9.9.9-check-254g, fix 251)") != std::string::npos);
+    std::printf("  helper build string with the version label: %s\n", labelled ? "yes" : "no");
+    CHECK(labelled);
+  }
   const int32_t wrong_status = fs.Connect("wrongpass", &message);
   std::printf("  wrong password: %s (%s)\n", txsm_status_text(wrong_status), message.c_str());
   CHECK(wrong_status == TXSM_EAUTH);

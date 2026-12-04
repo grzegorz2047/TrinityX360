@@ -45,7 +45,15 @@ trap cleanup EXIT
 
 # The helper, built as the console's is (same sources, same pinned libsmb2), for Linux.
 echo "check-smb-helper-samba: building the helper for Linux"
-timeout 600 bash "$repo/tools/source-1.0.2/smb-helper/build-smb-helper.sh" --linux "$work/bin"
+# Fix 254g: a version label that could break the build string is refused before anything is built.
+if SMB_HELPER_VERSION='bad"label' bash "$repo/tools/source-1.0.2/smb-helper/build-smb-helper.sh" --linux "$work/bad" \
+     >/dev/null 2>&1; then
+  echo "FAIL check-smb-helper-samba: build-smb-helper.sh took SMB_HELPER_VERSION='bad\"label'"
+  exit 1
+fi
+# The label check-smb-helper-samba.cpp expects in the "helper connected (...)" line.
+SMB_HELPER_VERSION=9.9.9-check-254g \
+  timeout 600 bash "$repo/tools/source-1.0.2/smb-helper/build-smb-helper.sh" --linux "$work/bin"
 
 # The share: deterministic contents the check compares against.
 share="$work/share"

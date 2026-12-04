@@ -12,7 +12,16 @@
 #   build-smb-helper.sh --linux <output-dir> [libsmb2-dir]     a Linux build for the Samba host check
 # libsmb2 is built without its CMake: the sources listed in lib/sources.cmake at the pin, our own
 # config.h (config-ps5/ or config-linux/), NTLMSSP only (no Kerberos, QUIC, RDMA or OpenSSL).
+# SMB_HELPER_VERSION (fix 254g): the app's version label (CI: build/src102/VERSION), put into the
+# build string the helper sends at HELLO, so the eboot's "helper connected (...)" line tells which
+# build's helper answered (one left running by an earlier image keeps serving for 60 s after it).
 set -euo pipefail
+
+version=${SMB_HELPER_VERSION:-}
+if [ -n "$version" ] && ! [[ "$version" =~ ^[A-Za-z0-9._+-]{1,64}$ ]]; then
+  echo "smb-helper: FAIL SMB_HELPER_VERSION must be 1-64 of A-Z a-z 0-9 . _ + - (got: $version)" >&2
+  exit 1
+fi
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 repo=$(cd -- "$here/../../.." && pwd)
@@ -83,6 +92,10 @@ done
 echo "smb-helper: libsmb2 built ($(echo $sources | wc -w) files)"
 
 build_label="smb-helper libsmb2-$short (TrinityX360 fix 251)"
+if [ -n "$version" ]; then
+  build_label="smb-helper libsmb2-$short (TrinityX360 v$version, fix 251)"
+fi
+echo "smb-helper: build string: $build_label"
 "$cc" "${cflags[@]}" -I"$here" "${includes[@]}" \
   "-DTXSM_HELPER_BUILD=\"$build_label\"" "-DTXSM_LIBRARY=\"libsmb2 $short\"" \
   -c "$here/helper_main.c" -o "$work/obj/helper_main.o"
