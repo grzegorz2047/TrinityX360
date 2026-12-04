@@ -530,8 +530,18 @@ void CheckTree() {
   ExpectIn(".deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_memory.cc",
            {"static dword_result_t NtAllocateVirtualMemory_impl(", "GuestAllocation(\n        \"NtAllocateVirtualMemory\", false,",
             "GuestAllocation(\"MmAllocatePhysicalMemoryEx\", true,", "GuestAllocation(\"MmAllocatePhysicalMemory\", true,"});
-  ExpectIn(".deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_hal.cc",
-           {"xbox360ps5::hang_watch::Raw(\"GUEST HalReturnToFirmware: \" + exitMessage);"});
+  // Fix 276: HalReturnToFirmware's line comes from xam_info.cc's Ps5TitleEnd (hang_watch::Raw)
+  // on a tree with that fix; before it, from its own hang_watch::Raw.
+  if (Read(".deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_hal.cc").find("fix 276") != std::string::npos) {
+    ExpectIn(".deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_hal.cc",
+             {"xam::Ps5TitleEnd(\"HalReturnToFirmware\", exitMessage, uint32_t(routine));"});
+    ExpectIn(".deps/xenia-canary/src/xenia/kernel/xam/xam_info.cc",
+             {"void Ps5TitleEnd(const char* what, const std::string& path, uint32_t flags) {",
+              "xbox360ps5::hang_watch::Raw(text);"});
+  } else {
+    ExpectIn(".deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_hal.cc",
+             {"xbox360ps5::hang_watch::Raw(\"GUEST HalReturnToFirmware: \" + exitMessage);"});
+  }
   ExpectIn(".deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_debug.cc",
            {"xbox360ps5::hang_watch::Raw(\"GUEST KeBugCheck: \" + msg);"});
   ExpectIn(".deps/xenia-canary/src/xenia/kernel/kernel_state.cc",
