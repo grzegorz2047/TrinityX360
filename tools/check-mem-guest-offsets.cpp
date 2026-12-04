@@ -20,6 +20,11 @@
 //     view backs the gaps only.
 //  3. AllocFixed still backs its whole range at once (zeroed) and DeallocFixed gives it back.
 //  4. A refused allocation fails the view and keeps nothing; the next view works.
+//  5. Fix 263b (263b-mem-log-lines.patch, when SOURCES.json lists it): the MEMORY lines (the
+//     pieces backed and Note's errors) go through xbox360ps5::StageLight, the crash report's
+//     line writer (boot.log, then the game log), not only to the kernel log; checked line by
+//     line through a fake StageLight. Without 263b the same lines are looked for in the kernel
+//     log fake.
 
 #undef NDEBUG
 #include <cassert>
@@ -27,7 +32,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <map>
+#include <sstream>
 #include <string>
 
 #if defined(__linux__) && defined(__x86_64__)
@@ -48,6 +55,8 @@ uint64_t allocated_total = 0, live = 0;
 bool dirty = false;    // New blocks start with 0xA5 bytes, as reused memory may.
 bool refuse = false;   // Every allocation fails.
 std::string debug_text;
+std::string staged;        // Lines given to the fake StageLight (fix 263b).
+bool stage_lines = false;  // SOURCES.json lists fix 263b.
 
 void Init() {
   memfd = static_cast<int>(syscall(SYS_memfd_create, "fake-direct-memory", 0));
@@ -132,6 +141,14 @@ int sceKernelDebugOutText(int, const char* text) {
   return 0;
 }
 }
+// crash_report.cpp's StageLight: "[X360] " and the line, then a line break (fix 263b).
+namespace xbox360ps5 {
+void StageLight(const char* text) {
+  const std::string line = std::string("[X360] ") + text + "\n";
+  fake::staged += line;
+  std::printf("staged: %s", line.c_str());
+}
+}  // namespace xbox360ps5
 
 namespace {
 using xe::memory::PageAccess;
@@ -149,6 +166,8 @@ bool Zero(const uint8_t* p, size_t bytes) {
 }
 uint64_t Load(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); return v; }
 void Store(uint8_t* p, uint64_t v) { std::memcpy(p, &v, 8); }
+// Where the MEMORY lines go: StageLight with fix 263b, the kernel log before it.
+const std::string& Logged() { return fake::stage_lines ? fake::staged : fake::debug_text; }
 
 // memory.cc's map_info (start, end, target).
 constexpr struct { uint64_t start, end, target; } kMapInfo[] = {
@@ -200,8 +219,18 @@ void CheckGuestLayout() {
   std::printf("guest mapping: %llu MiB backed (2800 expected; 1.0.10: 4608)\n", (unsigned long long)(backed >> 20));
   Expect(backed == 0xAF000000, "the nine views back 0x7F000000 + 0x10000000 + 0x20000000 bytes (2800 MiB)");
   Expect(fake::live - live0 == 0xAF000000, "2800 MiB live after the views");
-  Expect(fake::debug_text.find("[X360] MEMORY backed offsets 0-40000000") != std::string::npos,
-         "the log names the pieces backed");
+  // The pieces, in the order the views reach them, each a line of its own (fix 263b: StageLight's).
+  for (const char* line : {
+           "[X360] MEMORY backed offsets 0-40000000 of a 120000000-byte file mapping (1024 MiB for file mappings)\n",
+           "[X360] MEMORY backed offsets 40000000-7f000000 of a 120000000-byte file mapping (2032 MiB for file mappings)\n",
+           "[X360] MEMORY backed offsets 100000000-101000000 of a 120000000-byte file mapping (2048 MiB for file mappings)\n",
+           "[X360] MEMORY backed offsets 80000000-90000000 of a 120000000-byte file mapping (2304 MiB for file mappings)\n",
+           "[X360] MEMORY backed offsets 101000000-120000000 of a 120000000-byte file mapping (2800 MiB for file mappings)\n"}) {
+    if (Logged().find(line) == std::string::npos) {
+      std::printf("FAIL: no line %s", line);
+      ++failures;
+    }
+  }
 
   // New pages read zero (a sample of every 16 MiB in each view).
   bool zero = true;
@@ -341,6 +370,8 @@ void CheckRefused() {
          "a view whose memory is refused fails");
   fake::refuse = false;
   Expect(fake::live == live0, "a refused view keeps nothing");
+  Expect(Logged().find("[X360] MEMORY allocate-direct address=0 bytes=40000 result=80020016\n") != std::string::npos,
+         "the refused allocation's MEMORY line (Note)");
   auto* v = static_cast<uint8_t*>(xe::memory::MapFileView(handle, nullptr, 0x40000, PageAccess::kReadWrite, 0));
   Expect(v && Zero(v, 0x40000) && fake::live - live0 == 0x40000, "the next view works");
   if (v) xe::memory::UnmapFileView(handle, v, 0x40000);
@@ -350,11 +381,24 @@ void CheckRefused() {
 }  // namespace
 
 int main() {
+  {
+    std::ifstream in("SOURCES.json", std::ios::binary);
+    std::stringstream sources;
+    sources << in.rdbuf();
+    fake::stage_lines =
+        sources.str().find("\"patch\": \"tools/source-1.0.2/fixes/263b-mem-log-lines.patch\"") != std::string::npos;
+    std::printf("MEMORY lines: %s\n", fake::stage_lines ? "StageLight (fix 263b)" : "kernel log only (no fix 263b)");
+  }
   fake::Init();
   CheckUnalignedPieces();
   CheckAllocFixed();
   CheckRefused();
   CheckGuestLayout();
+  if (fake::stage_lines) {
+    Expect(fake::debug_text.find("MEMORY") == std::string::npos,
+           "fix 263b: no MEMORY line goes to the kernel log alone (StageLight writes it there too)");
+    Expect(fake::staged.find("[X360] [X360]") == std::string::npos, "fix 263b: the lines carry one [X360] prefix");
+  }
   if (failures) {
     std::printf("check-mem-guest-offsets: %d failure(s)\n", failures);
     return 1;

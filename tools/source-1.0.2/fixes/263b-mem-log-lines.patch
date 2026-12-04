@@ -1,0 +1,49 @@
+diff --git a/platform/ps5/memory_ps5.cpp b/platform/ps5/memory_ps5.cpp
+--- a/platform/ps5/memory_ps5.cpp
++++ b/platform/ps5/memory_ps5.cpp
+@@ -6,6 +6,7 @@
+ // pages are 16 KiB while guest heaps use 4 KiB pages, so each host page gets
+ // the union of the access of its four guest pages.
+ #include "xenia/base/memory.h"
++#include "xbox360ps5/crash_report.hpp"  // fix 263b: StageLight
+ #include "xbox360ps5/gpu_diagnostics.hpp"
+ #include <cstdio>
+ #include <algorithm>
+@@ -25,7 +26,6 @@ int32_t sceKernelMprotect(const void*, size_t, int);
+ int32_t sceKernelReserveVirtualRange(void**, size_t, int, size_t);
+ int32_t sceKernelMunmap(void*, size_t);
+ int32_t sceKernelVirtualQuery(const void*, int, void*, size_t);
+-int sceKernelDebugOutText(int, const char*);
+ }
+ // Counters for a performance measurement (read by the title's guide): calls to
+ // Protect, kernel protection calls they made, and the time inside those.
+@@ -75,10 +75,13 @@ void Note(const char* what, uintptr_t address, size_t bytes, int result) {
+   static std::atomic<unsigned> notes{0};
+   if (notes.fetch_add(1, std::memory_order_relaxed) >= 60) return;
+   char text[160];
+-  std::snprintf(text, sizeof(text), "[X360] MEMORY %s address=%llx bytes=%llx result=%x\n", what,
++  std::snprintf(text, sizeof(text), "MEMORY %s address=%llx bytes=%llx result=%x", what,
+                 static_cast<unsigned long long>(address), static_cast<unsigned long long>(bytes),
+                 static_cast<unsigned>(result));
+-  sceKernelDebugOutText(0, text);
++  // Fix 263b: "[X360] MEMORY ..." in the kernel log and in the file the crash report writes to
++  // (boot.log, then the game log once SetCrashReportFile moves it), without an fsync. The
++  // development log stream (NetLog) takes its lock only while it is on.
++  xbox360ps5::StageLight(text);
+ }
+ auto Containing(uintptr_t address, size_t length) {
+   auto i = views.upper_bound(address);
+@@ -167,11 +170,11 @@ void NoteBacked(size_t offset, size_t bytes, size_t object_bytes) {
+   if (notes.fetch_add(1, std::memory_order_relaxed) >= 32) return;
+   char text[192];
+   std::snprintf(text, sizeof(text),
+-                "[X360] MEMORY backed offsets %llx-%llx of a %llx-byte file mapping (%llu MiB for file mappings)\n",
++                "MEMORY backed offsets %llx-%llx of a %llx-byte file mapping (%llu MiB for file mappings)",
+                 static_cast<unsigned long long>(offset), static_cast<unsigned long long>(offset + bytes),
+                 static_cast<unsigned long long>(object_bytes),
+                 static_cast<unsigned long long>(file_backed >> 20));
+-  sceKernelDebugOutText(0, text);
++  xbox360ps5::StageLight(text);  // Fix 263b, as Note's lines.
+ }
+ // Gives every offset in [offset, offset + bytes) a piece. A new piece runs from
+ // the 64 KiB unit of the first offset without one to the end of the range's
