@@ -460,6 +460,7 @@ also listed here.
 | 256 (`256-kinect-tuner`) | issue #110: in a game the phone serves as its Kinect (a Kinect-only game, or one with "Phone as Kinect (optional Kinect)" on, such as Child of Eden), opening the Kinect Tuner (Child of Eden: RS) no longer shows the "NUI Troubleshooter: there is a problem with NUI (Kinect)" error that held the game until OK. While Camera motion is on and the game's camera is open, the call is answered as a tuner that opened and closed at once, and one notification per game start says the phone page is where the camera is adjusted. Without the phone as Kinect nothing changes. |
 | 263 (`263-mem-guest-offsets`) | about 1.8 GiB more memory for every game at every resolution: the parts of the Xbox 360 memory map the emulator never uses no longer take console memory at startup (the guest memory takes 2800 MiB instead of 4608), which leaves more room for 2x resolution. |
 | 272 (`272-thread-reclaim`) | issue #112: games that start many short background tasks while they load (Deca Sports Freedom) no longer run out of room for new ones and stop on a loading screen for good. |
+| 273 (`273-runtime-diag`) | diagnostics can be switched on and off while a game runs, from `diag.txt` in the app's data folder, so a problem can be measured without a special test build. Off by default; nothing changes for players who have no such file. |
 
 ## Comparison with the official executable
 
