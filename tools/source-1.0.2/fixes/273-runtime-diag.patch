@@ -1229,14 +1229,14 @@ diff --git a/include/xbox360ps5/event_pulse.hpp b/include/xbox360ps5/event_pulse
 diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
 --- a/src/canary_game_main.cpp
 +++ b/src/canary_game_main.cpp
-@@ -212,6 +212,7 @@ int PictureState();  // 1: a picture with content was shown; -1: only black for
- #include "xbox360ps5/guide_quick.hpp"  // fix 115: the guide's quick actions
- #include "xbox360ps5/tab_bar.hpp"  // fix 115c: the guide's tab bar and its pad
- #include "xbox360ps5/option_groups.hpp"  // fix 149: the Emulation (advanced) page's notice
-+#include "xbox360ps5/diag_switch.hpp"  // fix 273: runtime diagnostics (diag.txt)
- #include "xbox360ps5/picture_features.hpp"  // fix 213: integer scaling and scanlines
+@@ -216,6 +216,7 @@ int PictureState();  // 1: a picture with content was shown; -1: only black for
  #include "xbox360ps5/elevate_probe.hpp"  // fix 186c: optional UID-0 elevation probe (issue #80)
  #include "xbox360ps5/net_path_io.hpp"  // fix 250: games on a network share (issue #89)
+ #include "xbox360ps5/net_share_web.hpp"  // fix 252: the settings page's network shares
++#include "xbox360ps5/diag_switch.hpp"  // fix 273: runtime diagnostics (diag.txt)
+ #include "third_party/imgui/imgui.h"
+ #include <algorithm>
+ #include <atomic>
 @@ -2222,7 +2223,16 @@ class HangWatchThread {
      namespace hw = xbox360ps5::hang_watch;
      std::string content;
@@ -1492,7 +1492,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
      next = dm::Parse(text, got);
      from = path;
    }
-@@ -8796,16 +8850,23 @@ void VulkanCommandProcessor::MemexportBatchRefresh() {
+@@ -8796,13 +8850,22 @@ void VulkanCommandProcessor::MemexportBatchRefresh() {
      return;
    }
    mb_checked_ = now;
@@ -1509,17 +1509,14 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
    // a latch (fix 235) still keeps batching off for the run whatever the source.
    const uint32_t mb_title = kernel_state_ ? kernel_state_->title_id() : 0;
 -  if (FILE* file = std::fopen(path, "rb")) {
-+  if (FILE* file = diag_line ? nullptr : std::fopen(path, "rb"); diag_line || file) {
++  if (diag_line) {
++    char text[1024] = {};
++    const size_t got = xbox360ps5::diag::CopyText(diag_text, text, sizeof(text) - 1, "memexport-batch", diag_gen);
++    next = mb::Choose(text, got, path, mb_title, from);
++  } else if (FILE* file = std::fopen(path, "rb")) {
      char text[1024] = {};
--    const size_t got = std::fread(text, 1, sizeof(text) - 1, file);
--    std::fclose(file);
-+    const size_t got =
-+        diag_line ? xbox360ps5::diag::CopyText(diag_text, text, sizeof(text) - 1, "memexport-batch", diag_gen)
-+                  : std::fread(text, 1, sizeof(text) - 1, file);
-+    if (file) std::fclose(file);
-     next = mb::Choose(text, got, path, mb_title, from);
-   } else {
-     next = mb::Choose(nullptr, 0, path, mb_title, from);
+     const size_t got = std::fread(text, 1, sizeof(text) - 1, file);
+     std::fclose(file);
 diff --git a/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_gpu_completion_timeline.cc b/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_gpu_completion_timeline.cc
 --- a/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_gpu_completion_timeline.cc
 +++ b/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_gpu_completion_timeline.cc
