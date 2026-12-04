@@ -297,6 +297,7 @@ on:
       - 'tools/check-texture-set-memo.cpp'
       - 'tools/check-draw-targets-skip.cpp'
       - 'tools/check-noop-draw.cpp'
+      - 'tools/check-thread-reclaim.cpp'
       - 'tools/check-power-guard.cpp'
       - 'tools/check-memexport-batch.cpp'
       - 'tools/check-memexport-kick-idle.cpp'
