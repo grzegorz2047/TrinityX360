@@ -472,6 +472,7 @@ also listed here.
 | 278f (`278f-memexport-write-pass-all`) | part of the 278 switch: with `write-pass all`, the game's writes next to the batched exports never wait; the emulator finishes the batch on its own thread before it draws again | host-checked (`tools/check-memexport-wait-touch.cpp`) |
 | 278g (`278g-memexport-hot-page-waits`) | part of the 278 switch: when the game reads the watched memory in a tight loop, it now waits once instead of being slowed by every read | host-checked (`tools/check-memexport-wait-touch.cpp`) |
 | 280 (`280-memexport-marker-probe`) | TEST ONLY, never in a candidate or a release: measures how far behind the GPU is when the game reads memory whose batched exports it is waiting for (Halo: Reach), to decide whether a cheaper wait (fix 279) can help. Off unless `memexport-marker-probe.txt` says `on`; changes nothing the game sees | host-checked (`tools/check-memexport-marker-probe.cpp`) |
+| 281 (`281-memexport-hazard-upload`) | part of the 278 switch (`hazard upload`, off by default): when the game writes next to memory the GPU is still exporting to, the emulator copies the game's new bytes to the GPU instead of waiting for all queued GPU work; it still waits whenever the game wrote the exported bytes themselves | host-checked (`tools/check-memexport-hazard-upload.cpp`) |
 
 ## Comparison with the official executable
 
