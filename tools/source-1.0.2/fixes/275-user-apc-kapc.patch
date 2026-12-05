@@ -1,0 +1,88 @@
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc
+--- a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc
+@@ -25,6 +25,7 @@
+ #include "xenia/xbox.h"
+ #include "xbox360ps5/hang_watch.hpp"  // fix 61: stack switches
+ #include "xbox360ps5/kernel_upstream_small.hpp"  // fix 225
++#include "xbox360ps5/user_apc.hpp"  // fix 275
+ 
+ namespace xe {
+ namespace kernel {
+@@ -1626,6 +1627,11 @@ dword_result_t NtQueueApcThread_entry(dword_t thread_handle,
+                             arg1, arg2, context);
+ }
+ 
++// Fix 275: the user APC list links each APC's list entry; KapcFromListEntry gives the KAPC.
++static_assert(offsetof(XAPC, list_entry) ==
++                  xbox360ps5::user_apc::kListEntryOffset,
++              "XAPC::list_entry offset (fix 275)");
++
+ X_STATUS xeProcessUserApcs(PPCContext* ctx) {
+   if (!ctx) {
+     ctx = cpu::ThreadState::Get()->context();
+@@ -1651,6 +1657,9 @@ X_STATUS xeProcessUserApcs(PPCContext* ctx) {
+ 
+     XAPC* apc = user_apc_queue.ListEntryObject(
+         ctx->TranslateVirtual<X_LIST_ENTRY*>(apc_ptr));
++    // Fix 275 (Xenia Canary PR #1358): apc_ptr is the APC's list entry; the kernel routine
++    // and the free below take the KAPC itself.
++    const uint32_t kapc_ptr = xbox360ps5::user_apc::KapcFromListEntry(apc_ptr);
+ 
+     uint8_t* scratch_ptr = ctx->TranslateVirtual(scratch_address);
+     xe::store_and_swap<uint32_t>(scratch_ptr + 0, apc->normal_routine);
+@@ -1664,7 +1673,7 @@ X_STATUS xeProcessUserApcs(PPCContext* ctx) {
+     alert_status = X_STATUS_USER_APC;
+     if (apc->kernel_routine != XAPC::kDummyKernelRoutine) {
+       uint64_t kernel_args[] = {
+-          apc_ptr,
++          kapc_ptr,
+           scratch_address + 0,
+           scratch_address + 4,
+           scratch_address + 8,
+@@ -1673,7 +1682,7 @@ X_STATUS xeProcessUserApcs(PPCContext* ctx) {
+       ctx->processor->Execute(ctx->thread_state, apc->kernel_routine,
+                               kernel_args, xe::countof(kernel_args));
+     } else {
+-      ctx->kernel_state->memory()->SystemHeapFree(apc_ptr);
++      ctx->kernel_state->memory()->SystemHeapFree(kapc_ptr);
+     }
+ 
+     uint32_t normal_routine = xe::load_and_swap<uint32_t>(scratch_ptr + 0);
+diff --git a/include/xbox360ps5/user_apc.hpp b/include/xbox360ps5/user_apc.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/user_apc.hpp
+@@ -0,0 +1,32 @@
++// SPDX-License-Identifier: BSD-3-Clause
++// Fix 275: user APC delivery hands the KAPC itself to the APC's kernel routine, ported from
++// Xenia Canary (xenia-canary/xenia-canary PR #1358, "Pass the KAPC, not its list entry, to
++// user-APC kernel routines"). Portions Copyright Ben Vanik and the Xenia / Xenia Canary
++// authors, released under the BSD 3-Clause license (see .deps/xenia-canary/LICENSE). Free of
++// the kernel's types, so tools/check-user-apc-kapc.cpp runs it.
++#ifndef XBOX360PS5_USER_APC_HPP_
++#define XBOX360PS5_USER_APC_HPP_
++
++#include <cstdint>
++
++namespace xbox360ps5 {
++namespace user_apc {
++
++// Where XAPC::list_entry sits in the 40-byte KAPC (xthread.h; xboxkrnl_threading.cc asserts
++// offsetof(XAPC, list_entry) equals it).
++inline constexpr uint32_t kListEntryOffset = 8;
++
++// xeProcessUserApcs walks the thread's user APC list, whose links point at each APC's list
++// entry. A kernel routine is called as KernelRoutine(Apc, &NormalRoutine, &NormalContext,
++// &SystemArgument1, &SystemArgument2) with the KAPC; before fix 275 it got the list entry
++// (KAPC + 8), so a title's routine that reads the KAPC's fields or frees it was 8 bytes off,
++// and the dummy routine's SystemHeapFree was given KAPC + 8 instead of what NtQueueApcThread
++// allocated (fix 79's system heap tracker, keyed by that exact address, never saw it freed).
++inline uint32_t KapcFromListEntry(uint32_t list_entry_ptr) {
++  return list_entry_ptr - kListEntryOffset;
++}
++
++}  // namespace user_apc
++}  // namespace xbox360ps5
++
++#endif  // XBOX360PS5_USER_APC_HPP_

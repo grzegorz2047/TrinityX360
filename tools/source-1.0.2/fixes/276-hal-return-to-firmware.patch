@@ -1,0 +1,156 @@
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_hal.cc b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_hal.cc
+--- a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_hal.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_hal.cc
+@@ -10,9 +10,8 @@
+ #include "xenia/kernel/smc.h"
+ #include "xenia/kernel/util/shim_utils.h"
+ #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
+-#if XE_PLATFORM_PS5
+-#include "xbox360ps5/hang_watch.hpp"  // fix 47: the game ends the process
+-#endif
++#include "xenia/kernel/xam/xam_module.h"  // fix 276: restart_hook, exit_hook
++#include "xbox360ps5/firmware_return.hpp"  // fix 276
+ 
+ DECLARE_int32(avpack);
+ 
+@@ -41,10 +40,21 @@ void HalReturnToFirmware_entry(dword_t routine) {
+           ? FirmwareReentryMessage[routine]
+           : fmt::format("Reboot (Routine Code: {})", routine.value()));
+   XELOGE(exitMessage);
++  // Fix 276: leave as XamLoaderTerminateTitle does (the title's end logged, then back to the
++  // launcher); exit(0) ended as SIGSYS and a crash report on the PS5, raced the log's
++  // shutdown and skipped the pipeline cache checkpoint. Closing the app (exit_hook), and then
++  // exit(0), only when the restart is missing or refused.
++  xbox360ps5::firmware_return::Steps steps;
+ #if XE_PLATFORM_PS5
+-  xbox360ps5::hang_watch::Raw("GUEST HalReturnToFirmware: " + exitMessage);
++  steps.title_end = [&exitMessage, routine] {
++    xam::Ps5TitleEnd("HalReturnToFirmware", exitMessage, uint32_t(routine));
++  };
+ #endif
+-  exit(0);
++  steps.restart = xam::XamModule::restart_hook;
++  steps.exit_app = xam::XamModule::exit_hook;
++  steps.note = [](const std::string& text) { XELOGE("{}", text); };
++  steps.process_exit = [] { exit(0); };
++  xbox360ps5::firmware_return::Leave(steps);
+ }
+ DECLARE_XBOXKRNL_EXPORT2(HalReturnToFirmware, kNone, kStub, kImportant);
+ 
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xam/xam_info.cc b/.deps/xenia-canary/src/xenia/kernel/xam/xam_info.cc
+--- a/.deps/xenia-canary/src/xenia/kernel/xam/xam_info.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xam/xam_info.cc
+@@ -567,7 +567,8 @@ DECLARE_XAM_EXPORT1(XamLoaderGetLaunchData, kNone, kSketchy);
+ #if XE_PLATFORM_PS5
+ // Fix 47 (issue #11): the game itself ends or relaunches the title; the restart that follows
+ // can take the log's last lines with it, so this goes straight to hang-watch.txt too.
+-static void Ps5TitleEnd(const char* what, const std::string& path, uint32_t flags) {
++// Fix 276: shared (xam_module.h), HalReturnToFirmware logs its end through it as well.
++void Ps5TitleEnd(const char* what, const std::string& path, uint32_t flags) {
+   uint32_t lr = 0, r3 = 0, r30 = 0, pc = 0;
+   if (XThread* thread = XThread::GetCurrentThread()) {
+     const auto* context = thread->thread_state()->context();
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xam/xam_module.h b/.deps/xenia-canary/src/xenia/kernel/xam/xam_module.h
+--- a/.deps/xenia-canary/src/xenia/kernel/xam/xam_module.h
++++ b/.deps/xenia-canary/src/xenia/kernel/xam/xam_module.h
+@@ -55,6 +55,9 @@ class XamModule : public KernelModule {
+   // data is saved) or for the dashboard. A host that can restart itself does
+   // it here, instead of asking the user to restart the emulator.
+   static inline std::function<void()> restart_hook;
++  // Fix 276: closes the app (the PS5 title: log flushed, LoadExec("exit")). HalReturnToFirmware
++  // calls it only when restart_hook is missing or refused; it returns only when refused.
++  static inline std::function<void()> exit_hook;
+ 
+   void SetLaunchCallback(uint32_t callback) { callback_ = callback; }
+ 
+@@ -66,6 +69,12 @@ class XamModule : public KernelModule {
+   LoaderData loader_data_;
+ };
+ 
++#if XE_PLATFORM_PS5
++// Fix 47 (xam_info.cc): the game itself ends or relaunches the title; the line goes to the log
++// and hang-watch.txt. Fix 276: shared with HalReturnToFirmware.
++void Ps5TitleEnd(const char* what, const std::string& path, uint32_t flags);
++#endif
++
+ }  // namespace xam
+ }  // namespace kernel
+ }  // namespace xe
+diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
+--- a/src/canary_game_main.cpp
++++ b/src/canary_game_main.cpp
+@@ -3936,6 +3936,17 @@ int main(int argc, char** argv) {
+         xbox360ps5::hang_watch::Raw(fmt::format("Title switch: restart refused {:08X}", unsigned(refused)));
+         XELOGE("Title switch: restart refused {:08X}", unsigned(refused));
+       };
++      // Fix 276: HalReturnToFirmware closes the app this way when the restart above is
++      // refused (it called exit(0), which ends as SIGSYS and a crash report).
++      xe::kernel::xam::XamModule::exit_hook = [] {
++        xbox360ps5::hang_watch::Raw("HalReturnToFirmware: closing the app (fix 276)");
++        XELOGW("HalReturnToFirmware: closing the app");
++        xe::FlushLog();
++        xbox360ps5::DrainNetLog();
++        const int refused = sceSystemServiceLoadExec("exit", nullptr);
++        xbox360ps5::hang_watch::Raw(fmt::format("HalReturnToFirmware: closing the app refused {:08X}", unsigned(refused)));
++        XELOGE("HalReturnToFirmware: closing the app refused {:08X}", unsigned(refused));
++      };
+       xam->LoadLoaderData();
+       // The forwarder's game, found the way the library lists games (forward.hpp Pick).
+       if (game.empty() && !forward_request.empty()) {
+diff --git a/include/xbox360ps5/firmware_return.hpp b/include/xbox360ps5/firmware_return.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/firmware_return.hpp
+@@ -0,0 +1,52 @@
++// SPDX-License-Identifier: MIT
++// Fix 276: how the guest's HalReturnToFirmware leaves. It called exit(0), which on the PS5
++// ends as SIGSYS and a crash report, runs the static destructors while guest threads still log
++// (the log shutdown race of fix 266) and skips the Vulkan pipeline cache checkpoint. Now it
++// leaves the way XamLoaderTerminateTitle does: the title's end is logged (Ps5TitleEnd), then
++// XamModule::restart_hook goes back to the launcher (cache checkpoint, writes flushed, log
++// flushed, LoadExec of the app). Only when there is no hook or the restart is refused does
++// XamModule::exit_hook close the app (log flushed, LoadExec("exit")), and only when that is
++// missing or refused too does the old exit(0) run. tools/check-firmware-return.cpp drives it.
++#ifndef XBOX360PS5_FIRMWARE_RETURN_HPP_
++#define XBOX360PS5_FIRMWARE_RETURN_HPP_
++
++#include <functional>
++#include <string>
++
++namespace xbox360ps5 {
++namespace firmware_return {
++
++struct Steps {
++  std::function<void()> title_end;                // Ps5TitleEnd (PS5 builds), may be empty
++  std::function<void()> restart;                  // XamModule::restart_hook, may be empty
++  std::function<void()> exit_app;                 // XamModule::exit_hook, may be empty
++  std::function<void(const std::string&)> note;   // a log line (and hang-watch.txt)
++  std::function<void()> process_exit;             // the last resort: exit(0), as before
++};
++
++// Each hook leaves the process when it works; it returns only when it could not.
++inline void Leave(const Steps& steps) {
++  const auto note = [&steps](const std::string& text) {
++    if (steps.note) steps.note(text);
++  };
++  if (steps.title_end) steps.title_end();
++  if (steps.restart) {
++    steps.restart();
++    note("HalReturnToFirmware: the return to the launcher was refused (fix 276)");
++  } else {
++    note("HalReturnToFirmware: no launcher to return to (fix 276)");
++  }
++  if (steps.exit_app) {
++    note("HalReturnToFirmware: closing the app (fix 276)");
++    steps.exit_app();
++    note("HalReturnToFirmware: closing the app was refused; ending the process (fix 276)");
++  } else {
++    note("HalReturnToFirmware: ending the process (fix 276)");
++  }
++  if (steps.process_exit) steps.process_exit();
++}
++
++}  // namespace firmware_return
++}  // namespace xbox360ps5
++
++#endif  // XBOX360PS5_FIRMWARE_RETURN_HPP_
