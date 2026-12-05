@@ -310,6 +310,8 @@ on:
       - 'tools/check-diag-py.py'
       - 'tools/check-diag-thread-cpu.cpp'
       - 'tools/check-diag-heap-map.cpp'
+      - 'tools/check-diag-gpu-time.cpp'
+      - 'tools/check-diag-coher.cpp'
       - 'tools/diag.py'
       - 'tools/check-memexport-touch-probe.cpp'
       - 'tools/check-power-guard.cpp'

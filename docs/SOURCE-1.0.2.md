@@ -466,6 +466,7 @@ also listed here.
 | 273 (`273-runtime-diag`) | diagnostics can be switched on and off while a game runs, from `diag.txt` in the app's data folder, so a problem can be measured without a special test build. Off by default; nothing changes for players who have no such file. |
 | 273b (`273b-diag-web-census`) | more diagnostics that can be switched on from `diag.txt` while a game runs (GPU call times, thread counts, a thread measurement), and the file can be written from the settings page. Off by default. |
 | 273c (`273c-diag-thread-cpu-heap-map`) | two more diagnostics for `diag.txt`: how much CPU each emulator thread uses (`thread-cpu`), and the memory map at the emulator's start or on demand (`heap-map`). Off by default. |
+| 273d (`273d-diag-gpu-time-coher`) | two more diagnostics for `diag.txt`: where the GPU's time per frame goes, from GPU timestamps in some frames (`gpu-time`), and what the games' COHER handshakes name next to the memory exports waiting to be read back (`coher`). Off by default. |
 | 277 (`277-memexport-touch-probe`) | a measure-only probe for games whose memory exports fix 235 batches (Halo: Reach): after each batch is delivered, does the game's CPU touch that memory before the next one, how soon, and from where in its code. Off unless `memexport-touch.txt` says `on`; changes nothing the game sees | host-checked (`tools/check-memexport-touch-probe.cpp`) |
 
 ## Comparison with the official executable

@@ -314,6 +314,8 @@ checks=(
   check-diag-gpu-api.cpp           # fix 273b
   check-diag-thread-cpu.cpp        # fix 273c
   check-diag-heap-map.cpp          # fix 273c
+  check-diag-gpu-time.cpp          # fix 273d
+  check-diag-coher.cpp             # fix 273d
   check-memexport-touch-probe.cpp  # fix 277
 )
 declare -A arguments=(
@@ -613,6 +615,8 @@ declare -A fix_of=(
   [check-diag-gpu-api.cpp]=273b
   [check-diag-thread-cpu.cpp]=273c
   [check-diag-heap-map.cpp]=273c
+  [check-diag-gpu-time.cpp]=273d
+  [check-diag-coher.cpp]=273d
   [check-memexport-touch-probe.cpp]=277
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per

@@ -13,7 +13,8 @@ Checks, over the title (src, platform, port, include, reconstructed) and the cor
       cannot be added without its alias or a decision here;
   (c) every diag::Enabled/OneIn/Snapped/Line/Due/SetReporter/Words hook names an Id of the enum;
   (d) the lifecycle: Load, SetSink and Start in main, SetTitle in LoadGameConfigs, Stop() before
-      each ShutdownLogging in canary_game_main.cpp; nothing toggles gpu_diag::enabled from diag;
+      each ShutdownLogging in canary_game_main.cpp and (fix 273d) in LoadExecLogged before every
+      LoadExec, fix 276's exit included; nothing toggles gpu_diag::enabled from diag;
   (e) fix 273c: the test-only marker "xbox360ps5-diag-test-only" appears only inside an
       `#if defined(XBOX360PS5_DIAG_HEAP_NEW)` block (a compile-time test option), never in what a
       release compiles.
@@ -28,6 +29,9 @@ import sys
 ALLOWED_TXT = {
     'focus-gate.txt',           # fix 190, when the pad is made
     'utility-cache-drive.txt',  # fixes 150c-211, at emulator setup
+    # Fix 277's own measure-only switch, re-read by its own code; its patch applies after 273's,
+    # so a diag alias for it would have to come with 277 itself (or a later fix).
+    'memexport-touch.txt',
 }
 
 TITLE_DIRS = ['src', 'platform', 'port', 'include', 'reconstructed']
@@ -125,6 +129,17 @@ def main():
                 window = '\n'.join(lines[max(0, i - 25):i])
                 if 'xbox360ps5::diag::Stop();' not in window:
                     failures.append(f'(d) canary_game_main.cpp:{i + 1}: ShutdownLogging without diag::Stop() before it')
+        # Fix 273d: every LoadExec leaves through LoadExecLogged (fix 276's exit_hook too); the
+        # diagnostics stop there, before the process is replaced.
+        if (tree / 'include/xbox360ps5/gpu_time.hpp').is_file():
+            at = m.find('int LoadExecLogged(')
+            body = m[at:m.find('\n}', at)] if at >= 0 else ''
+            stop = body.find('xbox360ps5::diag::Stop();')
+            call = body.find('return (sceSystemServiceLoadExec)(path, argv);')
+            if stop < 0 or call < 0 or stop > call:
+                failures.append('(d) canary_game_main.cpp: LoadExecLogged must call diag::Stop() before the LoadExec')
+            if '#define sceSystemServiceLoadExec(path, argv) LoadExecLogged(path, argv, __LINE__)' not in m:
+                failures.append('(d) canary_game_main.cpp: sceSystemServiceLoadExec no longer goes through LoadExecLogged')
         if m.find('xbox360ps5::diag::Load(') > m.find('emulator.Setup(') >= 0:
             failures.append('(d) canary_game_main.cpp: diag::Load must come before emulator.Setup')
     else:
