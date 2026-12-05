@@ -26,6 +26,8 @@
 //      vector); the bytes a store writes; byte loads; PassWrite against a brute-force reading of
 //      the rule in 200000 random cases (a passed store never meets a unit with pending bytes);
 //      fix 235's real MergePiece fuzzed 3000 times: it never writes outside its piece;
+//  (k) fix 278d: the forms 278c decoded wrongly are refused; only JIT code is decoded, read no
+//      further than its function; no wait under a nested global lock; the crash report's step;
 //  (h) the assembled tree: the dispatch by owner bits, the coverage test in the four views, the
 //      sync point deferring after the serve and before the close, the deferral order (start,
 //      arm, check), the close releasing waiters only after the merge (and on a failed wait),
@@ -752,7 +754,8 @@ void CheckPass() {
                "4, writes 1; not let through: inside the pending bytes 1, not an access it "
                "decodes 0, a page crossing or a shared page 0, over the limit 0, a write with "
                "write-pass off 0, a write into a unit with pending bytes 0; writes that waited: "
-               "into a unit without pending bytes 0, into a unit with pending bytes 1; 32 places, "
+               "into a unit without pending bytes 0, into a unit with pending bytes 1; faults in "
+               "host code (not decoded) 0; waits refused under a nested global lock 0; 32 places, "
                "2 more not kept",
            "(i) the third line: " + lines[0]);
     Expect(lines[1] ==
@@ -828,6 +831,12 @@ void CheckStores() {
       {0xC5, 0xF9, 0x7F, 0x04, 0x02},  // vmovdqa m128, xmm0
       {0x66, 0x88, 0x0C, 0x02},        // 66 with an 8-bit store
       {0x89, 0xC1},                    // mov ecx, eax
+      // Fix 278d: forms no JIT or compiler emits, which 278c decoded wrongly (found by a
+      // differential test against capstone and unicorn).
+      {0x66, 0x48, 0xC7, 0x03, 0xB3, 0x42, 0x85, 0x96},  // 66 + REX.W: REX.W wins, imm32
+      {0x66, 0x48, 0x0F, 0x38, 0xF1, 0x0C, 0x02},        // 66 + REX.W movbe
+      {0x44, 0xC6, 0x06, 0x08},                          // C6 with REX.R: invalid
+      {0x4C, 0xC7, 0x03, 0xEB, 0xA5, 0x23, 0x34},        // C7 with REX.R: invalid
   };
   for (size_t i = 0; i < refused.size(); ++i) {
     A(refused[i], true, &ok);
@@ -1079,6 +1088,43 @@ void CheckTree() {
            "ex->set_resume_pc(ex->pc() + access.length);", "return true;"},
           "fix 278b/c: decode, check, then emulate; a store's exact invalidation (without the "
           "hook, without unprotecting) before the store");
+  // Fix 278d.
+  InOrder(Body(vk, "static bool WtJitCode(uint64_t pc, uint8_t* out16) {"),
+          {"code_cache->LookupFunction(pc);", "if (!function) {", "return false;",
+           "function->machine_code()", "function->machine_code_length();",
+           "if (!begin || pc < begin || pc - begin >= length) {",
+           "std::min<size_t>(16, begin + length - pc);", "std::memset(out16, 0x90, 16);",
+           "std::memcpy(out16, reinterpret_cast<const void*>(pc), n);"},
+          "fix 278d: code bytes only from a JIT function, never past its end");
+  InOrder(Body(vk, "bool VulkanCommandProcessor::MemexportPassHook("),
+          {"mt::hook_step = 2;", "if (!WtJitCode(ex->pc(), code)) {", "gate.not_jit.fetch_add(",
+           "return false;", "mt::hook_step = 3;", "wt::DecodeStore(code, &access)",
+           "mt::hook_step = 4;"},
+          "fix 278d: host code is never decoded; the decoder reads the bounded copy");
+  Expect(Body(vk, "bool VulkanCommandProcessor::MemexportPassHook(")
+                 .find("reinterpret_cast<const uint8_t*>(ex->pc())") == std::string::npos,
+         "(h) fix 278d: the pass hook never reads code at the PC directly");
+  InOrder(Body(vk, "void VulkanCommandProcessor::MemexportTouchHook("),
+          {"mt::hook_step = 5;", "if (!gpu && xe::global_critical_region::mutex().depth_held() > 1) {",
+           "gate.nested_lock.fetch_add(", "gate.latch.store(true", "} else {", "result = wt::Touch(",
+           "mt::hook_step = 6;", "const bool jit = fault && WtJitCode(pc, code);",
+           "wt::Pcs().Find(pc, jit ? code : nullptr)", "mt::hook_step = 7;",
+           "mt::GlobalRing().Push(e);", "mt::hook_step = 0;"},
+          "fix 278d: no wait under a nested global lock; place bytes only from JIT code");
+  const std::string mutexh = ReadText(".deps/xenia-canary/src/xenia/base/mutex.h");
+  Expect(mutexh.find("uint32_t depth_held() const { return holds_.depth; }") != std::string::npos,
+         "(h) fix 278d: the global lock's depth (fix 128's count)");
+  const std::string crash = ReadText("platform/ps5/crash_report.cpp");
+  InOrder(crash,
+          {"if (const uint8_t step = xbox360ps5::memexport_touch::hook_step) {",
+           "CRASH inside the memexport wait-on-touch fault path (fix 278), step", "Decimal(step);"},
+          "fix 278d: fix 61's report names the fault path's step");
+  InOrder(mmio,
+          {"xbox360ps5::memexport_touch::hook_step = 1;",
+           "if (pass(ex, fault_guest_virtual_address, is_write)) {",
+           "xbox360ps5::memexport_touch::hook_step = 0;", "return true;",
+           "xbox360ps5::memexport_touch::hook_step = 0;"},
+          "fix 278d: the step marker around the pass hook");
   InOrder(Body(mem, "static void MemexportTouchNotify("),
           {"if (!owners.any_probe || xbox360ps5::memexport_touch::emulating_store) {"},
           "fix 278c: the emulated store's own callbacks do not reach the hook");
