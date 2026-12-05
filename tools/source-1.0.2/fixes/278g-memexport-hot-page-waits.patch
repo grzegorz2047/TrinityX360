@@ -1,0 +1,188 @@
+diff --git a/include/xbox360ps5/memexport_wait_touch.hpp b/include/xbox360ps5/memexport_wait_touch.hpp
+--- a/include/xbox360ps5/memexport_wait_touch.hpp
++++ b/include/xbox360ps5/memexport_wait_touch.hpp
+@@ -60,6 +60,9 @@ namespace mb = xbox360ps5::memexport_batch;
+ //                        waits (1-100000, default 64; 16 times it, at least 1024, then waits)
+ //   page-limit N         fix 278e: the same for N accesses to one 16 KiB host page in one
+ //                        deferral (a guest loop over a watched page; 1-100000, default 32)
++//   hot wait|pass        fix 278g: once a page is over `page-limit`, its next access waits at
++//                        once (`wait`, the default: one wait, then the page is free, as 278b)
++//                        or goes on passing until the early close (`pass`, as 278e/278f)
+ //   write-pass on|off|all  fix 278c: writes outside the pending bytes, into a 4 KiB unit with
+ //                        no pending bytes, go through without a wait (default off); fix 278f:
+ //                        `all` also into units that hold pending bytes (fix 235 notes the CPU
+@@ -76,6 +79,7 @@ struct Settings {
+   bool pass = true;
+   uint32_t pass_limit = 64;
+   uint32_t page_limit = 32;
++  bool hot_wait = true;  // fix 278g
+   bool write_pass = false;
+   bool write_all = false;  // fix 278f
+   uint32_t places = 8;
+@@ -83,6 +87,7 @@ struct Settings {
+   bool operator==(const Settings& o) const {
+     return on == o.on && exports == o.exports && lazy == o.lazy && timeout_ms == o.timeout_ms &&
+            pass == o.pass && pass_limit == o.pass_limit && page_limit == o.page_limit &&
++           hot_wait == o.hot_wait &&
+            write_pass == o.write_pass && write_all == o.write_all &&
+            places == o.places && not_understood == o.not_understood;
+   }
+@@ -139,6 +144,9 @@ inline Settings Parse(const char* text, size_t length) {
+       ++i;
+     } else if (w == "page-limit" && has_next && ParseNumber(next, 1, 100000, s.page_limit)) {
+       ++i;
++    } else if (w == "hot" && (next == "wait" || next == "pass")) {
++      s.hot_wait = next == "wait";
++      ++i;
+     } else if (w == "write-pass" && (next == "on" || next == "off" || next == "all")) {
+       s.write_pass = next != "off";
+       s.write_all = next == "all";
+@@ -217,6 +225,9 @@ struct Gate {
+   // 235's pre-flight closes after CPU writes (the GPU thread's wait, where it moved to).
+   std::atomic<bool> write_all{false};
+   std::atomic<uint64_t> passed_stores_b{0}, hazard_closes{0};
++  // Fix 278g: `hot wait`, and the accesses to a hot page that waited at once.
++  std::atomic<bool> hot_wait{true};
++  std::atomic<uint64_t> not_passed_hot{0};
+   std::atomic<uint32_t> unit_log2{12};      // the shared memory's unit
+   // Fix 278d: faults in host (non-JIT) code, never decoded; waits refused because the faulting
+   // thread already held the global lock (it could not let the GPU thread close).
+@@ -568,6 +579,7 @@ enum class Pass : uint8_t {
+   kBudget,        // `pass off`, or `pass-limit` accesses already let through in this deferral
+   kWriteOff,      // fix 278c: a store with `write-pass off` (278b: every store)
+   kUnitPending,   // fix 278c: a store into a 4 KiB unit that also holds pending bytes (case b)
++  kHot,           // fix 278g: its page is over `page-limit` in this deferral (`hot wait`)
+ };
+ inline const char* PassName(Pass p) {
+   switch (p) {
+@@ -579,6 +591,7 @@ inline const char* PassName(Pass p) {
+     case Pass::kBudget: return "over the limit";
+     case Pass::kWriteOff: return "write-pass off";
+     case Pass::kUnitPending: return "unit with pending bytes";
++    case Pass::kHot: return "hot page, waits";
+   }
+   return "?";
+ }
+@@ -637,6 +650,11 @@ inline uint32_t NotePage(Gate& g, uint32_t physical) {
+ }
+ // After an access let through: 0 nothing to do, 1 the deferral's budget is spent, 2 the page's
+ // is. The caller asks the GPU thread to close early once per deferral.
++// Fix 278g: with `hot wait`, an access whose page has gone over `page-limit` in this deferral
++// (its count after this access) is not let through: it waits once, the close frees the page.
++inline bool HotRefuse(bool hot_wait, uint32_t page_after, uint32_t page_limit) {
++  return hot_wait && page_limit && page_after > page_limit;
++}
+ inline uint32_t BudgetOver(uint32_t passes_after, uint32_t page_after, uint32_t limit,
+                            uint32_t page_limit) {
+   if (page_limit && page_after > page_limit) return 2;
+@@ -711,7 +729,7 @@ struct PcSlot {
+   uint32_t passed_loads = 0, passed_stores = 0;
+   uint32_t waited_inside = 0, waited_outside = 0;
+   uint32_t waited_write_a = 0, waited_write_b = 0;  // waited stores by unit (no pending / pending)
+-  std::array<uint32_t, 8> refused{};                // by Pass (kPassed and kNotDeferred unused)
++  std::array<uint32_t, 9> refused{};                // by Pass (kPassed and kNotDeferred unused)
+   uint8_t bytes[12] = {};
+   uint32_t Total() const {
+     uint32_t t = passed_loads + passed_stores + waited_inside + waited_outside;
+@@ -765,6 +783,7 @@ inline std::vector<std::string> PassLines(Gate& g, PcTable& t, double window_s,
+   const uint64_t early_p = g.early_by_page.exchange(0, std::memory_order_relaxed);
+   const uint64_t stores_b = g.passed_stores_b.exchange(0, std::memory_order_relaxed);
+   const uint64_t hazards = g.hazard_closes.exchange(0, std::memory_order_relaxed);
++  const uint64_t hot = g.not_passed_hot.exchange(0, std::memory_order_relaxed);
+   std::array<PcSlot, PcTable::kSlots> slots = t.slots;
+   const uint32_t used = t.used;
+   const uint64_t others = t.others;
+@@ -782,8 +801,8 @@ inline std::vector<std::string> PassLines(Gate& g, PcTable& t, double window_s,
+       "into a unit without pending bytes %llu, into a unit with pending bytes %llu; faults in "
+       "host code (not decoded) %llu; waits refused under a nested global lock %llu; early "
+       "closes asked by the budget: per deferral %llu, per page %llu; writes let through into "
+-      "units with pending bytes %llu, fix 235's pre-flight closes after CPU writes %llu; %s; %u "
+-      "places, %llu more not kept",
++      "units with pending bytes %llu, fix 235's pre-flight closes after CPU writes %llu; hot "
++      "pages that waited at once %llu; %s; %u places, %llu more not kept",
+       window_s, static_cast<unsigned long long>(passed - stores),
+       static_cast<unsigned long long>(stores), static_cast<unsigned long long>(inside),
+       static_cast<unsigned long long>(undecodable), static_cast<unsigned long long>(other),
+@@ -792,7 +811,8 @@ inline std::vector<std::string> PassLines(Gate& g, PcTable& t, double window_s,
+       static_cast<unsigned long long>(waited_b), static_cast<unsigned long long>(not_jit),
+       static_cast<unsigned long long>(nested), static_cast<unsigned long long>(early_d),
+       static_cast<unsigned long long>(early_p), static_cast<unsigned long long>(stores_b),
+-      static_cast<unsigned long long>(hazards), host_faults.c_str(), used,
++      static_cast<unsigned long long>(hazards), static_cast<unsigned long long>(hot),
++      host_faults.c_str(), used,
+       static_cast<unsigned long long>(others));
+   out.emplace_back(buf);
+   for (uint32_t i = 0; i < used && i < places; ++i) {
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -9127,7 +9127,7 @@ bool VulkanCommandProcessor::MemexportPassHook(xe::Exception* ex, uint32_t guest
+   }
+   const uint32_t passes = gate.deferral_passes.load(std::memory_order_relaxed);
+   const uint32_t limit = gate.pass_limit.load(std::memory_order_relaxed);
+-  const wt::Pass pass =
++  wt::Pass pass =
+       is_write
+           ? wt::PassWrite(true, gate.write_pass.load(std::memory_order_relaxed), decoded, crosses,
+                           probe_only, physical, access.size,
+@@ -9135,6 +9135,16 @@ bool VulkanCommandProcessor::MemexportPassHook(xe::Exception* ex, uint32_t guest
+                           passes, limit, gate.write_all.load(std::memory_order_relaxed))
+           : wt::PassRead(true, false, decoded, crosses, probe_only, physical, access.size,
+                          wt::PendingSnapshot(), passes, limit);
++  // Fix 278g: count the access against its page; a page gone hot waits at once (`hot wait`):
++  // one wait, the close frees the page, the guest's loop then runs without faults.
++  uint32_t page_after = 0;
++  if (pass == wt::Pass::kPassed) {
++    page_after = wt::NotePage(gate, physical);
++    if (wt::HotRefuse(gate.hot_wait.load(std::memory_order_relaxed), page_after,
++                      gate.page_limit.load(std::memory_order_relaxed))) {
++      pass = wt::Pass::kHot;
++    }
++  }
+   wt::PcSlot* const slot = wt::Pcs().Find(ex->pc(), code);
+   WtTrail("P", ex->pc(), guest_virtual, is_write, wt::PassName(pass));  // fix 278d
+   if (pass != wt::Pass::kPassed) {
+@@ -9154,6 +9164,9 @@ bool VulkanCommandProcessor::MemexportPassHook(xe::Exception* ex, uint32_t guest
+       case wt::Pass::kUnitPending:
+         gate.not_passed_unit_pending.fetch_add(1, std::memory_order_relaxed);
+         break;
++      case wt::Pass::kHot:
++        gate.not_passed_hot.fetch_add(1, std::memory_order_relaxed);  // fix 278g
++        break;
+       default:
+         gate.not_passed_other.fetch_add(1, std::memory_order_relaxed);
+         break;
+@@ -9195,7 +9208,6 @@ bool VulkanCommandProcessor::MemexportPassHook(xe::Exception* ex, uint32_t guest
+   // Fix 278e: past the deferral's or the page's budget, the GPU thread is asked to close early
+   // (once a deferral); this access and the next ones still pass, nobody waits.
+   const uint32_t passes_after = gate.deferral_passes.fetch_add(1, std::memory_order_relaxed) + 1;
+-  const uint32_t page_after = wt::NotePage(gate, physical);
+   const uint32_t over = wt::BudgetOver(passes_after, page_after, limit,
+                                        gate.page_limit.load(std::memory_order_relaxed));
+   if (over && !gate.early_requested.exchange(true, std::memory_order_relaxed)) {
+@@ -9330,14 +9342,15 @@ void VulkanCommandProcessor::MemexportWaitTouchRefresh() {
+     XELOGW(
+         "Memexport wait on touch (fix 278): {}; export cap {} while deferring; lazy close {}; a "
+         "waiting thread gives up after {} ms; reads outside the pending bytes (fix 278b) {}, an "
+-        "early close asked after {} a deferral or {} on one page (fix 278e); writes outside them "
++        "early close asked after {} a deferral or {} on one page (fix 278e), a hot page {} (fix "
++        "278g); writes outside them "
+         "into units without pending bytes (fix 278c) {}; {} places listed; {} words not "
+         "understood; from {}",
+         wt_settings_.on ? "on (the guest's sync points do not wait; the first touch does)"
+                         : "off (fix 235 closes as before)",
+         wt_settings_.exports, wt_settings_.lazy ? "on" : "off", wt_settings_.timeout_ms,
+         wt_settings_.pass ? "let through" : "wait", wt_settings_.pass_limit,
+-        wt_settings_.page_limit,
++        wt_settings_.page_limit, wt_settings_.hot_wait ? "waits at once" : "goes on passing",
+         wt_settings_.write_all    ? "let through, also into units with pending bytes (fix 278f)"
+         : wt_settings_.write_pass ? "let through"
+                                   : "wait",
+@@ -9372,6 +9385,7 @@ void VulkanCommandProcessor::MemexportWaitTouchRefresh() {
+   gate.write_pass.store(wt_settings_.write_pass, std::memory_order_relaxed);  // fix 278c
+   gate.write_all.store(wt_settings_.write_all, std::memory_order_relaxed);    // fix 278f
+   gate.page_limit.store(wt_settings_.page_limit, std::memory_order_relaxed);  // fix 278e
++  gate.hot_wait.store(wt_settings_.hot_wait, std::memory_order_relaxed);      // fix 278g
+   {
+     // Fix 278e: the first host-code fault the JIT-only guard refused, logged at once.
+     wt::HostFault first;

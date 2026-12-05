@@ -38,6 +38,7 @@
 //      before the store keeps the CPU's bytes and lands the exports, 2000 cases; the tree: the
 //      same invalidation before the store, the hazard close in the draw prologue, 235's dirty
 //      path from the invalidation callback;
+//  (o) fix 278g: `hot wait|pass`; a page over page-limit waits at once (the model runs both);
 //  (h) the assembled tree: the dispatch by owner bits, the coverage test in the four views, the
 //      sync point deferring after the serve and before the close, the deferral order (start,
 //      arm, check), the close releasing waiters only after the merge (and on a failed wait),
@@ -253,11 +254,13 @@ struct Model {
   int page_of[2] = {0, 0};
   bool inside_of[2] = {true, true};
   uint32_t limit = 512;
-  uint64_t passed = 0, budget = 0, outside_reads = 0;
+  uint64_t passed = 0, budget = 0, outside_reads = 0, hot = 0;
+  bool hot_wait = false;  // fix 278g: half the runs
   wt::Snapshot snapshot;
 
   explicit Model(uint32_t seed, Flaw f) : flaw(f), rng(seed) {
     limit = R(3) ? 64 : 0;  // fix 278e: 0 is `pass off`, which waits (the budget only asks)
+    hot_wait = R(2) != 0;
   }
   static uint32_t Address(int page, bool inside) {
     return uint32_t(page) * 0x4000u + (inside ? 0x2000u : 0x100u);
@@ -377,9 +380,14 @@ struct Model {
     const int p = page_of[t];
     if (watched[p]) {
       // Fix 278b: the fault handler offers the read first (the lock held, no wait).
-      const wt::Pass pass =
+      wt::Pass pass =
           wt::PassRead(gate.deferred, false, true, false, true, Address(p, inside_of[t]), 4,
                        snapshot, gate.deferral_passes, limit);
+      if (pass == wt::Pass::kPassed &&
+          wt::HotRefuse(hot_wait, wt::NotePage(gate, Address(p, inside_of[t])), 3)) {
+        pass = wt::Pass::kHot;  // fix 278g: the page went hot: wait (below) at once
+        ++hot;
+      }
       if (pass == wt::Pass::kPassed) {
         ++passed;
         ++gate.deferral_passes;
@@ -419,7 +427,8 @@ struct Model {
 };
 
 void CheckModel() {
-  uint64_t stale = 0, reads = 0, waits = 0, rounds = 0, deferrals = 0, passed = 0, budget = 0;
+  uint64_t stale = 0, reads = 0, waits = 0, rounds = 0, deferrals = 0, passed = 0, budget = 0,
+           hot = 0;
   for (uint32_t seed = 1; seed <= 3000; ++seed) {
     Model m(seed, Flaw::kNone);
     m.Run(400);
@@ -430,7 +439,10 @@ void CheckModel() {
     deferrals += m.deferrals;
     passed += m.passed;
     budget += m.budget;
+    hot += m.hot;
   }
+  Expect(hot > 1000, "(e) fix 278g: hot pages wait at once in the model too (" +
+                         std::to_string(hot) + "), still no stale read");
   Expect(passed > 10000 && budget > 100,
          "(e) fix 278b lets reads of the other data through, and the limit makes some wait "
          "(passed " + std::to_string(passed) + ", over the limit " + std::to_string(budget) + ")");
@@ -779,8 +791,8 @@ void CheckPass() {
                "into a unit without pending bytes 0, into a unit with pending bytes 1; faults in "
                "host code (not decoded) 0; waits refused under a nested global lock 0; early "
                "closes asked by the budget: per deferral 0, per page 0; writes let through into "
-               "units with pending bytes 0, fix 235's pre-flight closes after CPU writes 0; host "
-               "code faults 0; 32 places, 2 more not kept",
+               "units with pending bytes 0, fix 235's pre-flight closes after CPU writes 0; hot "
+               "pages that waited at once 0; host code faults 0; 32 places, 2 more not kept",
            "(i) the third line: " + lines[0]);
     Expect(lines[1] ==
                "Memexport wait on touch (fix 278c), place 1: pc3: let through reads 0, writes 0; "
@@ -980,6 +992,26 @@ void CheckStores() {
 }
 
 // ---- (n) fix 278f: `write-pass all` ------------------------------------------------------------
+void CheckHot() {
+  Expect(P("on").hot_wait && !P("on hot pass").hot_wait && P("on hot wait").hot_wait &&
+             P("on hot maybe").not_understood == 2,
+         "(o) hot wait by default (fix 278g), hot pass restores 278e/278f");
+  Expect(wt::HotRefuse(true, 33, 32) && !wt::HotRefuse(true, 32, 32) &&
+             !wt::HotRefuse(false, 1000, 32) && !wt::HotRefuse(true, 0, 32) &&
+             !wt::HotRefuse(true, 100, 0),
+         "(o) the 33rd access to a page waits at once; never with hot pass; 0 = untracked");
+  Expect(std::string(wt::PassName(wt::Pass::kHot)) == "hot page, waits" &&
+             size_t(wt::Pass::kHot) < wt::PcSlot().refused.size(),
+         "(o) the new refusal is named and fits the place table");
+  wt::Gate g;
+  wt::BeginDeferral(g);
+  uint32_t waited = 0;
+  for (int i = 0; i < 40; ++i) {
+    if (wt::HotRefuse(true, wt::NotePage(g, 0x03A44100), 32)) ++waited;
+  }
+  Expect(waited == 8, "(o) a loop of 40 reads on one page: 32 pass, then each waits");
+}
+
 void CheckWriteAll() {
   Expect(P("on write-pass all").write_pass && P("on write-pass all").write_all &&
              P("on write-pass on").write_pass && !P("on write-pass on").write_all &&
@@ -1343,6 +1375,15 @@ void CheckTree() {
   Expect(vk.find("\"D\",") != std::string::npos && vk.find("\"C\",") != std::string::npos &&
              vk.find("\"c\",") != std::string::npos,
          "(h) fix 278d: deferral, close and closed lines from the GPU thread");
+  // Fix 278g.
+  InOrder(Body(vk, "bool VulkanCommandProcessor::MemexportPassHook("),
+          {"wt::Pass pass =", "if (pass == wt::Pass::kPassed) {", "page_after = wt::NotePage(gate, physical);",
+           "wt::HotRefuse(gate.hot_wait.load(", "pass = wt::Pass::kHot;", "if (pass != wt::Pass::kPassed) {",
+           "case wt::Pass::kHot:", "return false;", "wt::BudgetOver(passes_after, page_after, limit,"},
+          "fix 278g: the page counted once, before the decision; a hot page takes the wait path");
+  Expect(Body(vk, "bool VulkanCommandProcessor::MemexportPassHook(").find("const uint32_t page_after") ==
+             std::string::npos,
+         "(h) fix 278g: the page is not counted twice");
   // Fix 278f.
   InOrder(Body(vk, "bool VulkanCommandProcessor::MemexportPassHook("),
           {"passes, limit, gate.write_all.load(std::memory_order_relaxed))", "if (is_write) {",
@@ -1378,7 +1419,7 @@ void CheckTree() {
   // Fix 278e.
   InOrder(Body(vk, "bool VulkanCommandProcessor::MemexportPassHook("),
           {"wt::HostFaultTable().Note(ex->pc(), guest_virtual, is_write,", "return false;",
-           "gate.passed.fetch_add(1", "gate.deferral_passes.fetch_add(1", "wt::NotePage(gate, physical);",
+           "gate.passed.fetch_add(1", "gate.deferral_passes.fetch_add(1",
            "wt::BudgetOver(passes_after, page_after, limit,",
            "if (over && !gate.early_requested.exchange(true", "gate.request.store(true",
            "return true;"},
@@ -1437,6 +1478,7 @@ int main() {
   CheckTrail();
   CheckBudgets();
   CheckWriteAll();
+  CheckHot();
   CheckTree();
   if (failures) {
     std::printf("check-memexport-wait-touch: %d failures\n", failures);
