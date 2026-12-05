@@ -30,6 +30,9 @@
 //      further than its function; no wait under a nested global lock; the crash report's step;
 //  (l) fix 278d's trail: the line format, a long line cut, zero, the 64 MiB stop, the depth
 //      scope; the tree's trail points;
+//  (m) fix 278e: page counts per deferral (16 pages), the budgets (page first), the hard cap,
+//      the host-fault table and its text; the tree: the early close request, the stat fix,
+//      the trail compiled out, DescribeCodeAddress;
 //  (h) the assembled tree: the dispatch by owner bits, the coverage test in the four views, the
 //      sync point deferring after the serve and before the close, the deferral order (start,
 //      arm, check), the close releasing waiters only after the merge (and on a failed wait),
@@ -249,7 +252,7 @@ struct Model {
   wt::Snapshot snapshot;
 
   explicit Model(uint32_t seed, Flaw f) : flaw(f), rng(seed) {
-    limit = R(2) ? 512 : 1 + R(3);  // also the limit at work
+    limit = R(3) ? 64 : 0;  // fix 278e: 0 is `pass off`, which waits (the budget only asks)
   }
   static uint32_t Address(int page, bool inside) {
     return uint32_t(page) * 0x4000u + (inside ? 0x2000u : 0x100u);
@@ -611,7 +614,12 @@ wt::Load D(std::vector<uint8_t> bytes, bool* ok) {
 
 void CheckPass() {
   const wt::Settings d = P("on");
-  Expect(d.pass && d.pass_limit == 512, "(i) reads let through by default, 512 a deferral");
+  Expect(d.pass && d.pass_limit == 64 && d.page_limit == 32,
+         "(i) reads let through by default; fix 278e: an early close after 64 a deferral or 32 "
+         "on one page");
+  Expect(P("page-limit 5").page_limit == 5 && P("page-limit 0").page_limit == 1 &&
+             P("page-limit 999999").page_limit == 100000,
+         "(i) fix 278e: page-limit and its clamps");
   const wt::Settings s = P("on pass off pass-limit 7");
   Expect(!s.pass && s.pass_limit == 7 && s.not_understood == 0, "(i) pass off, pass-limit");
   Expect(P("pass-limit 0").pass_limit == 1 && P("pass-limit 999999").pass_limit == 100000 &&
@@ -720,11 +728,17 @@ void CheckPass() {
              wt::PassRead(true, false, true, false, false, header, 4, snap, 0, 512) ==
                  wt::Pass::kOther &&
              wt::PassRead(true, false, true, false, true, header, 4, snap, 512, 512) ==
+                 wt::Pass::kPassed &&
+             wt::PassRead(true, false, true, false, true, header, 4, snap, 8191, 512) ==
+                 wt::Pass::kPassed &&
+             wt::PassRead(true, false, true, false, true, header, 4, snap, 8192, 512) ==
+                 wt::Pass::kBudget &&
+             wt::PassRead(true, false, true, false, true, header, 4, snap, 1024, 8) ==
                  wt::Pass::kBudget &&
              wt::PassRead(true, false, true, false, true, header, 4, snap, 0, 0) ==
                  wt::Pass::kBudget,
-         "(i) no deferral, a write, not decoded, a crossing, a shared page, over the limit, "
-         "pass off: not let through");
+         "(i) no deferral, a write, not decoded, a crossing, a shared page, past the hard cap "
+         "(fix 278e: 16 times the limit, at least 1024), pass off: not let through");
   wt::Snapshot many;
   std::vector<mb::Range> lots(wt::Snapshot::kMax + 1, mb::Range{0x100, 4});
   many.Publish(lots);
@@ -748,17 +762,19 @@ void CheckPass() {
   g.not_passed_inside = 1;
   g.waits_write_b = 1;
   const std::vector<std::string> lines =
-      wt::PassLines(g, t, 30.0, 3, [](uint64_t pc) { return "pc" + std::to_string(pc); });
+      wt::PassLines(g, t, 30.0, 3, [](uint64_t pc) { return "pc" + std::to_string(pc); },
+                    "host code faults 0");
   Expect(lines.size() == 4, "(i) the third line and three places");
   if (lines.size() == 4) {
     Expect(lines[0] ==
-               "Memexport wait on touch (fix 278c), last 30 s: let through without a wait: reads "
+               "Memexport wait on touch (fix 278e), last 30 s: let through without a wait: reads "
                "4, writes 1; not let through: inside the pending bytes 1, not an access it "
                "decodes 0, a page crossing or a shared page 0, over the limit 0, a write with "
                "write-pass off 0, a write into a unit with pending bytes 0; writes that waited: "
                "into a unit without pending bytes 0, into a unit with pending bytes 1; faults in "
-               "host code (not decoded) 0; waits refused under a nested global lock 0; 32 places, "
-               "2 more not kept",
+               "host code (not decoded) 0; waits refused under a nested global lock 0; early "
+               "closes asked by the budget: per deferral 0, per page 0; host code faults 0; 32 "
+               "places, 2 more not kept",
            "(i) the third line: " + lines[0]);
     Expect(lines[1] ==
                "Memexport wait on touch (fix 278c), place 1: pc3: let through reads 0, writes 0; "
@@ -884,6 +900,8 @@ void CheckStores() {
              wt::PassWrite(true, false, true, false, true, 0x03AD2000, 4, 12, snap, 0, 512) ==
                  wt::Pass::kWriteOff &&
              wt::PassWrite(true, true, true, false, true, 0x03AD2000, 4, 12, snap, 512, 512) ==
+                 wt::Pass::kPassed &&
+             wt::PassWrite(true, true, true, false, true, 0x03AD2000, 4, 12, snap, 8192, 512) ==
                  wt::Pass::kBudget &&
              wt::PassWrite(false, true, true, false, true, 0x03AD2000, 4, 12, snap, 0, 512) ==
                  wt::Pass::kNotDeferred,
@@ -953,6 +971,47 @@ void CheckStores() {
     ++merges;
   }
   Expect(merges == 3000, "(j) 3000 merges fuzzed");
+}
+
+// ---- (m) fix 278e: the budgets ask for an early close; host faults --------------------------
+void CheckBudgets() {
+  wt::Gate g;
+  wt::BeginDeferral(g);
+  uint32_t last = 0;
+  for (int i = 0; i < 5; ++i) last = wt::NotePage(g, 0x03A44100 + i * 4);
+  Expect(last == 5, "(m) one host page counts every access");
+  Expect(wt::NotePage(g, 0x03A48000) == 1, "(m) the next host page has its own count");
+  for (uint32_t p = 0; p < 20; ++p) wt::NotePage(g, 0x10000000 + p * 0x4000);
+  Expect(wt::NotePage(g, 0x18000000) == 0, "(m) 16 pages tracked; the rest count as 0");
+  Expect(wt::NotePage(g, 0x03A44100) == 6, "(m) a tracked page keeps counting");
+  g.deferral_passes = 7;
+  g.early_requested = true;
+  wt::Closed(g);
+  wt::BeginDeferral(g);
+  Expect(g.deferral_passes == 0 && !g.early_requested && wt::NotePage(g, 0x03A44100) == 1,
+         "(m) a new deferral starts every count again");
+  Expect(wt::BudgetOver(10, 5, 64, 32) == 0 && wt::BudgetOver(65, 5, 64, 32) == 1 &&
+             wt::BudgetOver(10, 33, 64, 32) == 2 && wt::BudgetOver(65, 33, 64, 32) == 2 &&
+             wt::BudgetOver(64, 32, 64, 32) == 0,
+         "(m) over the deferral's budget, or the page's (the page wins)");
+  Expect(wt::HardCap(64) == 1024 && wt::HardCap(512) == 8192 && wt::HardCap(1) == 1024,
+         "(m) the hard cap: 16 times the limit, at least 1024");
+  wt::HostFaults h;
+  Expect(wt::HostFaultText(h, [](uint64_t) { return std::string("x"); }) == "host code faults 0",
+         "(m) no host faults");
+  h.Note(0x401234, 0xA3A44100, false, 0xAB);
+  h.Note(0x401234, 0xA3A44104, false, 0xAB);
+  h.Note(0x7000, 0xA3AD0400, true, 0xCD);
+  for (uint64_t pc = 1; pc <= 3; ++pc) h.Note(pc, 0, false, 0);
+  const std::string text = wt::HostFaultText(h, [](uint64_t pc) {
+    char b[32];
+    std::snprintf(b, sizeof(b), "eboot+0x%llx", static_cast<unsigned long long>(pc - 0x400000));
+    return std::string(b);
+  });
+  Expect(text.rfind("host code faults 6: eboot+0x1234 aA3A44104 r tAB x2; ", 0) == 0 &&
+             text.find("aA3AD0400 w tCD x1") != std::string::npos &&
+             text.find("; 1 more") != std::string::npos,
+         "(m) host faults: place, last address, r/w, thread, count; 4 kept: " + text);
 }
 
 // ---- (l) fix 278d: the trail -----------------------------------------------------------------
@@ -1193,6 +1252,32 @@ void CheckTree() {
   Expect(vk.find("\"D\",") != std::string::npos && vk.find("\"C\",") != std::string::npos &&
              vk.find("\"c\",") != std::string::npos,
          "(h) fix 278d: deferral, close and closed lines from the GPU thread");
+  // Fix 278e.
+  InOrder(Body(vk, "bool VulkanCommandProcessor::MemexportPassHook("),
+          {"wt::HostFaultTable().Note(ex->pc(), guest_virtual, is_write,", "return false;",
+           "gate.passed.fetch_add(1", "gate.deferral_passes.fetch_add(1", "wt::NotePage(gate, physical);",
+           "wt::BudgetOver(passes_after, page_after, limit,",
+           "if (over && !gate.early_requested.exchange(true", "gate.request.store(true",
+           "return true;"},
+          "fix 278e: host faults noted; past a budget the GPU thread is asked to close, the "
+          "access still passes");
+  Expect(vk.find("mb_stats_.wait_ns - wt_wait_before") == std::string::npos &&
+             vk.find("wt_last_wait_ns_ = mb_waited;") != std::string::npos &&
+             vk.find("wt_window_.close_wait_ns += wt_last_wait_ns_;") != std::string::npos,
+         "(h) fix 278e: the close's own wait, not a difference of fix 235's resettable stats");
+  InOrder(Body(vk, "void VulkanCommandProcessor::MemexportWaitTouchRefresh() {"),
+          {"gate.page_limit.store(wt_settings_.page_limit", "the first fault in host code",
+           "#if defined(XBOX360PS5_MEMEXPORT_TRAIL)", "if (on && !mt::trail::On()) {",
+           "#endif  // XBOX360PS5_MEMEXPORT_TRAIL", "host = wt::HostFaultTable();",
+           "wt::PassLines(gate, pcs, window, wt_settings_.places, map_pc, host_text)"},
+          "fix 278e: the trail only in test images; the page budget; host faults logged");
+  Expect(ReadText("include/xbox360ps5/memexport_touch_probe.hpp")
+                 .find("\n#define XBOX360PS5_MEMEXPORT_TRAIL") == std::string::npos,
+         "(h) fix 278e: the trail is compiled out by default");
+  InOrder(ReadText("platform/ps5/crash_report.cpp"),
+          {"bool DescribeCodeAddress(uint64_t address, char* out, size_t capacity) {",
+           "if (InCode(address)) {", "eboot+0x%llx", "sceKernelVirtualQuery("},
+          "fix 278e: host code places by the eboot or the module");
   InOrder(Body(mem, "static void MemexportTouchNotify("),
           {"if (!owners.any_probe || xbox360ps5::memexport_touch::emulating_store) {"},
           "fix 278c: the emulated store's own callbacks do not reach the hook");
@@ -1208,7 +1293,7 @@ void CheckTree() {
   InOrder(Body(vk, "void VulkanCommandProcessor::MemexportWaitTouchRefresh() {"),
           {"gate.pass_limit.store(wt_settings_.pass ? wt_settings_.pass_limit : 0,",
            "mt::pass_hook.store(&VulkanCommandProcessor::MemexportPassHook",
-           "mt::pass_hook.store(nullptr", "wt::PassLines(gate, pcs, window, wt_settings_.places, map_pc)"},
+           "mt::pass_hook.store(nullptr", "wt::PassLines(gate, pcs, window, wt_settings_.places, map_pc, host_text)"},
           "fix 278b: the hook only while 278 is on, and its line");
 }
 #endif
@@ -1227,6 +1312,7 @@ int main() {
   CheckPass();
   CheckStores();
   CheckTrail();
+  CheckBudgets();
   CheckTree();
   if (failures) {
     std::printf("check-memexport-wait-touch: %d failures\n", failures);

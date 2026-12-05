@@ -1,0 +1,443 @@
+diff --git a/include/xbox360ps5/memexport_wait_touch.hpp b/include/xbox360ps5/memexport_wait_touch.hpp
+--- a/include/xbox360ps5/memexport_wait_touch.hpp
++++ b/include/xbox360ps5/memexport_wait_touch.hpp
+@@ -55,8 +55,11 @@ namespace mb = xbox360ps5::memexport_batch;
+ //                        default 1000)
+ //   pass on|off          fix 278b: reads outside the pending bytes go through without a wait
+ //                        (default on)
+-//   pass-limit N         at most N such reads (and writes) per deferral, then the next one
+-//                        waits (1-100000, default 512)
++//   pass-limit N         fix 278e: after N accesses let through in one deferral, the GPU thread
++//                        is asked to close it early; accesses go on passing meanwhile, nobody
++//                        waits (1-100000, default 64; 16 times it, at least 1024, then waits)
++//   page-limit N         fix 278e: the same for N accesses to one 16 KiB host page in one
++//                        deferral (a guest loop over a watched page; 1-100000, default 32)
+ //   write-pass on|off    fix 278c: writes outside the pending bytes, into a 4 KiB unit with no
+ //                        pending bytes, go through without a wait (default off)
+ //   places N             fix 278c: lines for the N most frequent faulting places (0-16,
+@@ -68,13 +71,15 @@ struct Settings {
+   bool lazy = true;
+   uint32_t timeout_ms = 1000;
+   bool pass = true;
+-  uint32_t pass_limit = 512;
++  uint32_t pass_limit = 64;
++  uint32_t page_limit = 32;
+   bool write_pass = false;
+   uint32_t places = 8;
+   uint32_t not_understood = 0;
+   bool operator==(const Settings& o) const {
+     return on == o.on && exports == o.exports && lazy == o.lazy && timeout_ms == o.timeout_ms &&
+-           pass == o.pass && pass_limit == o.pass_limit && write_pass == o.write_pass &&
++           pass == o.pass && pass_limit == o.pass_limit && page_limit == o.page_limit &&
++           write_pass == o.write_pass &&
+            places == o.places && not_understood == o.not_understood;
+   }
+   bool operator!=(const Settings& o) const { return !(*this == o); }
+@@ -128,6 +133,8 @@ inline Settings Parse(const char* text, size_t length) {
+       ++i;
+     } else if (w == "pass-limit" && has_next && ParseNumber(next, 1, 100000, s.pass_limit)) {
+       ++i;
++    } else if (w == "page-limit" && has_next && ParseNumber(next, 1, 100000, s.page_limit)) {
++      ++i;
+     } else if (w == "write-pass" && (next == "on" || next == "off")) {
+       s.write_pass = next == "on";
+       ++i;
+@@ -207,6 +214,16 @@ struct Gate {
+   std::atomic<uint64_t> not_jit{0}, nested_lock{0};
+   std::atomic<uint32_t> deferral_passes{0};  // reads let through in this deferral
+   std::atomic<uint32_t> pass_limit{0};       // `pass-limit` while `pass on`, else 0
++  // Fix 278e: accesses let through per 16 KiB host page in this deferral (16 pages tracked),
++  // `page-limit`, and the early closes the budgets asked for.
++  struct PageCount {
++    std::atomic<uint32_t> page{UINT32_MAX};
++    std::atomic<uint32_t> count{0};
++  };
++  std::array<PageCount, 16> pages{};
++  std::atomic<uint32_t> page_limit{32};
++  std::atomic<bool> early_requested{false};  // the budget asked for this deferral's close
++  std::atomic<uint64_t> early_by_deferral{0}, early_by_page{0};
+ };
+ inline Gate& Global() {
+   static Gate gate;
+@@ -223,6 +240,11 @@ inline void BeginDeferral(Gate& g) {
+     g.defer_gen.store(g.defer_gen.load(std::memory_order_relaxed) + 1,
+                       std::memory_order_relaxed);
+     g.deferral_passes.store(0, std::memory_order_relaxed);
++    g.early_requested.store(false, std::memory_order_relaxed);
++    for (Gate::PageCount& p : g.pages) {
++      p.count.store(0, std::memory_order_relaxed);
++      p.page.store(UINT32_MAX, std::memory_order_relaxed);
++    }
+     g.deferred.store(true, std::memory_order_seq_cst);
+   }
+ }
+@@ -553,11 +575,14 @@ inline const char* PassName(Pass p) {
+ }
+ // The fault handler's decision, under the global lock. `physical` and `size` are the decoded
+ // access; `probe_only` says its page is read-watched by the probes alone (no fix 91 watch).
++// Fix 278e: the budget only asks for an early close (BudgetOver); accesses wait only past this
++// hard cap, if the GPU thread has not closed by then. `limit` 0 means `pass off`.
++inline uint32_t HardCap(uint32_t limit) { return std::max<uint32_t>(limit * 16u, 1024u); }
+ inline Pass PassRead(bool deferred, bool is_write, bool decoded, bool crosses, bool probe_only,
+                      uint32_t physical, uint32_t size, const Snapshot& snapshot,
+                      uint32_t passes_so_far, uint32_t limit) {
+   if (!deferred) return Pass::kNotDeferred;
+-  if (passes_so_far >= limit) return Pass::kBudget;
++  if (limit == 0 || passes_so_far >= HardCap(limit)) return Pass::kBudget;
+   if (is_write) return Pass::kWriteOff;
+   if (!decoded) return Pass::kUndecodable;
+   if (crosses || !probe_only) return Pass::kOther;
+@@ -572,7 +597,7 @@ inline Pass PassWrite(bool deferred, bool write_pass, bool decoded, bool crosses
+                       const Snapshot& snapshot, uint32_t passes_so_far, uint32_t limit) {
+   if (!deferred) return Pass::kNotDeferred;
+   if (!write_pass) return Pass::kWriteOff;
+-  if (passes_so_far >= limit) return Pass::kBudget;
++  if (limit == 0 || passes_so_far >= HardCap(limit)) return Pass::kBudget;
+   if (!decoded) return Pass::kUndecodable;
+   if (crosses || !probe_only) return Pass::kOther;
+   if (Overlaps(snapshot, physical, size)) return Pass::kInside;
+@@ -582,6 +607,80 @@ inline Pass PassWrite(bool deferred, bool write_pass, bool decoded, bool crosses
+   if (Overlaps(snapshot, first, last - first + unit)) return Pass::kUnitPending;
+   return Pass::kPassed;
+ }
++// Fix 278e: count an access let through against its 16 KiB host page (under the global lock;
++// the GPU thread clears the table at each new deferral). The page's count after it, or 0 when
++// the 16 slots are taken by other pages.
++inline uint32_t NotePage(Gate& g, uint32_t physical) {
++  const uint32_t page = physical >> 14;
++  for (Gate::PageCount& p : g.pages) {
++    uint32_t have = p.page.load(std::memory_order_relaxed);
++    if (have == UINT32_MAX &&
++        p.page.compare_exchange_strong(have, page, std::memory_order_relaxed)) {
++      have = page;
++    }
++    if (have == page) return p.count.fetch_add(1, std::memory_order_relaxed) + 1;
++  }
++  return 0;
++}
++// After an access let through: 0 nothing to do, 1 the deferral's budget is spent, 2 the page's
++// is. The caller asks the GPU thread to close early once per deferral.
++inline uint32_t BudgetOver(uint32_t passes_after, uint32_t page_after, uint32_t limit,
++                           uint32_t page_limit) {
++  if (page_limit && page_after > page_limit) return 2;
++  if (limit && passes_after > limit) return 1;
++  return 0;
++}
++
++// Fix 278e: faults in host (non-JIT) code that 278d's guard refused: where (never read, only
++// noted), on what, by which thread. Four places under the global lock; the GPU thread's line.
++struct HostFault {
++  uint64_t pc = 0, thread = 0;
++  uint32_t address = 0, count = 0;
++  bool write = false;
++};
++struct HostFaults {
++  std::array<HostFault, 4> slots{};
++  uint32_t used = 0;
++  uint64_t others = 0, total = 0;
++  bool first_logged = false;
++  void Note(uint64_t pc, uint32_t address, bool write, uint64_t thread) {
++    ++total;
++    for (uint32_t i = 0; i < used; ++i) {
++      if (slots[i].pc == pc) {
++        ++slots[i].count;
++        slots[i].address = address;
++        return;
++      }
++    }
++    if (used == slots.size()) {
++      ++others;
++      return;
++    }
++    slots[used++] = {pc, thread, address, 1, write};
++  }
++};
++inline HostFaults& HostFaultTable() {
++  static HostFaults table;
++  return table;
++}
++// "host code faults: <place> a<address> r|w t<thread> xN; ...; k more" (`describe` names the
++// place: eboot+offset, or a module and offset).
++template <typename Describe>
++inline std::string HostFaultText(const HostFaults& t, Describe&& describe) {
++  if (!t.total) return "host code faults 0";
++  std::string out = "host code faults " + std::to_string(t.total) + ":";
++  for (uint32_t i = 0; i < t.used; ++i) {
++    const HostFault& f = t.slots[i];
++    char b[160];
++    std::snprintf(b, sizeof(b), "%s %s a%08X %s t%llX x%u", i ? ";" : "",
++                  describe(f.pc).c_str(), f.address, f.write ? "w" : "r",
++                  static_cast<unsigned long long>(f.thread), f.count);
++    out += b;
++  }
++  if (t.others) out += "; " + std::to_string(t.others) + " more";
++  return out;
++}
++
+ // Whether a 4 KiB unit (shared memory's) around [physical, +size) holds pending bytes: the
+ // classification of waited writes, case (b) if so, case (a) if not.
+ inline bool UnitHasPending(const Snapshot& snapshot, uint32_t physical, uint32_t size,
+@@ -636,7 +735,7 @@ inline PcTable& Pcs() {
+ // unit) and up to `places` lines, one per faulting place, most faults first.
+ template <typename MapPc>
+ inline std::vector<std::string> PassLines(Gate& g, PcTable& t, double window_s, uint32_t places,
+-                                          MapPc&& map_pc) {
++                                          MapPc&& map_pc, const std::string& host_faults) {
+   const uint64_t passed = g.passed.exchange(0, std::memory_order_relaxed);
+   const uint64_t stores = g.passed_stores.exchange(0, std::memory_order_relaxed);
+   const uint64_t inside = g.not_passed_inside.exchange(0, std::memory_order_relaxed);
+@@ -649,6 +748,8 @@ inline std::vector<std::string> PassLines(Gate& g, PcTable& t, double window_s,
+   const uint64_t waited_b = g.waits_write_b.exchange(0, std::memory_order_relaxed);
+   const uint64_t not_jit = g.not_jit.exchange(0, std::memory_order_relaxed);
+   const uint64_t nested = g.nested_lock.exchange(0, std::memory_order_relaxed);
++  const uint64_t early_d = g.early_by_deferral.exchange(0, std::memory_order_relaxed);
++  const uint64_t early_p = g.early_by_page.exchange(0, std::memory_order_relaxed);
+   std::array<PcSlot, PcTable::kSlots> slots = t.slots;
+   const uint32_t used = t.used;
+   const uint64_t others = t.others;
+@@ -659,20 +760,23 @@ inline std::vector<std::string> PassLines(Gate& g, PcTable& t, double window_s,
+   char buf[1100];
+   std::snprintf(
+       buf, sizeof(buf),
+-      "Memexport wait on touch (fix 278c), last %.0f s: let through without a wait: reads %llu, "
++      "Memexport wait on touch (fix 278e), last %.0f s: let through without a wait: reads %llu, "
+       "writes %llu; not let through: inside the pending bytes %llu, not an access it decodes "
+       "%llu, a page crossing or a shared page %llu, over the limit %llu, a write with "
+       "write-pass off %llu, a write into a unit with pending bytes %llu; writes that waited: "
+       "into a unit without pending bytes %llu, into a unit with pending bytes %llu; faults in "
+-      "host code (not decoded) %llu; waits refused under a nested global lock %llu; %u places, "
+-      "%llu more not kept",
++      "host code (not decoded) %llu; waits refused under a nested global lock %llu; early "
++      "closes asked by the budget: per deferral %llu, per page %llu; %s; %u places, %llu more "
++      "not kept",
+       window_s, static_cast<unsigned long long>(passed - stores),
+       static_cast<unsigned long long>(stores), static_cast<unsigned long long>(inside),
+       static_cast<unsigned long long>(undecodable), static_cast<unsigned long long>(other),
+       static_cast<unsigned long long>(budget), static_cast<unsigned long long>(write_off),
+       static_cast<unsigned long long>(unit_b), static_cast<unsigned long long>(waited_a),
+       static_cast<unsigned long long>(waited_b), static_cast<unsigned long long>(not_jit),
+-      static_cast<unsigned long long>(nested), used, static_cast<unsigned long long>(others));
++      static_cast<unsigned long long>(nested), static_cast<unsigned long long>(early_d),
++      static_cast<unsigned long long>(early_p), host_faults.c_str(), used,
++      static_cast<unsigned long long>(others));
+   out.emplace_back(buf);
+   for (uint32_t i = 0; i < used && i < places; ++i) {
+     const PcSlot& s = slots[i];
+diff --git a/include/xbox360ps5/memexport_touch_probe.hpp b/include/xbox360ps5/memexport_touch_probe.hpp
+--- a/include/xbox360ps5/memexport_touch_probe.hpp
++++ b/include/xbox360ps5/memexport_touch_probe.hpp
+@@ -55,6 +55,10 @@ struct DepthScope {
+ };
+ 
+ // ---- Fix 278d: the trail (test images only) -------------------------------------------------
++// Fix 278e: compiled out by default; a diagnostic image defines XBOX360PS5_MEMEXPORT_TRAIL (for
++// example here) so fix 278 opens the file when it is switched on. Without it the file is never
++// opened and every trail call returns at its first check.
++// #define XBOX360PS5_MEMEXPORT_TRAIL 1
+ // One short line per event of fix 278's fault path and of the GPU thread's deferrals and closes,
+ // written at once with write() (async-signal-safe, already imported by fix 61's crash report)
+ // to memexport-trail-<seconds>.txt in the data root, so the last lines survive any death of the
+diff --git a/platform/ps5/crash_report.cpp b/platform/ps5/crash_report.cpp
+--- a/platform/ps5/crash_report.cpp
++++ b/platform/ps5/crash_report.cpp
+@@ -635,4 +635,21 @@ void ReportPlatformMemory() {
+   for (const auto& line : lines) pointers.push_back(line.c_str());
+   StageBlock(pointers.data(), pointers.size(), true);
+ }
++// Fix 278e: a host code address by the eboot or the module that holds it.
++bool DescribeCodeAddress(uint64_t address, char* out, size_t capacity) {
++  if (InCode(address)) {
++    std::snprintf(out, capacity, "eboot+0x%llx", (unsigned long long)(address - CodeStart()));
++    return true;
++  }
++  struct Info { void* start; void* end; int64_t offset; int protection; int type; unsigned flags; char name[32]; } info{};
++  if (sceKernelVirtualQuery(reinterpret_cast<void*>(address), 1, &info, sizeof(info)) == 0 &&
++      address >= uintptr_t(info.start) && address < uintptr_t(info.end)) {
++    info.name[31] = 0;
++    std::snprintf(out, capacity, "%s+0x%llx", info.name[0] ? info.name : "region",
++                  (unsigned long long)(address - uintptr_t(info.start)));
++    return true;
++  }
++  std::snprintf(out, capacity, "0x%llx", (unsigned long long)address);
++  return false;
++}
+ }
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+@@ -1340,6 +1340,7 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   uint32_t wt_armed_bytes_ = 0;
+   uint64_t wt_last_export_submission_ = 0;
+   uint64_t wt_lazy_checked_ns_ = 0;
++  uint64_t wt_last_wait_ns_ = 0;  // fix 278e: this close's wait for the GPU
+   std::chrono::steady_clock::time_point wt_checked_, wt_summary_;
+ #endif
+ 
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -73,6 +73,9 @@
+ #include "xenia/cpu/processor.h"           // fix 277
+ #include "xenia/cpu/thread.h"              // fix 277: guest threads
+ #include "xenia/base/exception_handler.h"   // fix 278b: the emulated reads
++namespace xbox360ps5 {  // fix 278e: platform/ps5/crash_report.cpp (not for signal handlers)
++bool DescribeCodeAddress(uint64_t address, char* out, size_t capacity);
++}
+ #include <fcntl.h>                          // fix 278d: the trail (open, write)
+ #include <pthread.h>
+ #include <unistd.h>
+@@ -8528,7 +8531,7 @@ void VulkanCommandProcessor::FlushMemexportBatch(uint32_t cause) {
+       tr::Emit(l);
+     }
+   }
+-  const uint64_t wt_wait_before = mb_stats_.wait_ns;
++  wt_last_wait_ns_ = 0;  // fix 278e: set by this close's wait (fix 235's stats may reset meanwhile)
+   ++mb_stats_.closes[cause < mb::kCauseCount ? cause : mb::kLifecycle];
+   ++mb_stats_.periods;
+   const std::vector<mb::Piece>& pieces = mb_batch_.pieces();
+@@ -8564,7 +8567,9 @@ void VulkanCommandProcessor::FlushMemexportBatch(uint32_t cause) {
+     readback_memexport_batches_.Note(ReadbackSyncPoint());  // fix 133
+     const uint64_t wait_start = xbox360ps5::frame_cost::NowNs();
+     ok = AwaitAllQueueOperationsCompletion();
+-    mb_stats_.wait_ns += xbox360ps5::frame_cost::NowNs() - wait_start;
++    const uint64_t mb_waited = xbox360ps5::frame_cost::NowNs() - wait_start;
++    mb_stats_.wait_ns += mb_waited;
++    wt_last_wait_ns_ = mb_waited;  // fix 278e: this close's own wait
+     ++mb_stats_.waits;
+   }
+   const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+@@ -8731,7 +8736,7 @@ void VulkanCommandProcessor::FlushMemexportBatch(uint32_t cause) {
+   // Fix 278: the period's bytes are in guest memory: threads waiting for them go on.
+   if (XE_UNLIKELY(wt_on_)) {
+     ++wt_window_.closes;
+-    wt_window_.close_wait_ns += mb_stats_.wait_ns - wt_wait_before;
++    wt_window_.close_wait_ns += wt_last_wait_ns_;
+   }
+   if (XE_UNLIKELY(wt_was_deferred)) {
+     xbox360ps5::wait_on_touch::NoteDeferredClose(wt_window_, cause);
+@@ -8742,7 +8747,7 @@ void VulkanCommandProcessor::FlushMemexportBatch(uint32_t cause) {
+       tr::Line l = tr::Begin(xbox360ps5::frame_cost::NowNs(), uint64_t(pthread_self()), "c",
+                              uint64_t(reinterpret_cast<uintptr_t>(&here)));
+       l.Str(" closed ").Str(mb::CauseName(cause)).Str(" waited_us")
+-          .Dec((mb_stats_.wait_ns - wt_wait_before) / 1000);
++          .Dec(wt_last_wait_ns_ / 1000);
+       tr::Emit(l);
+     }
+   }
+@@ -9093,6 +9098,8 @@ bool VulkanCommandProcessor::MemexportPassHook(xe::Exception* ex, uint32_t guest
+   uint8_t code[16];
+   if (!WtJitCode(ex->pc(), code)) {
+     gate.not_jit.fetch_add(1, std::memory_order_relaxed);  // host code: the usual path
++    wt::HostFaultTable().Note(ex->pc(), guest_virtual, is_write,
++                              uint64_t(pthread_self()));  // fix 278e: noted, never read
+     WtTrail("P", ex->pc(), guest_virtual, is_write, "not JIT, refused");
+     return false;
+   }
+@@ -9173,7 +9180,19 @@ bool VulkanCommandProcessor::MemexportPassHook(xe::Exception* ex, uint32_t guest
+   }
+   ex->set_resume_pc(ex->pc() + access.length);
+   gate.passed.fetch_add(1, std::memory_order_relaxed);
+-  gate.deferral_passes.fetch_add(1, std::memory_order_relaxed);
++  // Fix 278e: past the deferral's or the page's budget, the GPU thread is asked to close early
++  // (once a deferral); this access and the next ones still pass, nobody waits.
++  const uint32_t passes_after = gate.deferral_passes.fetch_add(1, std::memory_order_relaxed) + 1;
++  const uint32_t page_after = wt::NotePage(gate, physical);
++  const uint32_t over = wt::BudgetOver(passes_after, page_after, limit,
++                                       gate.page_limit.load(std::memory_order_relaxed));
++  if (over && !gate.early_requested.exchange(true, std::memory_order_relaxed)) {
++    (over == 2 ? gate.early_by_page : gate.early_by_deferral)
++        .fetch_add(1, std::memory_order_relaxed);
++    gate.request.store(true, std::memory_order_release);
++    WtTrail("P", ex->pc(), guest_virtual, is_write,
++            over == 2 ? "early close asked (page budget)" : "early close asked (deferral budget)");
++  }
+   return true;
+ }
+ 
+@@ -9298,14 +9317,16 @@ void VulkanCommandProcessor::MemexportWaitTouchRefresh() {
+     wt_latch_logged_ = false;
+     XELOGW(
+         "Memexport wait on touch (fix 278): {}; export cap {} while deferring; lazy close {}; a "
+-        "waiting thread gives up after {} ms; reads outside the pending bytes (fix 278b) {}, at "
+-        "most {} a deferral; writes outside them into units without pending bytes (fix 278c) "
+-        "{}; {} places listed; {} words not understood; from {}",
++        "waiting thread gives up after {} ms; reads outside the pending bytes (fix 278b) {}, an "
++        "early close asked after {} a deferral or {} on one page (fix 278e); writes outside them "
++        "into units without pending bytes (fix 278c) {}; {} places listed; {} words not "
++        "understood; from {}",
+         wt_settings_.on ? "on (the guest's sync points do not wait; the first touch does)"
+                         : "off (fix 235 closes as before)",
+         wt_settings_.exports, wt_settings_.lazy ? "on" : "off", wt_settings_.timeout_ms,
+         wt_settings_.pass ? "let through" : "wait", wt_settings_.pass_limit,
+-        wt_settings_.write_pass ? "let through" : "wait", wt_settings_.places,
++        wt_settings_.page_limit, wt_settings_.write_pass ? "let through" : "wait",
++        wt_settings_.places,
+         wt_settings_.not_understood, from);
+     if (wt_settings_.on && !wt_on_) {
+       wt_summary_ = now;
+@@ -9334,7 +9355,31 @@ void VulkanCommandProcessor::MemexportWaitTouchRefresh() {
+   gate.pass_limit.store(wt_settings_.pass ? wt_settings_.pass_limit : 0,
+                         std::memory_order_relaxed);
+   gate.write_pass.store(wt_settings_.write_pass, std::memory_order_relaxed);  // fix 278c
++  gate.page_limit.store(wt_settings_.page_limit, std::memory_order_relaxed);  // fix 278e
++  {
++    // Fix 278e: the first host-code fault the JIT-only guard refused, logged at once.
++    wt::HostFault first;
++    bool log_first = false;
++    {
++      auto global_lock = xe::global_critical_region::Acquire();
++      wt::HostFaults& t = wt::HostFaultTable();
++      if (t.used && !t.first_logged) {
++        t.first_logged = true;
++        first = t.slots[0];
++        log_first = true;
++      }
++    }
++    if (log_first) {
++      char place[96];
++      xbox360ps5::DescribeCodeAddress(first.pc, place, sizeof(place));
++      XELOGW(
++          "Memexport wait on touch (fix 278e): the first fault in host code (not decoded, the "
++          "usual path): {} (pc {:X}) {} guest {:08X}, thread {:X}",
++          place, first.pc, first.write ? "writing" : "reading", first.address, first.thread);
++    }
++  }
+   gate.unit_log2.store(shared_memory_->batch_unit_log2(), std::memory_order_relaxed);
++#if defined(XBOX360PS5_MEMEXPORT_TRAIL)
+   if (on && !mt::trail::On()) {
+     // Fix 278d: the trail, for the run (memexport-trail-<seconds>.txt in the data root).
+     const long long seconds = std::chrono::duration_cast<std::chrono::seconds>(
+@@ -9359,6 +9404,7 @@ void VulkanCommandProcessor::MemexportWaitTouchRefresh() {
+              path, errno);
+     }
+   }
++#endif  // XBOX360PS5_MEMEXPORT_TRAIL (fix 278e: test images only)
+   if (on) {
+     mt::used.store(true, std::memory_order_relaxed);
+     mt::hook.store(&VulkanCommandProcessor::MemexportTouchHook, std::memory_order_relaxed);
+@@ -9414,13 +9460,23 @@ void VulkanCommandProcessor::MemexportWaitTouchRefresh() {
+                          function->address());
+     };
+     wt::PcTable pcs;
++    wt::HostFaults host;
+     {
+       auto global_lock = xe::global_critical_region::Acquire();
+       pcs = wt::Pcs();
+       wt::Pcs() = wt::PcTable();
+-    }
++      host = wt::HostFaultTable();  // fix 278e: the window's host faults
++      const bool logged = wt::HostFaultTable().first_logged;
++      wt::HostFaultTable() = wt::HostFaults();
++      wt::HostFaultTable().first_logged = logged;
++    }
++    const std::string host_text = wt::HostFaultText(host, [](uint64_t pc) {
++      char place[96];
++      xbox360ps5::DescribeCodeAddress(pc, place, sizeof(place));
++      return std::string(place);
++    });
+     for (const std::string& line :
+-         wt::PassLines(gate, pcs, window, wt_settings_.places, map_pc)) {
++         wt::PassLines(gate, pcs, window, wt_settings_.places, map_pc, host_text)) {
+       XELOGW("{}", line);  // fix 278c: the third line and one per faulting place
+     }
+   }
