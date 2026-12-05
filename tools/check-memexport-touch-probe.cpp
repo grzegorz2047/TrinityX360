@@ -432,12 +432,22 @@ void CheckTree() {
          "(g) the assembled tree's files");
   Expect(memh.find("uint64_t probe_read = 0;") != std::string::npos,
          "(g) SystemPageFlagsBlock has the probe-only bit");
+#if __has_include("xbox360ps5/memexport_wait_touch.hpp")
+  // With fix 278, both owners are recorded (BitsAfterArm); its own check covers the dispatch.
+  InOrder(mem,
+          {"if constexpr (enable_data_providers) {", "xbox360ps5::memexport_touch::BitsAfterArm(",
+           "xbox360ps5::memexport_touch::arming);", "page_flags_block.probe_read =",
+           "page_flags_block.other_read =",
+           "if ((page_flags_block.notify_on_read & page_flags_bit) == 0) {"},
+          "EnableAccessCallbacks records who armed each page (fix 278)");
+#else
   InOrder(mem,
           {"if constexpr (enable_data_providers) {", "const uint64_t mt_bit_after =",
            "xbox360ps5::memexport_touch::ProbeBitAfterArm(",
            "xbox360ps5::memexport_touch::arming)", "page_flags_block.probe_read =",
            "if ((page_flags_block.notify_on_read & page_flags_bit) == 0) {"},
           "EnableAccessCallbacks marks the probe's own pages, any other arming shares them");
+#endif
   const std::string trig = Body(mem, "bool PhysicalHeap::TriggerCallbacks(");
   InOrder(trig,
           {"if (!is_write) {", "const xbox360ps5::memexport_touch::Owners mt_owners =",

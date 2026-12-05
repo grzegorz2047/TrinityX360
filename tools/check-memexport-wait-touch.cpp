@@ -1,0 +1,678 @@
+// SPDX-License-Identifier: MIT
+// Fix 278 (xbox360ps5/memexport_wait_touch.hpp): fix 235's periods are not closed at the sync
+// points the guest learns of progress from; the period's pages are read-watched and the first
+// access waits for the close. Checked here:
+//  (a) memexport-wait-touch.txt: on/off/1/0, exports, lazy, timeout-ms, clamps, comments,
+//      CR LF, any case, unknown and malformed words, defaults off; LoadSwitch;
+//  (b) which sync points defer (not interrupts, CP reads, resolves, sync readbacks, caps,
+//      lifecycle, 278's own closes); the two new close causes and their names;
+//  (c) who armed a read watch (fix 277's probes, someone else, both): fix 91 hears exactly what
+//      it hears without the probes, the probes hear every page they armed, also shared ones;
+//  (d) the gate: no deferral, a GPU-thread touch, a timeout, generation wrap;
+//  (e) a model of the GPU thread and two guest threads, driven by a random scheduler through the
+//      real BeginDeferral / Touch / Closed: no guest read ever sees bytes older than the last
+//      sync point announced to it, in 3000 interleavings. Three broken protocols (no wait,
+//      one wait without the second look, arming before the deferral starts) are caught by the
+//      same model, which proves it can see a stale read;
+//  (f) the same with real threads and the real Touch on a real mutex;
+//  (g) the lines word for word;
+//  (h) the assembled tree: the dispatch by owner bits, the coverage test in the four views, the
+//      sync point deferring after the serve and before the close, the deferral order (start,
+//      arm, check), the close releasing waiters only after the merge (and on a failed wait),
+//      the hook waiting before fix 277's ring, the serve points, the refresh, the export cap.
+// Runs from the assembled 1.0.2 tree's root (run-fix-checks.sh). Skipped on a tree without fix
+// 278, but fails when SOURCES.json lists it.
+#undef NDEBUG
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <fstream>
+#include <mutex>
+#include <random>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#if __has_include("xbox360ps5/memexport_wait_touch.hpp") && \
+    __has_include("xbox360ps5/memexport_touch_probe.hpp")
+#include "xbox360ps5/memexport_touch_probe.hpp"
+#include "xbox360ps5/memexport_wait_touch.hpp"
+#define HAVE_FIX278 1
+#else
+#define HAVE_FIX278 0
+#endif
+
+namespace {
+
+int failures = 0;
+std::string summary;  // what the model and the threads did, for the "ok" line
+void Expect(bool ok, const std::string& what) {
+  if (!ok) {
+    ++failures;
+    std::printf("FAIL: %s\n", what.c_str());
+  }
+}
+
+std::string ReadText(const char* path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return std::string();
+  std::stringstream s;
+  s << in.rdbuf();
+  return s.str();
+}
+
+#if HAVE_FIX278
+namespace wt = xbox360ps5::wait_on_touch;
+namespace mt = xbox360ps5::memexport_touch;
+namespace mb = xbox360ps5::memexport_batch;
+
+wt::Settings P(const std::string& t) { return wt::Parse(t.data(), t.size()); }
+
+void CheckParse() {
+  const wt::Settings d = P("");
+  Expect(!d.on && d.exports == 4096 && d.lazy && d.timeout_ms == 1000 && d.not_understood == 0,
+         "(a) defaults: off, exports 4096, lazy on, timeout 1000 ms");
+  Expect(P("on").on && P("1").on && P("ON\r\n").on && !P("on off").on && !P("0").on,
+         "(a) on/off/1/0, the last wins, any case, CR LF");
+  const wt::Settings s = P("on exports 512 lazy off timeout-ms 200 # exports 9\nfast\n");
+  Expect(s.on && s.exports == 512 && !s.lazy && s.timeout_ms == 200 && s.not_understood == 1,
+         "(a) words, a comment, an unknown word");
+  const wt::Settings c = P("on exports 1 timeout-ms 999999");
+  Expect(c.exports == 64 && c.timeout_ms == 5000, "(a) clamps: exports >= 64, timeout <= 5000");
+  const wt::Settings m = P("on exports x lazy maybe");
+  Expect(m.on && m.exports == 4096 && m.lazy && m.not_understood == 4,
+         "(a) malformed values keep the defaults and count");
+  std::string from;
+  Expect(!wt::LoadSwitch("no-such-dir-278/memexport-wait-touch.txt", &from).on &&
+             from == "the default (no file)",
+         "(a) no file: off");
+  const char* path = "check-memexport-wait-touch-278.txt";
+  if (FILE* f = std::fopen(path, "wb")) {
+    std::fputs("on\r\nexports 1024\r\n", f);
+    std::fclose(f);
+    const wt::Settings r = wt::LoadSwitch(path, &from);
+    Expect(r.on && r.exports == 1024 && from == path, "(a) the file is read");
+    std::remove(path);
+  }
+}
+
+void CheckCauses() {
+  const uint32_t yes[] = {mb::kCpWrite, mb::kScratch,  mb::kEventExt,  mb::kCoher, mb::kSwap,
+                          mb::kRingPart, mb::kIdle,    mb::kGuestWait, mb::kZpd};
+  const uint32_t no[] = {mb::kInterrupt,    mb::kCpRead,         mb::kResolve,
+                         mb::kSyncReadback, mb::kPreflightCpu,   mb::kPreflightIndex,
+                         mb::kPreflightCap, mb::kLifecycle,      mb::kTouch,
+                         mb::kGpuDone};
+  for (uint32_t c : yes) Expect(wt::Deferrable(c), std::string("(b) defers: ") + mb::CauseName(c));
+  for (uint32_t c : no) {
+    Expect(!wt::Deferrable(c), std::string("(b) closes: ") + mb::CauseName(c));
+  }
+  Expect(std::string(mb::CauseName(mb::kTouch)) == "touches" &&
+             std::string(mb::CauseName(mb::kGpuDone)) == "GPU done" &&
+             mb::kGpuDone + 1 == mb::kCauseCount,
+         "(b) the two new causes are named and last");
+}
+
+// Pages armed by fix 91 and by the probes in every order; a fault on each.
+void CheckOwners() {
+  struct Pages {
+    std::vector<uint64_t> read = std::vector<uint64_t>(2, 0), probe = std::vector<uint64_t>(2, 0),
+                          other = std::vector<uint64_t>(2, 0);
+    void Arm(uint32_t page, bool by_probe) {
+      const uint64_t bit = uint64_t(1) << (page & 63);
+      uint64_t& r = read[page >> 6];
+      uint64_t& p = probe[page >> 6];
+      uint64_t& o = other[page >> 6];
+      const mt::ArmedBits b = mt::BitsAfterArm((r & bit) != 0, (p & bit) != 0, (o & bit) != 0,
+                                               by_probe);
+      p = (p & ~bit) | (b.probe ? bit : 0);
+      o = (o & ~bit) | (b.other ? bit : 0);
+      r |= bit;
+    }
+    mt::Dispatch Fault(uint32_t page) {
+      const mt::Owners ow = mt::Ownership2([&](uint32_t b) { return read[b]; },
+                                           [&](uint32_t b) { return probe[b]; },
+                                           [&](uint32_t b) { return other[b]; }, page, page);
+      read[page >> 6] &= ~(uint64_t(1) << (page & 63));
+      return mt::WhoHears(ow, true);
+    }
+  };
+  Pages without, with;
+  // Fix 91 arms 3, 70 and 100 (100 also before the bits existed: read only).
+  without.Arm(3, false);
+  without.Arm(70, false);
+  without.read[1] |= uint64_t(1) << (100 - 64);
+  with.read[1] |= uint64_t(1) << (100 - 64);
+  with.Arm(3, false);
+  with.Arm(3, true);
+  with.Arm(5, true);
+  with.Arm(70, true);
+  with.Arm(70, false);
+  with.Arm(90, true);
+  with.Arm(100, true);
+  const uint32_t pages[] = {3, 5, 70, 90, 100, 110};
+  for (const uint32_t page : pages) {
+    const mt::Dispatch a = without.Fault(page);
+    const mt::Dispatch b = with.Fault(page);
+    Expect(a.others == b.others,
+           "(c) fix 91 hears page " + std::to_string(page) + " exactly as without the probes");
+    const bool probe_armed = page == 3 || page == 5 || page == 70 || page == 90 || page == 100;
+    Expect(b.probe == probe_armed,
+           "(c) the probes hear page " + std::to_string(page) + " iff they armed it");
+  }
+  // A one-shot watch, armed again by the probe alone after it fired: the probe's alone.
+  Pages again;
+  again.Arm(7, false);
+  again.Fault(7);
+  again.Arm(7, true);
+  const mt::Dispatch d = again.Fault(7);
+  Expect(!d.others && d.probe, "(c) a fired watch forgets its old owner");
+}
+
+void CheckGate() {
+  wt::Gate g;
+  int unlocks = 0, locks = 0;
+  uint64_t clock = 0;
+  auto unlock = [&] { ++unlocks; };
+  auto lock = [&] { ++locks; };
+  auto now = [&] { return clock; };
+  auto pause = [&](uint32_t) { clock += 1000; };
+  Expect(wt::Touch(g, false, 1000000, unlock, lock, now, pause) == wt::TouchResult::kNotDeferred &&
+             unlocks == 0,
+         "(d) no deferral: no wait, the lock kept");
+  wt::BeginDeferral(g);
+  Expect(g.deferred && g.defer_gen == 1, "(d) a deferral starts");
+  wt::BeginDeferral(g);
+  Expect(g.defer_gen == 1, "(d) the same deferral at the next sync point");
+  g.closing = true;
+  Expect(wt::Touch(g, true, 1000000, unlock, lock, now, pause) == wt::TouchResult::kNotDeferred &&
+             !g.latch && g.gpu_thread_touches == 0,
+         "(d) the GPU thread's own triggers while it closes the period are fine");
+  g.closing = false;
+  Expect(wt::Touch(g, true, 1000000, unlock, lock, now, pause) == wt::TouchResult::kGpuThread &&
+             g.latch && g.request && g.gpu_thread_touches == 1 && unlocks == 0,
+         "(d) the GPU thread cannot wait for itself: 278 latches off, a close is asked for");
+  g.latch = false;
+  Expect(wt::Touch(g, false, 50000, unlock, lock, now, pause) == wt::TouchResult::kTimedOut &&
+             g.latch && g.timeouts == 1 && unlocks == 1 && locks == 1,
+         "(d) a waiter gives up after the timeout, the lock taken again, 278 latched off");
+  g.closing = true;
+  wt::Closed(g);
+  Expect(!g.deferred && g.closed_gen == 1 && !g.request && !g.closing, "(d) the close releases");
+  Expect(wt::GenReached(5, 5) && wt::GenReached(6, 5) && !wt::GenReached(4, 5) &&
+             wt::GenReached(2, 0xFFFFFFFEu) && !wt::GenReached(0xFFFFFFFEu, 2),
+         "(d) generations compare across the wrap");
+}
+
+// ---- (e) the model ---------------------------------------------------------------------------
+// Two pages of exported bytes. gpu: the GPU's copy (version), mem: guest memory, announced: the
+// newest version a sync point told the guest of. A guest read must never see mem < announced.
+enum class Flaw { kNone, kNoWait, kSingleWait, kArmBeforeBegin };
+
+struct Model {
+  Flaw flaw = Flaw::kNone;
+  std::mt19937 rng;
+  wt::Gate gate;
+  bool locked = false;  // the global lock, held by a thread inside its hook
+  bool watched[2] = {false, false};
+  uint32_t gpu = 0, mem = 0, announced = 0;
+  bool pending = false;
+  int gpu_step = 0;  // a deferral in progress: 1 start, 2 arm, 3 announce
+  bool gpu_was = false;
+  uint32_t sync_version = 0;
+  uint64_t clock = 0;
+  uint64_t stale = 0, reads = 0, waits = 0, rounds_seen = 0, closes = 0, deferrals = 0;
+  int depth = 0;  // the pause callback runs other actors; no nesting of waits
+  enum State { kIdle, kRetry } state[2] = {kIdle, kIdle};
+  int page_of[2] = {0, 0};
+
+  explicit Model(uint32_t seed, Flaw f) : flaw(f), rng(seed) {}
+  uint32_t R(uint32_t n) { return uint32_t(rng() % n); }
+
+  void Close() {
+    mem = gpu;
+    pending = false;
+    ++closes;
+    wt::Closed(gate);
+  }
+  // One step of the GPU thread.
+  void GpuStep() {
+    // Steps 1 and 2: start the deferral, then arm (taking the global lock); the broken order
+    // arms first.
+    if (gpu_step == 1 || gpu_step == 2) {
+      const bool arm_now = (gpu_step == 1) == (flaw == Flaw::kArmBeforeBegin);
+      if (arm_now) {
+        if (locked) return;
+        if (!gpu_was) watched[0] = watched[1] = true;
+      } else {
+        wt::BeginDeferral(gate);
+      }
+      ++gpu_step;
+      return;
+    }
+    if (gpu_step == 3) {
+      announced = sync_version;
+      ++deferrals;
+      gpu_step = 0;
+      return;
+    }
+    switch (R(6)) {
+      case 0:
+      case 1:
+        ++gpu;  // an export
+        pending = true;
+        break;
+      case 2:  // a deferrable sync point
+        if (pending) {
+          gpu_was = gate.deferred.load();
+          sync_version = gpu;
+          gpu_step = 1;
+        } else {
+          announced = gpu;
+        }
+        break;
+      case 3:  // a closing sync point (an interrupt, a cap)
+        if (pending) {
+          if (locked) return;
+          Close();
+        }
+        announced = gpu;
+        break;
+      case 4:  // the serve: a waiter asked
+        if (gate.deferred && gate.request) Close();
+        break;
+      case 5:  // the lazy close (GPU done), now and then
+        if (gate.deferred && R(4) == 0) Close();
+        break;
+    }
+  }
+  // The other actors while a thread waits.
+  void RunOthers(int waiting) {
+    ++depth;
+    const uint32_t n = 1 + R(8);
+    for (uint32_t i = 0; i < n; ++i) {
+      if (R(3)) {
+        GpuStep();
+      } else {
+        GuestStep(1 - waiting, true);
+      }
+    }
+    --depth;
+  }
+  // The hook (lock held): the real Touch, or a broken one.
+  void Hook(int t) {
+    if (flaw == Flaw::kNoWait) return;
+    if (flaw == Flaw::kSingleWait) {
+      if (!gate.deferred) return;
+      const uint32_t gen = gate.defer_gen;
+      gate.request = true;
+      locked = false;
+      while (!wt::GenReached(gate.closed_gen, gen)) RunOthers(t);
+      locked = true;
+      ++waits;
+      return;
+    }
+    const uint64_t before = gate.rounds;
+    const bool was = gate.deferred;
+    wt::Touch(
+        gate, false, ~uint64_t(0) >> 1, [&] { locked = false; }, [&] { locked = true; },
+        [&] { return clock; },
+        [&](uint32_t) {
+          ++clock;
+          RunOthers(t);
+        });
+    if (was) ++waits;
+    rounds_seen += gate.rounds - before;
+  }
+  // One step of guest thread t. `nested`: called while the other waits (no wait of its own).
+  void GuestStep(int t, bool nested) {
+    if (locked) return;  // the global lock is held by the other thread's hook
+    if (state[t] == kIdle) page_of[t] = int(R(2));
+    const int p = page_of[t];
+    if (watched[p]) {
+      if (nested && gate.deferred) return;  // would wait: not inside another wait
+      locked = true;
+      Hook(t);
+      watched[p] = false;  // TriggerCallbacks clears the one-shot watch after the callbacks
+      locked = false;
+      state[t] = kRetry;  // the access runs again after the handler returns
+      return;
+    }
+    ++reads;
+    if (mem < announced) ++stale;
+    state[t] = kIdle;
+  }
+  void Run(int steps) {
+    for (int i = 0; i < steps; ++i) {
+      const uint32_t who = R(3);
+      if (who == 0) {
+        GpuStep();
+      } else {
+        GuestStep(int(who - 1), false);
+      }
+    }
+  }
+};
+
+void CheckModel() {
+  uint64_t stale = 0, reads = 0, waits = 0, rounds = 0, deferrals = 0;
+  for (uint32_t seed = 1; seed <= 3000; ++seed) {
+    Model m(seed, Flaw::kNone);
+    m.Run(400);
+    stale += m.stale;
+    reads += m.reads;
+    waits += m.waits;
+    rounds += m.rounds_seen;
+    deferrals += m.deferrals;
+  }
+  Expect(stale == 0, "(e) no stale read in 3000 interleavings (saw " + std::to_string(stale) + ")");
+  Expect(reads > 100000 && waits > 1000 && deferrals > 10000,
+         "(e) the model reads, defers and waits a lot (reads " + std::to_string(reads) +
+             ", waits " + std::to_string(waits) + ", deferrals " + std::to_string(deferrals) + ")");
+  Expect(rounds > 0, "(e) some waiters met a newer deferral and waited again (" +
+                         std::to_string(rounds) + ")");
+  summary += "model: " + std::to_string(reads) + " reads, " + std::to_string(deferrals) +
+             " deferrals, " + std::to_string(waits) + " waits, " + std::to_string(rounds) +
+             " second looks";
+  const Flaw flaws[] = {Flaw::kNoWait, Flaw::kSingleWait, Flaw::kArmBeforeBegin};
+  const char* names[] = {"no wait", "one wait without the second look",
+                         "arming before the deferral starts"};
+  for (int f = 0; f < 3; ++f) {
+    uint64_t bad = 0;
+    for (uint32_t seed = 1; seed <= 3000 && !bad; ++seed) {
+      Model m(seed, flaws[f]);
+      m.Run(400);
+      bad += m.stale;
+    }
+    Expect(bad > 0, std::string("(e) the model catches a broken protocol: ") + names[f]);
+  }
+}
+
+// ---- (f) real threads ------------------------------------------------------------------------
+void CheckThreads() {
+  wt::Gate gate;
+  std::recursive_mutex lock;
+  std::atomic<bool> watched[2];
+  watched[0] = false;
+  watched[1] = false;
+  std::atomic<uint32_t> gpu{0}, mem{0}, announced{0};
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> stale{0}, reads{0}, waits{0};
+  std::thread gpu_thread([&] {
+    std::mt19937 rng(7);
+    bool pending = false;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+    while (std::chrono::steady_clock::now() < end) {
+      switch (rng() % 5) {
+        case 0:
+        case 1:
+          gpu.fetch_add(1);
+          pending = true;
+          break;
+        case 2:
+          if (pending) {
+            const bool was = gate.deferred.load();
+            const uint32_t version = gpu.load();
+            wt::BeginDeferral(gate);
+            {
+              std::lock_guard<std::recursive_mutex> g(lock);
+              if (!was) {
+                watched[0] = true;
+                watched[1] = true;
+              }
+            }
+            announced.store(version);
+          }
+          break;
+        case 3:
+          if (gate.deferred.load() && gate.request.load()) {
+            mem.store(gpu.load(), std::memory_order_release);
+            pending = false;
+            wt::Closed(gate);
+          }
+          break;
+        case 4:
+          if (gate.deferred.load() && rng() % 8 == 0) {
+            mem.store(gpu.load(), std::memory_order_release);
+            pending = false;
+            wt::Closed(gate);
+          }
+          break;
+      }
+    }
+    // Serve the last waiters.
+    stop = true;
+    for (int i = 0; i < 1000; ++i) {
+      if (gate.deferred.load()) {
+        mem.store(gpu.load(), std::memory_order_release);
+        wt::Closed(gate);
+      }
+      std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+  });
+  auto guest = [&](uint32_t seed) {
+    std::mt19937 rng(seed);
+    while (!stop) {
+      const int p = int(rng() % 2);
+      for (;;) {
+        lock.lock();
+        if (watched[p]) {
+          const bool was = gate.deferred.load();
+          wt::Touch(
+              gate, false, 2000000000ull, [&] { lock.unlock(); }, [&] { lock.lock(); },
+              [] {
+                return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch())
+                                    .count());
+              },
+              [](uint32_t) { std::this_thread::yield(); });
+          if (was) waits.fetch_add(1);
+          watched[p] = false;
+          lock.unlock();
+          continue;  // the access runs again
+        }
+        const uint32_t a = announced.load();
+        const uint32_t v = mem.load(std::memory_order_acquire);
+        lock.unlock();
+        reads.fetch_add(1);
+        if (v < a) stale.fetch_add(1);
+        break;
+      }
+    }
+  };
+  std::thread g1(guest, 11), g2(guest, 12);
+  gpu_thread.join();
+  g1.join();
+  g2.join();
+  Expect(stale == 0, "(f) real threads: no stale read (saw " + std::to_string(stale.load()) + ")");
+  summary += "; threads: " + std::to_string(reads.load()) + " reads, " +
+             std::to_string(waits.load()) + " waits";
+  Expect(reads > 1000 && waits > 10 && gate.timeouts == 0,
+         "(f) real threads read and wait, no waiter gave up (reads " +
+             std::to_string(reads.load()) + ", waits " + std::to_string(waits.load()) + ")");
+}
+
+void CheckLines() {
+  wt::Gate g;
+  wt::Window w;
+  w.deferred[mb::kCoher] = 1800;
+  w.deferred[mb::kCpWrite] = 300;
+  w.deferrals = 400;
+  w.not_covered = 2;
+  w.closes_touch = 50;
+  w.closes_lazy = 300;
+  w.closes_deferred_other = 50;
+  w.other_by_cause[mb::kInterrupt] = 40;
+  w.other_by_cause[mb::kPreflightCap] = 10;
+  w.arm_ns = 30000000;
+  w.arm_calls = 400;
+  w.close_wait_ns = 3000000000ull;
+  w.closes = 402;
+  g.waits = 50;
+  g.wait_ns = 100000000;
+  g.wait_max_ns = 9000000;
+  g.reads = 48;
+  g.writes = 2;
+  g.by_guest = 50;
+  wt::NoteDeferredClose(w, mb::kTouch);
+  Expect(w.closes_touch == 51, "(g) a touch close is counted");
+  w.closes_touch = 50;
+  const std::vector<std::string> l = wt::Lines(w, g, 30.0);
+  Expect(l.size() == 2, "(g) two lines");
+  if (l.size() == 2) {
+    Expect(l[0] ==
+               "Memexport wait on touch (fix 278), last 30 s: 2100 sync points did not wait (CP "
+               "writes 300, COHER 1800) in 400 periods; not deferred: 2 not watched in full, 0 "
+               "user views, 0 after the switch-off; deferred periods closed at a touch 50, GPU "
+               "done 300, otherwise 50 (interrupts 40, pre-flight caps 10); arming 1.00 ms/s "
+               "(400 calls)",
+           "(g) line 1: " + l[0]);
+    Expect(l[1] ==
+               "Memexport wait on touch (fix 278), last 30 s: touches that waited 50 (reads 48, "
+               "writes 2, not faults 0; guest 50, host 0), 3.33 ms/s in all, 2.00 ms on "
+               "average, 9.00 ms at most, again for a newer deferral 0; gave up 0, GPU-thread "
+               "touches 0; the GPU thread waited for the GPU at closes 100.00 ms/s (402 closes)",
+           "(g) line 2: " + l[1]);
+  }
+  Expect(g.waits == 0 && g.wait_ns == 0, "(g) the gate's counters start over");
+}
+
+std::string Body(const std::string& text, const std::string& signature) {
+  const size_t at = text.find(signature);
+  if (at == std::string::npos) return std::string();
+  const size_t end = text.find("\n}\n", at);
+  return end == std::string::npos ? std::string() : text.substr(at, end - at);
+}
+void InOrder(const std::string& text, const std::vector<std::string>& parts,
+             const std::string& what) {
+  size_t at = 0;
+  for (const std::string& p : parts) {
+    const size_t next = text.find(p, at);
+    if (next == std::string::npos) {
+      Expect(false, "(h) " + what + ": \"" + p + "\" not found in order");
+      return;
+    }
+    at = next + p.size();
+  }
+}
+
+void CheckTree() {
+  const std::string mem = ReadText(".deps/xenia-canary/src/xenia/memory.cc");
+  const std::string memh = ReadText(".deps/xenia-canary/src/xenia/memory.h");
+  const std::string vk =
+      ReadText(".deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc");
+  const std::string vkh =
+      ReadText(".deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h");
+  Expect(!mem.empty() && !memh.empty() && !vk.empty() && !vkh.empty(), "(h) the tree's files");
+  Expect(memh.find("uint64_t other_read = 0;") != std::string::npos &&
+             memh.find("bool MemexportTouchCovered(uint32_t physical_address, uint32_t length);") !=
+                 std::string::npos,
+         "(h) the second owner bit and the coverage test");
+  InOrder(mem,
+          {"if constexpr (enable_data_providers) {", "xbox360ps5::memexport_touch::BitsAfterArm(",
+           "xbox360ps5::memexport_touch::arming);", "page_flags_block.probe_read =",
+           "page_flags_block.other_read ="},
+          "arming records who armed");
+  size_t n = 0;
+  for (size_t at = mem.find("memexport_touch::Ownership2("); at != std::string::npos;
+       at = mem.find("memexport_touch::Ownership2(", at + 1)) {
+    ++n;
+  }
+  Expect(n == 2 && mem.find("memexport_touch::Ownership(") == std::string::npos,
+         "(h) both fault paths dispatch by owner bits");
+  InOrder(Body(mem, "bool Memory::MemexportTouchCovered("),
+          {"heaps_.vA0000000.MemexportTouchCovered", "heaps_.vC0000000.MemexportTouchCovered",
+           "heaps_.vE0000000.MemexportTouchCovered", "heaps_.v7F000000.MemexportTouchCovered"},
+          "coverage in the four views");
+  InOrder(Body(mem, "bool PhysicalHeap::MemexportTouchCovered("),
+          {"SystemPageGuestAccess(i) != xe::memory::PageAccess::kNoAccess &&",
+           "!(flags.notify_on_read & flags.probe_read & bit)", "return false;"},
+          "a page the guest can access must be the probes' watch");
+  InOrder(Body(vk, "void VulkanCommandProcessor::OnMemexportSyncPoint(uint32_t cause,"),
+          {"if (XE_UNLIKELY(wt_on_)) {", "MemexportWaitTouchServe(",
+           "if (XE_LIKELY(mb_batch_.empty()) || mb_closing_) {",
+           "if (mb::AlwaysCloses(cause, mb_settings_) ||",
+           "if (XE_UNLIKELY(wt_on_) && MemexportDefer(cause, address, length)) {", "return;",
+           "FlushMemexportBatch(cause);"},
+          "the sync point: serve, then defer instead of the close");
+  InOrder(Body(vk, "bool VulkanCommandProcessor::MemexportDefer("),
+          {"if (!wt::Deferrable(cause) || (length && mb_batch_.Overlaps(address, length))) {",
+           "gate.latch.load(", "memory_->user_virtual_membase()", "wt::BeginDeferral(gate);",
+           "xbox360ps5::memexport_touch::arming = true;",
+           "memory_->EnablePhysicalMemoryAccessCallbacks(piece.start, piece.length, false, true);",
+           "xbox360ps5::memexport_touch::arming = false;",
+           "memory_->MemexportTouchCovered(piece.start, piece.length)", "if (!covered) {",
+           "return false;", "return true;"},
+          "the deferral: start, arm, check, else close");
+  const std::string flush =
+      Body(vk, "void VulkanCommandProcessor::FlushMemexportBatch(uint32_t cause) {");
+  InOrder(flush,
+          {"mb_closing_ = true;", "const bool wt_was_deferred =", "closing.store(true",
+           "AwaitAllQueueOperationsCompletion",
+           "if (wt_was_deferred) {", "wait_on_touch::Closed(", "shared_memory_->EndBatchPeriod(nullptr);",
+           "mb::MergePiece(", "shared_memory_->EndBatchPeriod(&cpu_writes);",
+           "if (XE_UNLIKELY(wt_was_deferred)) {", "NoteDeferredClose(wt_window_, cause);",
+           "wait_on_touch::Closed(", "mb_batch_.Reset();"},
+          "waiters go on only after the merge (or the failed wait)");
+  InOrder(Body(vk, "void VulkanCommandProcessor::MemexportTouchHook("),
+          {"if (gate.deferred.load(std::memory_order_seq_cst)) {", "wt::Touch(",
+           "xe::global_critical_region::mutex().unlock();",
+           "xe::global_critical_region::mutex().lock();", "mt::GlobalRing().Push(e);"},
+          "the hook waits before fix 277's ring");
+  InOrder(Body(vk, "void VulkanCommandProcessor::MemexportWaitTouchServe(bool idle_point) {"),
+          {"if (mb_closing_) {", "if (!wt_on_) {", "FlushMemexportBatch(mb::kLifecycle);",
+           "gate.request.load(", "FlushMemexportBatch(mb::kTouch);", "if (idle_point && wt_settings_.lazy) {",
+           "UpdateAndGetCompletedSubmission() >= wt_last_export_submission_",
+           "FlushMemexportBatch(mb::kGpuDone);"},
+          "the serve: a waiter, the switch-off, the lazy close");
+  InOrder(vk,
+          {"if (reader_wait::ReaderWaiting(fix157::board)) Fix157Serve(true);  // fix 157",
+           "MemexportWaitTouchServe(false);"},
+          "the draw prologue serves");
+  InOrder(Body(vk, "void VulkanCommandProcessor::PrepareForWait() {"),
+          {"MemexportWaitTouchServe(true);"}, "PrepareForWait serves");
+  InOrder(vk, {"MemexportTouchRefresh();  // fix 277", "MemexportWaitTouchRefresh();  // fix 278"},
+          "the refresh");
+  Expect(vk.find("wt::LoadSwitch(XBOX360PS5_DATA_ROOT \"/memexport-wait-touch.txt\", &from)") !=
+                 std::string::npos,
+         "(h) the switch is read in one place");
+  size_t caps = 0;
+  for (size_t at = vk.find("MbMaxExports())"); at != std::string::npos;
+       at = vk.find("MbMaxExports())", at + 1)) {
+    ++caps;
+  }
+  Expect(caps == 2 && vkh.find("bool wt_on_ = false;") != std::string::npos,
+         "(h) the export cap while deferring, off by default");
+}
+#endif
+
+}  // namespace
+
+int main() {
+#if HAVE_FIX278
+  CheckParse();
+  CheckCauses();
+  CheckOwners();
+  CheckGate();
+  CheckModel();
+  CheckThreads();
+  CheckLines();
+  CheckTree();
+  if (failures) {
+    std::printf("check-memexport-wait-touch: %d failures\n", failures);
+    return 1;
+  }
+  std::printf("ok: memexport wait on touch (fix 278); %s\n", summary.c_str());
+  return 0;
+#else
+  const std::string sources = ReadText("SOURCES.json");
+  if (sources.find("278-memexport-wait-on-touch") != std::string::npos) {
+    std::printf("FAIL: SOURCES.json lists fix 278 but memexport_wait_touch.hpp is missing\n");
+    return 1;
+  }
+  std::printf("check-memexport-wait-touch: fix 278 left out, nothing to check\n");
+  return 0;
+#endif
+}
