@@ -1398,7 +1398,7 @@ void CheckTree() {
           "fix 278f: fix 235's pre-flight closes after CPU writes are counted");
   InOrder(vk,
           {"MemexportWaitTouchServe(false);  // fix 278: a waiting thread's close",
-           "} else if (shared_memory_->BatchHazard()) {", "preflight = mb::kPreflightCpu;",
+           "} else if (shared_memory_->BatchHazard()", "preflight = mb::kPreflightCpu;",  // 281: "&& !MemexportHazardUpload()"
            "FlushMemexportBatch(preflight);",
            "// Two iterations because a submission"},
           "fix 278f relies on it: fix 235's hazard close is still in the draw prologue, before "

@@ -1,0 +1,677 @@
+diff --git a/include/xbox360ps5/memexport_hazard_upload.hpp b/include/xbox360ps5/memexport_hazard_upload.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/memexport_hazard_upload.hpp
+@@ -0,0 +1,165 @@
++// SPDX-License-Identifier: MIT
++// Fix 281 (tools/source-1.0.2/fixes/281-memexport-hazard-upload.patch): fix 235's pre-flight
++// "CPU write" close resolved by an upload instead. A/B word on fix 278's switch, `hazard
++// upload|close`, default `close` (today); only while 278 is `on`.
++//
++// Fix 235 closes the open period (waiting for all queued GPU work) at the draw after any CPU
++// write into a 4 KiB unit that holds pending exported bytes: the draw may read the unit, its
++// GPU copy lacks the CPU's bytes, and uploading the unit whole would put the guest's stale
++// bytes over the GPU's newer exports. In Halo: Reach (fix 281 step 1) that close came once a
++// frame, ~13 ms each, for stores that never touched the exported bytes themselves (4 KiB false
++// sharing: fix 235's merge kept 0 CPU bytes inside them in every window).
++//
++// With `hazard upload`, at that pre-flight, each unit that is dirty (the CPU wrote it this
++// period), pending and invalid is resolved instead of closing, when:
++//  - it has fix 235's snapshot (the unit's guest bytes from before the CPU's first write);
++//  - no other read watch is on it (fix 91's readback read watch: its GPU copy may hold resolve
++//    data guest memory does not have yet), nor is it one of the shared memory's special units
++//    (unwatched, content-checked, GPU-only exports of fix 48);
++//  - after it is made valid and watched again (so any later write faults), its guest bytes
++//    inside the period's pieces equal the snapshot: the CPU changed nothing the GPU exports.
++// Then only its bytes outside the pieces go up (copy regions around them), the unit is valid
++// and watched, and it stays dirty, so the close still merges with "CPU wins" and invalidates it
++// once afterwards. Any refusal closes as today. A later export of the same period that adds new
++// pieces into a resolved dirty unit refreshes the snapshot over those bytes first (the CPU's
++// earlier bytes there are older than that export, which must win at the merge, as today).
++//
++// No Xenia headers beyond fix 235's, so host checks build it.
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <vector>
++
++#include "xbox360ps5/memexport_batch.hpp"
++
++namespace xbox360ps5::hazard_upload {
++
++namespace mb = xbox360ps5::memexport_batch;
++
++// The parts of one unit [unit_start, unit_start + unit_size) inside the period's pieces (sorted,
++// disjoint), and the parts outside them, both in address order, as offsets into the unit.
++struct Span {
++  uint32_t offset = 0, length = 0;
++};
++inline void SplitUnit(uint32_t unit_start, uint32_t unit_size, const std::vector<mb::Piece>& pieces,
++                      std::vector<Span>& inside, std::vector<Span>& outside) {
++  inside.clear();
++  outside.clear();
++  const uint64_t unit_end = uint64_t(unit_start) + unit_size;
++  auto it = std::lower_bound(pieces.begin(), pieces.end(), unit_start,
++                             [](const mb::Piece& p, uint32_t s) {
++                               return uint64_t(p.start) + p.length <= s;
++                             });
++  uint64_t at = unit_start;
++  for (; it != pieces.end() && it->start < unit_end; ++it) {
++    const uint64_t from = std::max<uint64_t>(it->start, unit_start);
++    const uint64_t to = std::min<uint64_t>(uint64_t(it->start) + it->length, unit_end);
++    if (to <= from) continue;
++    if (from > at) outside.push_back({uint32_t(at - unit_start), uint32_t(from - at)});
++    inside.push_back({uint32_t(from - unit_start), uint32_t(to - from)});
++    at = to;
++  }
++  if (at < unit_end) outside.push_back({uint32_t(at - unit_start), uint32_t(unit_end - at)});
++}
++
++// Whether the unit's bytes inside the pieces are the snapshot's (the CPU changed none of them).
++inline bool InsideUnchanged(const uint8_t* unit_bytes, const uint8_t* snapshot,
++                            const std::vector<Span>& inside) {
++  for (const Span& s : inside) {
++    if (std::memcmp(unit_bytes + s.offset, snapshot + s.offset, s.length)) return false;
++  }
++  return true;
++}
++
++// Why a unit was not resolved (the pre-flight closes as today).
++enum Refusal : uint32_t {
++  kResolved = 0,
++  kNoSnapshot,   // fix 235 has no snapshot of it (never expected: the room is reserved)
++  kReadWatch,    // someone else's read watch on it (fix 91), its GPU copy may be newer
++  kSpecial,      // unwatched, content-checked or a GPU-only export (fix 48)
++  kCpuInside,    // the CPU changed a byte inside the exported pieces
++  kNoBuffer,     // no upload buffer
++  kTooMany,      // more hazard units than one pre-flight resolves
++  kRefusalCount,
++};
++inline const char* RefusalName(uint32_t r) {
++  switch (r) {
++    case kResolved: return "resolved";
++    case kNoSnapshot: return "no snapshot";
++    case kReadWatch: return "another read watch (fix 91)";
++    case kSpecial: return "an unwatched, checked or GPU-only unit";
++    case kCpuInside: return "a CPU byte inside the exports";
++    case kNoBuffer: return "no upload buffer";
++    case kTooMany: return "too many units";
++  }
++  return "?";
++}
++// The decision before the bytes are compared (in this order: the cheapest facts first).
++inline Refusal Precheck(bool has_snapshot, bool read_watched, bool special) {
++  if (!has_snapshot) return kNoSnapshot;
++  if (read_watched) return kReadWatch;
++  if (special) return kSpecial;
++  return kResolved;
++}
++// A unit at most per pre-flight: Halo resolves one a frame; more is a sign of a different shape
++// of traffic, closed as today.
++constexpr uint32_t kMaxUnitsPerPreflight = 64;
++
++// Fix 281: a fresh piece added into a dirty unit: the snapshot over the piece's bytes becomes the
++// guest's bytes now, so the CPU's earlier bytes there (older than this export) lose to it at the
++// merge, as they did when the hazard closed the period before the export. `snapshot` is the
++// unit's snapshot (unit-aligned), `guest` the unit's guest bytes.
++inline void RefreshSnapshot(uint8_t* snapshot, const uint8_t* guest, uint32_t unit_start,
++                            uint32_t unit_size, uint32_t piece_start, uint32_t piece_length) {
++  const uint64_t from = std::max<uint64_t>(piece_start, unit_start);
++  const uint64_t to =
++      std::min<uint64_t>(uint64_t(piece_start) + piece_length, uint64_t(unit_start) + unit_size);
++  if (to <= from) return;
++  std::memcpy(snapshot + (from - unit_start), guest + (from - unit_start), size_t(to - from));
++}
++
++// Counters (GPU thread), taken by the 30 s line.
++struct Counters {
++  uint64_t hazards = 0;          // pre-flights that found the hazard set
++  uint64_t hazards_uploaded = 0; // of them, resolved without a close
++  uint64_t hazards_closed = 0;   // of them, closed (a unit refused, or none found to resolve)
++  uint64_t units_uploaded = 0;
++  uint64_t bytes_uploaded = 0;
++  uint64_t regions = 0;
++  uint64_t no_units = 0;         // the hazard was set but no unit was dirty, pending and invalid
++  uint64_t refreshed = 0;        // snapshot refreshes for fresh pieces in dirty units
++  std::array<uint64_t, kRefusalCount> refused{};
++};
++inline std::string Line(Counters& c, double window_s) {
++  char buf[900];
++  std::snprintf(
++      buf, sizeof(buf),
++      "Memexport hazard upload (fix 281), last %.0f s: pre-flight CPU-write hazards %llu: "
++      "uploaded instead of closing %llu, closed %llu; units uploaded %llu (%.1f KiB in %llu "
++      "regions); closed because of: no snapshot %llu, another read watch (fix 91) %llu, an "
++      "unwatched, checked or GPU-only unit %llu, a CPU byte inside the exports %llu, no upload "
++      "buffer %llu, too many units %llu, no unit to resolve %llu; snapshots refreshed for later "
++      "exports %llu",
++      window_s, static_cast<unsigned long long>(c.hazards),
++      static_cast<unsigned long long>(c.hazards_uploaded),
++      static_cast<unsigned long long>(c.hazards_closed),
++      static_cast<unsigned long long>(c.units_uploaded), double(c.bytes_uploaded) / 1024.0,
++      static_cast<unsigned long long>(c.regions),
++      static_cast<unsigned long long>(c.refused[kNoSnapshot]),
++      static_cast<unsigned long long>(c.refused[kReadWatch]),
++      static_cast<unsigned long long>(c.refused[kSpecial]),
++      static_cast<unsigned long long>(c.refused[kCpuInside]),
++      static_cast<unsigned long long>(c.refused[kNoBuffer]),
++      static_cast<unsigned long long>(c.refused[kTooMany]),
++      static_cast<unsigned long long>(c.no_units), static_cast<unsigned long long>(c.refreshed));
++  c = Counters();
++  return buf;
++}
++
++}  // namespace xbox360ps5::hazard_upload
+diff --git a/include/xbox360ps5/memexport_wait_touch.hpp b/include/xbox360ps5/memexport_wait_touch.hpp
+--- a/include/xbox360ps5/memexport_wait_touch.hpp
++++ b/include/xbox360ps5/memexport_wait_touch.hpp
+@@ -70,6 +70,10 @@ namespace mb = xbox360ps5::memexport_batch;
+ //                        thread's next draw, as for any CPU write into a pending unit)
+ //   places N             fix 278c: lines for the N most frequent faulting places (0-16,
+ //                        default 8)
++//   hazard upload|close  fix 281: fix 235's pre-flight close after a CPU write into a pending
++//                        unit is resolved by an upload around the exported bytes (`upload`)
++//                        or closes as today (`close`, the default); see
++//                        xbox360ps5/memexport_hazard_upload.hpp
+ // '#' starts a comment; words are split by blanks, tabs, CR and LF; any case.
+ struct Settings {
+   bool on = false;
+@@ -83,13 +87,15 @@ struct Settings {
+   bool write_pass = false;
+   bool write_all = false;  // fix 278f
+   uint32_t places = 8;
++  bool hazard_upload = false;  // fix 281
+   uint32_t not_understood = 0;
+   bool operator==(const Settings& o) const {
+     return on == o.on && exports == o.exports && lazy == o.lazy && timeout_ms == o.timeout_ms &&
+            pass == o.pass && pass_limit == o.pass_limit && page_limit == o.page_limit &&
+            hot_wait == o.hot_wait &&
+            write_pass == o.write_pass && write_all == o.write_all &&
+-           places == o.places && not_understood == o.not_understood;
++           places == o.places && hazard_upload == o.hazard_upload &&
++           not_understood == o.not_understood;
+   }
+   bool operator!=(const Settings& o) const { return !(*this == o); }
+ };
+@@ -153,6 +159,9 @@ inline Settings Parse(const char* text, size_t length) {
+       ++i;
+     } else if (w == "places" && has_next && ParseNumber(next, 0, 16, s.places)) {
+       ++i;
++    } else if (w == "hazard" && (next == "upload" || next == "close")) {
++      s.hazard_upload = next == "upload";  // fix 281
++      ++i;
+     } else {
+       ++s.not_understood;
+     }
+diff --git a/.deps/xenia-canary/src/xenia/memory.h b/.deps/xenia-canary/src/xenia/memory.h
+--- a/.deps/xenia-canary/src/xenia/memory.h
++++ b/.deps/xenia-canary/src/xenia/memory.h
+@@ -324,6 +324,10 @@ class PhysicalHeap : public BaseHeap {
+   // memexport touch probes alone; *physical gets the physical address. The
+   // caller holds the global critical region (the fault handler).
+   bool MemexportProbeOnlyRead(uint32_t virtual_address, uint32_t* physical);
++  // Xbox360PS5 (fix 281): a page of the range in this view has a read watch
++  // someone other than the memexport touch probes armed (fix 91's readback
++  // read watch). The caller holds the global critical region.
++  bool ReadWatchedByOthers(uint32_t physical_address, uint32_t length);
+   template <bool enable_invalidation_notifications, bool enable_data_providers>
+   XE_NOINLINE void EnableAccessCallbacksInner(
+       const uint32_t system_page_first, const uint32_t system_page_last,
+@@ -609,6 +613,8 @@ class Memory {
+   // Xbox360PS5 (fix 278b): PhysicalHeap::MemexportProbeOnlyRead for a guest
+   // virtual address in a physical heap (false elsewhere).
+   bool MemexportProbeOnlyRead(uint32_t virtual_address, uint32_t* physical);
++  // Xbox360PS5 (fix 281): PhysicalHeap::ReadWatchedByOthers in any view.
++  bool PhysicalReadWatchedByOthers(uint32_t physical_address, uint32_t length);
+ 
+   // Forces triggering of watch callbacks for a virtual address range if pages
+   // are watched there and unwatching them. Returns whether any page was
+diff --git a/.deps/xenia-canary/src/xenia/memory.cc b/.deps/xenia-canary/src/xenia/memory.cc
+--- a/.deps/xenia-canary/src/xenia/memory.cc
++++ b/.deps/xenia-canary/src/xenia/memory.cc
+@@ -808,6 +808,15 @@ bool Memory::MemexportProbeOnlyRead(uint32_t virtual_address, uint32_t* physical
+   return static_cast<PhysicalHeap*>(heap)->MemexportProbeOnlyRead(virtual_address, physical);
+ }
+ 
++bool Memory::PhysicalReadWatchedByOthers(uint32_t physical_address, uint32_t length) {
++  // Fix 281: the four views of physical memory, as EnablePhysicalMemoryAccessCallbacks arms.
++  auto global_lock = global_critical_region::Acquire();
++  return heaps_.vA0000000.ReadWatchedByOthers(physical_address, length) ||
++         heaps_.vC0000000.ReadWatchedByOthers(physical_address, length) ||
++         heaps_.vE0000000.ReadWatchedByOthers(physical_address, length) ||
++         heaps_.v7F000000.ReadWatchedByOthers(physical_address, length);
++}
++
+ void* Memory::RegisterPhysicalMemoryReadCallback(
+     PhysicalMemoryReadCallback callback, void* callback_context) {
+   auto entry = new std::pair<PhysicalMemoryReadCallback, void*>(
+@@ -2367,6 +2376,42 @@ bool PhysicalHeap::MemexportTouchCovered(uint32_t physical_address, uint32_t len
+   return true;
+ }
+ 
++// Fix 281: a page of the range, in this view, has a read watch that is not the memexport touch
++// probes' alone (fix 91's readback read watch): its GPU copy may hold data guest memory lacks.
++bool PhysicalHeap::ReadWatchedByOthers(uint32_t physical_address, uint32_t length) {
++  uint32_t physical_address_offset = GetPhysicalAddress(heap_base_);
++  if (physical_address < physical_address_offset) {
++    if (physical_address_offset - physical_address >= length) {
++      return false;
++    }
++    length -= physical_address_offset - physical_address;
++    physical_address = physical_address_offset;
++  }
++  uint32_t heap_relative_address = physical_address - physical_address_offset;
++  if (heap_relative_address >= heap_size_) {
++    return false;
++  }
++  length = std::min(length, heap_size_ - heap_relative_address);
++  if (length == 0) {
++    return false;
++  }
++  uint32_t system_page_first =
++      (heap_relative_address + host_address_offset()) >> system_page_shift_;
++  uint32_t system_page_last =
++      (heap_relative_address + length - 1 + host_address_offset()) >>
++      system_page_shift_;
++  system_page_last = std::min(system_page_last, system_page_count_ - 1);
++  auto global_lock = global_critical_region_.Acquire();
++  for (uint32_t i = system_page_first; i <= system_page_last; ++i) {
++    const SystemPageFlagsBlock& flags = system_page_flags_[i >> 6];
++    const uint64_t bit = uint64_t(1) << (i & 63);
++    if (flags.notify_on_read & flags.other_read & bit) {
++      return true;
++    }
++  }
++  return false;
++}
++
+ // Fix 278b: in the fault handler, under the global critical region: the page of this address
+ // has a read watch the memexport touch probes armed and nobody else did.
+ bool PhysicalHeap::MemexportProbeOnlyRead(uint32_t virtual_address, uint32_t* physical) {
+diff --git a/.deps/xenia-canary/src/xenia/gpu/shared_memory.h b/.deps/xenia-canary/src/xenia/gpu/shared_memory.h
+--- a/.deps/xenia-canary/src/xenia/gpu/shared_memory.h
++++ b/.deps/xenia-canary/src/xenia/gpu/shared_memory.h
+@@ -18,6 +18,7 @@
+ #include "xbox360ps5/validated_range_cache.hpp"
+ #include "xenia/gpu/content_check_placement.h"  // fix 216
+ #include "xbox360ps5/memexport_batch.hpp"  // fix 235
++#include "xbox360ps5/memexport_hazard_upload.hpp"  // fix 281
+ #endif
+ 
+ namespace xe {
+@@ -203,6 +204,27 @@ class SharedMemory {
+   uint32_t EndBatchPeriod(std::vector<uint32_t>* cpu_writes);
+   // GPU-thread counter: pending units a request held back.
+   uint64_t batch_held_back() const { return batch_held_back_; }
++  // Fix 281 (xbox360ps5/memexport_hazard_upload.hpp): the units a pre-flight may resolve by an
++  // upload around the pieces instead of a close: dirty, pending, and not resolved since the CPU
++  // last wrote them (valid or not: an export's RangeWrittenByGpu may have made one valid without
++  // the CPU's bytes). The hazard is cleared first (a write from now on sets it again). GPU
++  // thread, under the global lock.
++  void TakeBatchHazardUnits(std::vector<uint32_t>& out);
++  void SetBatchHazard() { batch_hazard_.store(true, std::memory_order_release); }
++  // A unit the upload leaves alone: unwatched, content-checked or a GPU-only export (fix 48).
++  bool BatchUnitSpecial(uint32_t unit) const;
++  // After the upload: the unit is resolved until the CPU writes it again (NoteBatchCpuWrite,
++  // HoldBackPending) or the period ends; the period has resolved units.
++  void SetBatchResolved(uint32_t unit);
++  bool BatchResolvedAny() const {
++    return batch_resolved_any_.load(std::memory_order_relaxed);
++  }
++  // A refused compare: the unit made valid for it is invalid again (the GPU copy lacks the
++  // CPU's bytes); the close then handles it as today.
++  void InvalidateBatchUnit(uint32_t unit);
++  // A fresh piece of a later export: in each dirty unit it covers, the snapshot over the piece
++  // becomes the guest's bytes now (see the header). Returns the units refreshed. GPU thread.
++  uint32_t RefreshBatchSnapshots(uint32_t start, uint32_t length);
+ #endif
+ 
+  protected:
+@@ -376,6 +398,8 @@ class SharedMemory {
+                  uint32_t& last) const;
+   // Fix 235.
+   std::vector<uint64_t> batch_pending_bits_, batch_dirty_bits_;
++  std::vector<uint64_t> batch_resolved_bits_;      // fix 281
++  std::atomic<bool> batch_resolved_any_{false};    // fix 281
+   std::atomic<bool> batch_any_{false}, batch_hazard_{false};
+   uint32_t batch_writes_[kBatchWritesKept] = {};  // global lock
+   uint32_t batch_write_count_ = 0;                 // global lock
+diff --git a/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc b/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc
+@@ -177,6 +177,7 @@ bool SharedMemory::InitializeCommon() {
+   unit_exporter_.assign(kBufferSize >> page_size_log2_, 0);
+   batch_pending_bits_.assign(num_system_page_flags_, 0);  // fix 235
+   batch_dirty_bits_.assign(num_system_page_flags_, 0);
++  batch_resolved_bits_.assign(num_system_page_flags_, 0);  // fix 281
+   batch_snap_pool_.clear();  // grown by ReserveBatchSnapshots
+   batch_snap_unit_.clear();
+   batch_snap_capacity_ = 0;
+@@ -970,6 +971,7 @@ void SharedMemory::NoteBatchCpuWrite(uint32_t first, uint32_t last,
+   for (uint32_t unit = first; unit <= last; ++unit) {
+     if (xbox360ps5::memexport_batch::TestBit(batch_pending_bits_, unit)) {
+       MarkBatchDirty(unit);
++      ClearUnitBit(batch_resolved_bits_, unit);  // fix 281: written again
+     }
+   }
+   if (batch_write_count_ < kBatchWritesKept) {
+@@ -1019,6 +1021,7 @@ unsigned int SharedMemory::HoldBackPending(
+     for (uint32_t unit = held_first; unit <= held_last; ++unit) {
+       if (xbox360ps5::memexport_batch::TestBit(batch_pending_bits_, unit)) {
+         MarkBatchDirty(unit);
++        ClearUnitBit(batch_resolved_bits_, unit);  // fix 281: invalid again
+       }
+     }
+     batch_hazard_.store(true, std::memory_order_release);
+@@ -1026,6 +1029,61 @@ unsigned int SharedMemory::HoldBackPending(
+   uploads = batch_filtered_.data();
+   return static_cast<unsigned int>(batch_filtered_.size());
+ }
++// Fix 281 (xbox360ps5/memexport_hazard_upload.hpp).
++void SharedMemory::TakeBatchHazardUnits(std::vector<uint32_t>& out) {
++  out.clear();
++  auto global_lock = global_critical_region_.Acquire();
++  batch_hazard_.store(false, std::memory_order_release);
++  for (uint32_t i = 0; i < batch_dirty_bits_.size(); ++i) {
++    uint64_t bits = __atomic_load_n(&batch_dirty_bits_[i], __ATOMIC_RELAXED) &
++                    __atomic_load_n(&batch_pending_bits_[i], __ATOMIC_RELAXED) &
++                    ~__atomic_load_n(&batch_resolved_bits_[i], __ATOMIC_RELAXED);
++    while (bits) {
++      out.push_back((i << 6) + uint32_t(xe::tzcnt(bits)));
++      bits &= bits - 1;
++    }
++  }
++}
++bool SharedMemory::BatchUnitSpecial(uint32_t unit) const {
++  return UnitBit(unwatched_bits_, unit) || UnitBit(checked_bits_, unit) ||
++         xbox360ps5::memexport_loss::AnyUnits(gpu_only_bits_, unit, unit);
++}
++void SharedMemory::SetBatchResolved(uint32_t unit) {
++  SetUnitBit(batch_resolved_bits_, unit);
++  batch_resolved_any_.store(true, std::memory_order_relaxed);
++}
++void SharedMemory::InvalidateBatchUnit(uint32_t unit) {
++  auto global_lock = global_critical_region_.Acquire();
++  const uint64_t bit = uint64_t(1) << (unit & 63);
++  __atomic_fetch_and(&system_page_flags_valid_[unit >> 6], ~bit, __ATOMIC_RELEASE);
++  system_page_flags_valid_and_gpu_written_[unit >> 6] &= ~bit;
++  ClearUnitBit(batch_resolved_bits_, unit);
++  request_cache_.Invalidate();
++}
++uint32_t SharedMemory::RefreshBatchSnapshots(uint32_t start, uint32_t length) {
++  uint32_t first, last;
++  if (!UnitRange(start, length, first, last)) {
++    return 0;
++  }
++  uint32_t refreshed = 0;
++  auto global_lock = global_critical_region_.Acquire();
++  const uint32_t unit_size = uint32_t(1) << page_size_log2_;
++  for (uint32_t unit = first; unit <= last; ++unit) {
++    if (!xbox360ps5::memexport_batch::TestBit(batch_dirty_bits_, unit)) {
++      continue;
++    }
++    const xbox360ps5::memexport_batch::UnitState state = BatchUnitState(unit);
++    if (!state.snapshot) {
++      continue;
++    }
++    xbox360ps5::hazard_upload::RefreshSnapshot(
++        const_cast<uint8_t*>(state.snapshot),
++        memory().TranslatePhysical(unit << page_size_log2_), unit << page_size_log2_,
++        unit_size, start, length);
++    ++refreshed;
++  }
++  return refreshed;
++}
+ uint32_t SharedMemory::EndBatchPeriod(std::vector<uint32_t>* cpu_writes) {
+   uint32_t invalidated = 0;
+   auto global_lock = global_critical_region_.Acquire();
+@@ -1057,6 +1115,8 @@ uint32_t SharedMemory::EndBatchPeriod(std::vector<uint32_t>* cpu_writes) {
+   batch_pending_units_ = 0;
+   xbox360ps5::memexport_batch::ClearAll(batch_pending_bits_);
+   xbox360ps5::memexport_batch::ClearAll(batch_dirty_bits_);
++  xbox360ps5::memexport_batch::ClearAll(batch_resolved_bits_);  // fix 281
++  batch_resolved_any_.store(false, std::memory_order_relaxed);
+   batch_any_.store(false, std::memory_order_release);
+   batch_hazard_.store(false, std::memory_order_release);
+   return invalidated;
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.h
+@@ -62,6 +62,17 @@ class VulkanSharedMemory : public SharedMemory {
+   bool AllocateSparseHostGpuMemoryRange(uint32_t offset_allocations,
+                                         uint32_t length_allocations) override;
+ 
++#if XE_PLATFORM_PS5
++ public:
++  // Fix 281 (xbox360ps5/memexport_hazard_upload.hpp): resolves one hazard unit by uploading
++  // its bytes outside `pieces` (the open period's, sorted); a hazard_upload::Refusal. Adds the
++  // bytes and copy regions recorded. GPU thread, inside a submission.
++  uint32_t UploadBatchUnitAround(uint32_t unit,
++                                 const std::vector<xbox360ps5::memexport_batch::Piece>& pieces,
++                                 uint64_t& bytes, uint64_t& regions);
++
++ protected:
++#endif
+   bool UploadRanges(const std::pair<uint32_t, uint32_t>* upload_page_ranges,
+                     uint32_t num_ranges) override;
+ 
+@@ -83,6 +94,9 @@ class VulkanSharedMemory : public SharedMemory {
+ 
+   std::unique_ptr<ui::vulkan::VulkanUploadBufferPool> upload_buffer_pool_;
+   std::vector<VkBufferCopy> upload_regions_;
++#if XE_PLATFORM_PS5
++  std::vector<xbox360ps5::hazard_upload::Span> hazard_inside_, hazard_outside_;  // fix 281
++#endif
+ 
+   // Created temporarily, only for downloading.
+   VkBuffer trace_download_buffer_ = VK_NULL_HANDLE;
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.cc
+@@ -586,6 +586,63 @@ bool VulkanSharedMemory::UploadRanges(
+   return successful;
+ }
+ 
++#if XE_PLATFORM_PS5
++// Fix 281: made valid and watched first (a later write faults and sets the hazard again), then
++// the guest's bytes copied once; inside the pieces they must be the snapshot's, outside them they
++// go up. Refused: nothing recorded, and a unit made valid for the compare is invalid again.
++uint32_t VulkanSharedMemory::UploadBatchUnitAround(
++    uint32_t unit, const std::vector<xbox360ps5::memexport_batch::Piece>& pieces,
++    uint64_t& bytes, uint64_t& regions) {
++  namespace hu = xbox360ps5::hazard_upload;
++  const uint32_t log2 = page_size_log2();
++  const uint32_t unit_start = unit << log2;
++  const uint32_t unit_size = uint32_t(1) << log2;
++  hu::SplitUnit(unit_start, unit_size, pieces, hazard_inside_, hazard_outside_);
++  Use(Usage::kTransferDestination, std::make_pair(unit_start, unit_size));
++  command_processor_.SubmitBarriers(true);
++  VkBuffer upload_buffer;
++  VkDeviceSize upload_buffer_offset, upload_buffer_size;
++  uint8_t* const mapping = upload_buffer_pool_->RequestPartial(
++      command_processor_.GetCurrentSubmission(), unit_size, unit_size, upload_buffer,
++      upload_buffer_offset, upload_buffer_size);
++  if (!mapping || upload_buffer_size < unit_size) {
++    return hu::kNoBuffer;
++  }
++  {
++    auto global_lock = xe::global_critical_region::Acquire();
++    const xbox360ps5::memexport_batch::UnitState state = BatchUnitState(unit);
++    const hu::Refusal pre = hu::Precheck(
++        state.snapshot != nullptr, memory().PhysicalReadWatchedByOthers(unit_start, unit_size),
++        BatchUnitSpecial(unit));
++    if (pre != hu::kResolved) {
++      return pre;
++    }
++    MakeRangeValid(unit_start, unit_size, true);
++    std::memcpy(mapping, memory().TranslatePhysical(unit_start), unit_size);
++    if (!hu::InsideUnchanged(mapping, state.snapshot, hazard_inside_)) {
++      InvalidateBatchUnit(unit);
++      return hu::kCpuInside;
++    }
++    SetBatchResolved(unit);
++  }
++  upload_regions_.clear();
++  for (const hu::Span& span : hazard_outside_) {
++    VkBufferCopy& region = upload_regions_.emplace_back();
++    region.srcOffset = upload_buffer_offset + span.offset;
++    region.dstOffset = VkDeviceSize(unit_start) + span.offset;
++    region.size = span.length;
++    bytes += span.length;
++  }
++  if (!upload_regions_.empty()) {
++    command_processor_.deferred_command_buffer().CmdVkCopyBuffer(
++        upload_buffer, buffer_, uint32_t(upload_regions_.size()), upload_regions_.data());
++    regions += upload_regions_.size();
++    upload_regions_.clear();
++  }
++  return hu::kResolved;
++}
++#endif
++
+ void VulkanSharedMemory::GetUsageMasks(Usage usage,
+                                        VkPipelineStageFlags& stage_mask,
+                                        VkAccessFlags& access_mask) const {
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+@@ -626,6 +626,9 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   static bool MemexportPassHook(xe::Exception* ex, uint32_t guest_virtual, bool is_write);
+   void MemexportWaitTouchServe(bool idle_point);
+   void MemexportWaitTouchRefresh();
++  // Fix 281 (xbox360ps5/memexport_hazard_upload.hpp): at the pre-flight, with the hazard set:
++  // true when every hazard unit was resolved by an upload (no close needed).
++  bool MemexportHazardUpload();
+   uint32_t MbMaxExports() const {
+     return wt_on_ ? std::max(mb_settings_.max_exports, wt_settings_.exports)
+                   : mb_settings_.max_exports;
+@@ -1341,6 +1344,10 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   uint64_t wt_last_export_submission_ = 0;
+   uint64_t wt_lazy_checked_ns_ = 0;
+   uint64_t wt_last_wait_ns_ = 0;  // fix 278e: this close's wait for the GPU
++  // Fix 281: `hazard upload` while 278 is on; the window's counters; the units of one pre-flight.
++  bool hz_on_ = false;
++  xbox360ps5::hazard_upload::Counters hz_counters_;
++  std::vector<uint32_t> hz_units_;
+   std::chrono::steady_clock::time_point wt_checked_, wt_summary_;
+ #endif
+ 
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -5546,8 +5546,8 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+     uint32_t preflight = mb::kCauseCount;
+     if (!mb_settings_.on || mb_latch_.set.load(std::memory_order_relaxed)) {
+       preflight = mb::kLifecycle;
+-    } else if (shared_memory_->BatchHazard()) {
+-      preflight = mb::kPreflightCpu;
++    } else if (shared_memory_->BatchHazard() && !MemexportHazardUpload()) {
++      preflight = mb::kPreflightCpu;  // fix 281: unless every hazard unit went up instead
+     } else if (index_buffer_info && index_buffer_info->length &&
+                mb_batch_.Overlaps(index_buffer_info->guest_base & 0x1FFFFFFF,
+                                   uint32_t(index_buffer_info->length))) {
+@@ -6503,6 +6503,14 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+     for (const mb::Range& range : ranges) {
+       shared_memory_->SetBatchPending(range.start, range.length);
+     }
++    if (shared_memory_->BatchResolvedAny()) {
++      // Fix 281: this export's new pieces in units resolved by an upload: the CPU's earlier
++      // bytes there are older than this export, which wins at the merge (as when fix 235 closed
++      // the period before it).
++      for (const mb::Piece& piece : mb_fresh_) {
++        hz_counters_.refreshed += shared_memory_->RefreshBatchSnapshots(piece.start, piece.length);
++      }
++    }
+     if (!mb_fresh_.empty()) {
+       shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
+       SubmitBarriers(true);
+@@ -9322,6 +9330,47 @@ void VulkanCommandProcessor::MemexportWaitTouchServe(bool idle_point) {
+ 
+ // Fix 278: the switch file at most once a second (logged at each change), the switch-off after
+ // a waiter gave up, and the lines every 30 s.
++// Fix 281 (xbox360ps5/memexport_hazard_upload.hpp): the hazard units (dirty, pending, not
++// resolved since their last CPU write) go up around the period's pieces, each checked against
++// its snapshot; any refusal closes as today (the hazard set again).
++bool VulkanCommandProcessor::MemexportHazardUpload() {
++  namespace hu = xbox360ps5::hazard_upload;
++  ++hz_counters_.hazards;
++  if (!hz_on_) {
++    ++hz_counters_.hazards_closed;
++    return false;
++  }
++  auto refuse = [this](uint32_t why) {
++    ++hz_counters_.refused[why < hu::kRefusalCount ? why : hu::kNoBuffer];
++    ++hz_counters_.hazards_closed;
++    shared_memory_->SetBatchHazard();
++    return false;
++  };
++  if (!BeginSubmission(true)) {
++    return refuse(hu::kNoBuffer);
++  }
++  shared_memory_->TakeBatchHazardUnits(hz_units_);
++  if (hz_units_.empty()) {
++    ++hz_counters_.no_units;
++    ++hz_counters_.hazards_closed;
++    shared_memory_->SetBatchHazard();
++    return false;
++  }
++  if (hz_units_.size() > hu::kMaxUnitsPerPreflight) {
++    return refuse(hu::kTooMany);
++  }
++  for (const uint32_t unit : hz_units_) {
++    const uint32_t why = shared_memory_->UploadBatchUnitAround(
++        unit, mb_batch_.pieces(), hz_counters_.bytes_uploaded, hz_counters_.regions);
++    if (why != hu::kResolved) {
++      return refuse(why);
++    }
++    ++hz_counters_.units_uploaded;
++  }
++  ++hz_counters_.hazards_uploaded;
++  return true;
++}
++
+ void VulkanCommandProcessor::MemexportWaitTouchRefresh() {
+   namespace mt = xbox360ps5::memexport_touch;
+   namespace wt = xbox360ps5::wait_on_touch;
+@@ -9344,8 +9393,8 @@ void VulkanCommandProcessor::MemexportWaitTouchRefresh() {
+         "waiting thread gives up after {} ms; reads outside the pending bytes (fix 278b) {}, an "
+         "early close asked after {} a deferral or {} on one page (fix 278e), a hot page {} (fix "
+         "278g); writes outside them "
+-        "into units without pending bytes (fix 278c) {}; {} places listed; {} words not "
+-        "understood; from {}",
++        "into units without pending bytes (fix 278c) {}; {} places listed; CPU-write hazards "
++        "(fix 281) {}; {} words not understood; from {}",
+         wt_settings_.on ? "on (the guest's sync points do not wait; the first touch does)"
+                         : "off (fix 235 closes as before)",
+         wt_settings_.exports, wt_settings_.lazy ? "on" : "off", wt_settings_.timeout_ms,
+@@ -9355,6 +9404,8 @@ void VulkanCommandProcessor::MemexportWaitTouchRefresh() {
+         : wt_settings_.write_pass ? "let through"
+                                   : "wait",
+         wt_settings_.places,
++        wt_settings_.hazard_upload ? "go up around the exports (hazard upload)"
++                                   : "close as today (hazard close)",
+         wt_settings_.not_understood, from);
+     if (wt_settings_.on && !wt_on_) {
+       wt_summary_ = now;
+@@ -9448,6 +9499,7 @@ void VulkanCommandProcessor::MemexportWaitTouchRefresh() {
+     mt::pass_hook.store(nullptr, std::memory_order_relaxed);  // fix 278b
+   }
+   wt_on_ = on;  // a deferral still open after "off" closes at the next draw (lifecycle)
++  hz_on_ = on && wt_settings_.hazard_upload;  // fix 281
+   if (mt::trail::On()) {
+     // Fix 278d: the heartbeat, once a second.
+     namespace tr = mt::trail;
+@@ -9473,6 +9525,7 @@ void VulkanCommandProcessor::MemexportWaitTouchRefresh() {
+   for (const std::string& line : wt::Lines(wt_window_, gate, window)) {
+     XELOGW("{}", line);
+   }
++  XELOGW("{}", xbox360ps5::hazard_upload::Line(hz_counters_, window));  // fix 281
+   {
+     // Fix 278b: the reads let through, and the code behind the touches (guest addresses).
+     xe::cpu::backend::CodeCache* const code_cache =

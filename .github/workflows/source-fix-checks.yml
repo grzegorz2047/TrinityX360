@@ -303,6 +303,7 @@ on:
       - 'tools/check-thread-reclaim.cpp'
       - 'tools/check-memexport-touch-probe.cpp'
       - 'tools/check-memexport-wait-touch.cpp'
+      - 'tools/check-memexport-hazard-upload.cpp'
       - 'tools/check-power-guard.cpp'
       - 'tools/check-memexport-batch.cpp'
       - 'tools/check-memexport-kick-idle.cpp'
