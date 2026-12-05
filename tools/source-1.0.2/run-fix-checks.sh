@@ -310,6 +310,10 @@ checks=(
   check-memexport-touch-probe.cpp  # fix 277
   check-memexport-wait-touch.cpp   # fixes 278, 278b-278g
   check-memexport-hazard-upload.cpp # fix 281
+  check-halo-preset-282.cpp        # fix 282
+  check-memexport-combined.cpp     # fix 282
+  check-memexport-decoder-table.cpp # fix 282
+  check-memexport-stop.cpp         # fix 282
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -604,6 +608,10 @@ declare -A fix_of=(
   [check-memexport-touch-probe.cpp]=277
   [check-memexport-wait-touch.cpp]=278g
   [check-memexport-hazard-upload.cpp]=281
+  [check-halo-preset-282.cpp]=282
+  [check-memexport-combined.cpp]=282
+  [check-memexport-decoder-table.cpp]=282
+  [check-memexport-stop.cpp]=282
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
 # line in build/fix-checks/<check>.includes for compile-one.sh.
