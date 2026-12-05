@@ -59,7 +59,7 @@ diff --git a/include/xbox360ps5/memexport_wait_touch.hpp b/include/xbox360ps5/me
 diff --git a/include/xbox360ps5/memexport_touch_probe.hpp b/include/xbox360ps5/memexport_touch_probe.hpp
 --- a/include/xbox360ps5/memexport_touch_probe.hpp
 +++ b/include/xbox360ps5/memexport_touch_probe.hpp
-@@ -41,6 +41,10 @@ inline std::atomic<PassHook> pass_hook{nullptr};
+@@ -41,6 +41,84 @@ inline std::atomic<PassHook> pass_hook{nullptr};
  // Fix 278c: set (under the global critical region) while fix 278 runs a store's invalidation
  // callbacks itself, so its own hook is not called for that store.
  inline bool emulating_store = false;
@@ -67,6 +67,80 @@ diff --git a/include/xbox360ps5/memexport_touch_probe.hpp b/include/xbox360ps5/m
 +// crash report: 1 the pass hook offered, 2 the JIT code checked, 3 decoded, 4 emulating, 5
 +// waiting for the close, 6 back from the wait, 7 fix 277's ring.
 +inline thread_local uint8_t hook_step = 0;
++// Fix 278d: how deep this thread is in the fault path (a fault inside the handler nests it). At
++// kMaxDepth fix 278 does nothing more for that fault and says so in the trail.
++inline thread_local uint8_t fault_depth = 0;
++inline constexpr uint8_t kMaxDepth = 4;
++struct DepthScope {
++  DepthScope() { ++fault_depth; }
++  ~DepthScope() { --fault_depth; }
++};
++
++// ---- Fix 278d: the trail (test images only) -------------------------------------------------
++// One short line per event of fix 278's fault path and of the GPU thread's deferrals and closes,
++// written at once with write() (async-signal-safe, already imported by fix 61's crash report)
++// to memexport-trail-<seconds>.txt in the data root, so the last lines survive any death of the
++// process. Active only while fix 278 is on; it stops at 64 MiB. No allocation, no locks, no
++// stdio: the fault handler may write it.
++namespace trail {
++using WriteFn = long (*)(int fd, const void* data, unsigned long size);
++inline std::atomic<WriteFn> writer{nullptr};
++inline std::atomic<int> fd{-1};
++inline std::atomic<uint64_t> bytes{0};
++inline std::atomic<uint64_t> start_ns{0};
++inline std::atomic<uint64_t> dropped{0};
++inline constexpr uint64_t kCap = uint64_t(64) << 20;
++
++struct Line {
++  char buf[256];
++  unsigned n = 0;
++  Line& Str(const char* s) {
++    while (*s && n < sizeof(buf) - 2) buf[n++] = *s++;
++    return *this;
++  }
++  Line& Hex(uint64_t v) {
++    char t[16];
++    int k = 0;
++    do {
++      const unsigned d = unsigned(v & 15);
++      t[k++] = char(d < 10 ? '0' + d : 'A' + d - 10);
++      v >>= 4;
++    } while (v && k < 16);
++    while (k && n < sizeof(buf) - 2) buf[n++] = t[--k];
++    return *this;
++  }
++  Line& Dec(uint64_t v) {
++    char t[20];
++    int k = 0;
++    do {
++      t[k++] = char('0' + v % 10);
++      v /= 10;
++    } while (v && k < 20);
++    while (k && n < sizeof(buf) - 2) buf[n++] = t[--k];
++    return *this;
++  }
++};
++inline bool On() { return fd.load(std::memory_order_relaxed) >= 0; }
++// The line's head: microseconds since the trail started, the thread, the kind, the depth and sp.
++inline Line Begin(uint64_t now_ns, uint64_t thread, const char* kind, uint64_t sp) {
++  Line l;
++  const uint64_t start = start_ns.load(std::memory_order_relaxed);
++  l.Dec(now_ns >= start ? (now_ns - start) / 1000 : 0).Str(" t").Hex(thread).Str(" ").Str(kind);
++  l.Str(" d").Dec(fault_depth).Str(" sp").Hex(sp);
++  return l;
++}
++inline void Emit(Line& l) {
++  const int f = fd.load(std::memory_order_relaxed);
++  WriteFn w = writer.load(std::memory_order_relaxed);
++  if (f < 0 || !w) return;
++  l.buf[l.n++] = '\n';
++  if (bytes.fetch_add(l.n, std::memory_order_relaxed) + l.n > kCap) {
++    dropped.fetch_add(1, std::memory_order_relaxed);
++    return;
++  }
++  w(f, l.buf, l.n);
++}
++}  // namespace trail
  
  // ---- What the fault path touches (memory.cc, mmio_handler.cc) ----------------------------
  
@@ -110,7 +184,14 @@ diff --git a/platform/ps5/crash_report.cpp b/platform/ps5/crash_report.cpp
 diff --git a/.deps/xenia-canary/src/xenia/cpu/mmio_handler.cc b/.deps/xenia-canary/src/xenia/cpu/mmio_handler.cc
 --- a/.deps/xenia-canary/src/xenia/cpu/mmio_handler.cc
 +++ b/.deps/xenia-canary/src/xenia/cpu/mmio_handler.cc
-@@ -461,9 +461,12 @@ bool MMIOHandler::ExceptionCallback(Exception* ex) {
+@@ -456,14 +456,19 @@ bool MMIOHandler::ExceptionCallback(Exception* ex) {
+     // Fix 277: the faulting instruction, for the memexport touch probe's hook.
+     xbox360ps5::memexport_touch::fault_host_pc.store(uint64_t(ex->pc()),
+                                                      std::memory_order_relaxed);
++    // Fix 278d: how deep this thread is in the fault path, until this fault is handled.
++    xbox360ps5::memexport_touch::DepthScope memexport_depth;
+     // Fix 278b/278c: a read (or, with `write-pass on`, a write) of other data on a page
+     // watched for a deferred memexport period is emulated there (no wait); anything else takes
      // the usual path below.
      if (ex->fault_address() < uint64_t(physical_membase_)) {
        if (auto pass = xbox360ps5::memexport_touch::pass_hook.load(std::memory_order_relaxed)) {
@@ -126,22 +207,84 @@ diff --git a/.deps/xenia-canary/src/xenia/cpu/mmio_handler.cc b/.deps/xenia-cana
 diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
 --- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
 +++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
-@@ -8840,6 +8840,7 @@ void VulkanCommandProcessor::DrawMemoRefresh() {
+@@ -73,6 +73,9 @@
+ #include "xenia/cpu/processor.h"           // fix 277
+ #include "xenia/cpu/thread.h"              // fix 277: guest threads
+ #include "xenia/base/exception_handler.h"   // fix 278b: the emulated reads
++#include <fcntl.h>                          // fix 278d: the trail (open, write)
++#include <pthread.h>
++#include <unistd.h>
+ #endif
+ #include "xenia/kernel/user_module.h"
+ #include "xenia/ui/vulkan/vulkan_presenter.h"
+@@ -8516,6 +8519,14 @@ void VulkanCommandProcessor::FlushMemexportBatch(uint32_t cause) {
+       xbox360ps5::wait_on_touch::Global().deferred.load(std::memory_order_relaxed);
+   if (wt_was_deferred) {
+     xbox360ps5::wait_on_touch::Global().closing.store(true, std::memory_order_relaxed);
++    if (xbox360ps5::memexport_touch::trail::On()) {  // fix 278d
++      namespace tr = xbox360ps5::memexport_touch::trail;
++      char here = 0;
++      tr::Line l = tr::Begin(xbox360ps5::frame_cost::NowNs(), uint64_t(pthread_self()), "C",
++                             uint64_t(reinterpret_cast<uintptr_t>(&here)));
++      l.Str(" close ").Str(mb::CauseName(cause)).Str(" pieces").Dec(mb_batch_.pieces().size());
++      tr::Emit(l);
++    }
+   }
+   const uint64_t wt_wait_before = mb_stats_.wait_ns;
+   ++mb_stats_.closes[cause < mb::kCauseCount ? cause : mb::kLifecycle];
+@@ -8725,6 +8736,15 @@ void VulkanCommandProcessor::FlushMemexportBatch(uint32_t cause) {
+   if (XE_UNLIKELY(wt_was_deferred)) {
+     xbox360ps5::wait_on_touch::NoteDeferredClose(wt_window_, cause);
+     xbox360ps5::wait_on_touch::Closed(xbox360ps5::wait_on_touch::Global());
++    if (xbox360ps5::memexport_touch::trail::On()) {  // fix 278d
++      namespace tr = xbox360ps5::memexport_touch::trail;
++      char here = 0;
++      tr::Line l = tr::Begin(xbox360ps5::frame_cost::NowNs(), uint64_t(pthread_self()), "c",
++                             uint64_t(reinterpret_cast<uintptr_t>(&here)));
++      l.Str(" closed ").Str(mb::CauseName(cause)).Str(" waited_us")
++          .Dec((mb_stats_.wait_ns - wt_wait_before) / 1000);
++      tr::Emit(l);
++    }
+   }
+   mb_batch_.Reset();
+   mb_exports_.clear();
+@@ -8840,6 +8860,20 @@ void VulkanCommandProcessor::DrawMemoRefresh() {
  // it arms one-shot read watches that only it hears, counts, and logs; it closes, waits,
  // delivers and invalidates nothing itself.
  // In the fault handler, under the global critical region: only noted in the ring.
 +static bool WtJitCode(uint64_t pc, uint8_t* out16);  // fix 278d, below
++// Fix 278d: one trail line of the fault path (memexport_touch::trail; async-signal-safe).
++static void WtTrail(const char* kind, uint64_t pc, uint32_t address, bool is_write,
++                    const char* what) {
++  namespace tr = xbox360ps5::memexport_touch::trail;
++  if (!tr::On()) {
++    return;
++  }
++  char here = 0;
++  tr::Line l = tr::Begin(xbox360ps5::frame_cost::NowNs(), uint64_t(pthread_self()), kind,
++                         uint64_t(reinterpret_cast<uintptr_t>(&here)));
++  l.Str(" pc").Hex(pc).Str(" a").Hex(address).Str(is_write ? " w " : " r ").Str(what);
++  tr::Emit(l);
++}
  void VulkanCommandProcessor::MemexportTouchHook(uint32_t address, bool is_write, bool fault) {
    namespace mt = xbox360ps5::memexport_touch;
    {
-@@ -8858,7 +8859,17 @@ void VulkanCommandProcessor::MemexportTouchHook(uint32_t address, bool is_write,
+@@ -8858,7 +8892,26 @@ void VulkanCommandProcessor::MemexportTouchHook(uint32_t address, bool is_write,
        // Fix 278b: inside the pending bytes, or outside them on a watched page; and the code.
        const bool inside = wt::Overlaps(wt::PendingSnapshot(), address, 1);
        const uint64_t pc = mt::fault_host_pc.load(std::memory_order_relaxed);
 -      const wt::TouchResult result = wt::Touch(
 +      wt::TouchResult result = wt::TouchResult::kNotDeferred;
 +      mt::hook_step = 5;
-+      if (!gpu && xe::global_critical_region::mutex().depth_held() > 1) {
++      const uint64_t trail_pc = fault ? mt::fault_host_pc.load(std::memory_order_relaxed) : 0;
++      const uint64_t wait_start = xbox360ps5::frame_cost::NowNs();
++      if (!gpu && mt::fault_depth >= mt::kMaxDepth) {
++        // Fix 278d: nested 4 deep in the fault path: no wait, 278 off for the run.
++        WtTrail("W", trail_pc, address, is_write, "nested 4, refused");
++        gate.latch.store(true, std::memory_order_relaxed);
++        gate.request.store(true, std::memory_order_relaxed);
++      } else if (!gpu && xe::global_critical_region::mutex().depth_held() > 1) {
++        WtTrail("W", trail_pc, address, is_write, "global lock held before, no wait");
 +        // Fix 278d: this thread held the global lock before the fault, so letting it go once
 +        // here would not let the GPU thread close: no wait (the access goes on as without fix
 +        // 278), and 278 switches off for the run at once.
@@ -149,20 +292,35 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
 +        gate.latch.store(true, std::memory_order_relaxed);
 +        gate.request.store(true, std::memory_order_relaxed);
 +      } else {
++      WtTrail("W", trail_pc, address, is_write, gpu ? "GPU thread" : "wait");
 +      result = wt::Touch(
            gate, gpu, uint64_t(wt::timeout_ms.load(std::memory_order_relaxed)) * 1000000ull,
            [] { xe::global_critical_region::mutex().unlock(); },
            [] { xe::global_critical_region::mutex().lock(); },
-@@ -8870,6 +8881,8 @@ void VulkanCommandProcessor::MemexportTouchHook(uint32_t address, bool is_write,
+@@ -8870,6 +8923,22 @@ void VulkanCommandProcessor::MemexportTouchHook(uint32_t address, bool is_write,
                std::this_thread::sleep_for(std::chrono::microseconds(50));
              }
            });
 +      }
 +      mt::hook_step = 6;
++      if (xbox360ps5::memexport_touch::trail::On()) {
++        namespace tr = xbox360ps5::memexport_touch::trail;
++        char here = 0;
++        tr::Line l = tr::Begin(xbox360ps5::frame_cost::NowNs(), uint64_t(pthread_self()), "w",
++                               uint64_t(reinterpret_cast<uintptr_t>(&here)));
++        l.Str(" a").Hex(address)
++            .Str(result == wt::TouchResult::kWaited      ? " waited "
++                 : result == wt::TouchResult::kTimedOut  ? " gave up "
++                 : result == wt::TouchResult::kGpuThread ? " GPU thread "
++                                                         : " no wait ")
++            .Dec((xbox360ps5::frame_cost::NowNs() - wait_start) / 1000)
++            .Str(" us");
++        tr::Emit(l);
++      }
        if (result == wt::TouchResult::kWaited) {
          (inside ? gate.waits_inside : gate.waits_outside).fetch_add(1, std::memory_order_relaxed);
          // Fix 278c: a write that waited, by unit: (b) the unit holds pending bytes, (a) not.
-@@ -8880,8 +8893,10 @@ void VulkanCommandProcessor::MemexportTouchHook(uint32_t address, bool is_write,
+@@ -8880,8 +8949,10 @@ void VulkanCommandProcessor::MemexportTouchHook(uint32_t address, bool is_write,
            (unit_b ? gate.waits_write_b : gate.waits_write_a)
                .fetch_add(1, std::memory_order_relaxed);
          }
@@ -174,7 +332,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
              ++(inside ? slot->waited_inside : slot->waited_outside);
              if (is_write) ++(unit_b ? slot->waited_write_b : slot->waited_write_a);
            }
-@@ -8889,6 +8904,7 @@ void VulkanCommandProcessor::MemexportTouchHook(uint32_t address, bool is_write,
+@@ -8889,6 +8960,7 @@ void VulkanCommandProcessor::MemexportTouchHook(uint32_t address, bool is_write,
        }
      }
    }
@@ -182,7 +340,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
    mt::Event e;
    e.address = address;
    e.write = is_write ? 1 : 0;
-@@ -8900,6 +8916,7 @@ void VulkanCommandProcessor::MemexportTouchHook(uint32_t address, bool is_write,
+@@ -8900,6 +8972,7 @@ void VulkanCommandProcessor::MemexportTouchHook(uint32_t address, bool is_write,
    e.host_pc = fault ? pc : 0;
    e.ns = xbox360ps5::frame_cost::NowNs();
    mt::GlobalRing().Push(e);
@@ -190,7 +348,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
  }
  
  // Right after fix 235 put a closed period's bytes in guest memory, before the guest learns of
-@@ -8980,6 +8997,29 @@ void VulkanCommandProcessor::MemexportTouchSelftest(
+@@ -8980,6 +9053,29 @@ void VulkanCommandProcessor::MemexportTouchSelftest(
  // protected): the register is written and the instruction skipped, and the page stays watched.
  // Anything else returns false and takes the usual path (which waits for the close).
  static xe::Memory* wt_pass_memory = nullptr;
@@ -220,22 +378,35 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
  bool VulkanCommandProcessor::MemexportPassHook(xe::Exception* ex, uint32_t guest_virtual,
                                                 bool is_write) {
    namespace mt = xbox360ps5::memexport_touch;
-@@ -8989,7 +9029,13 @@ bool VulkanCommandProcessor::MemexportPassHook(xe::Exception* ex, uint32_t guest
+@@ -8989,7 +9085,18 @@ bool VulkanCommandProcessor::MemexportPassHook(xe::Exception* ex, uint32_t guest
    if (!memory || !gate.deferred.load(std::memory_order_seq_cst)) {
      return false;
    }
 -  const uint8_t* const code = reinterpret_cast<const uint8_t*>(ex->pc());
 +  mt::hook_step = 2;
++  if (mt::fault_depth >= mt::kMaxDepth) {
++    WtTrail("P", ex->pc(), guest_virtual, is_write, "nested 4, refused");  // fix 278d
++    return false;
++  }
 +  uint8_t code[16];
 +  if (!WtJitCode(ex->pc(), code)) {
 +    gate.not_jit.fetch_add(1, std::memory_order_relaxed);  // host code: the usual path
++    WtTrail("P", ex->pc(), guest_virtual, is_write, "not JIT, refused");
 +    return false;
 +  }
 +  mt::hook_step = 3;
    wt::Access access;
    const bool decoded =
        is_write ? wt::DecodeStore(code, &access) : wt::DecodeLoad(code, &access);
-@@ -9041,6 +9087,7 @@ bool VulkanCommandProcessor::MemexportPassHook(xe::Exception* ex, uint32_t guest
+@@ -9017,6 +9124,7 @@ bool VulkanCommandProcessor::MemexportPassHook(xe::Exception* ex, uint32_t guest
+           : wt::PassRead(true, false, decoded, crosses, probe_only, physical, access.size,
+                          wt::PendingSnapshot(), passes, limit);
+   wt::PcSlot* const slot = wt::Pcs().Find(ex->pc(), code);
++  WtTrail("P", ex->pc(), guest_virtual, is_write, wt::PassName(pass));  // fix 278d
+   if (pass != wt::Pass::kPassed) {
+     switch (pass) {
+       case wt::Pass::kInside:
+@@ -9041,6 +9149,7 @@ bool VulkanCommandProcessor::MemexportPassHook(xe::Exception* ex, uint32_t guest
      if (slot && size_t(pass) < slot->refused.size()) ++slot->refused[size_t(pass)];
      return false;
    }
@@ -243,7 +414,23 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
    if (is_write) {
      // Fix 278c: a store into a unit with no pending bytes. First the invalidation callbacks for
      // its exact bytes, as a write fault runs them (the shared memory drops its copy of the unit,
-@@ -9203,10 +9250,12 @@ void VulkanCommandProcessor::MemexportWaitTouchRefresh() {
+@@ -9117,6 +9226,15 @@ bool VulkanCommandProcessor::MemexportDefer(uint32_t cause, uint32_t address, ui
+   }
+   if (!was) {
+     ++wt_window_.deferrals;
++    if (xbox360ps5::memexport_touch::trail::On()) {  // fix 278d
++      namespace tr = xbox360ps5::memexport_touch::trail;
++      char here = 0;
++      tr::Line l = tr::Begin(xbox360ps5::frame_cost::NowNs(), uint64_t(pthread_self()), "D",
++                             uint64_t(reinterpret_cast<uintptr_t>(&here)));
++      l.Str(" defer ").Str(mb::CauseName(cause)).Str(" gen").Dec(gate.defer_gen.load())
++          .Str(" pieces").Dec(pieces.size()).Str(" bytes").Dec(mb_batch_.bytes());
++      tr::Emit(l);
++    }
+   }
+   ++wt_window_.deferred[cause < mb::kCauseCount ? cause : mb::kLifecycle];
+   return true;
+@@ -9203,10 +9321,12 @@ void VulkanCommandProcessor::MemexportWaitTouchRefresh() {
        wt_latch_logged_ = true;
        XELOGE(
            "Memexport wait on touch (fix 278): switched off for this run: a waiting thread gave "
@@ -259,7 +446,35 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
      }
      on = false;
    }
-@@ -9219,6 +9268,10 @@ void VulkanCommandProcessor::MemexportWaitTouchRefresh() {
+@@ -9215,15 +9335,58 @@ void VulkanCommandProcessor::MemexportWaitTouchRefresh() {
+                         std::memory_order_relaxed);
+   gate.write_pass.store(wt_settings_.write_pass, std::memory_order_relaxed);  // fix 278c
+   gate.unit_log2.store(shared_memory_->batch_unit_log2(), std::memory_order_relaxed);
++  if (on && !mt::trail::On()) {
++    // Fix 278d: the trail, for the run (memexport-trail-<seconds>.txt in the data root).
++    const long long seconds = std::chrono::duration_cast<std::chrono::seconds>(
++                                  std::chrono::system_clock::now().time_since_epoch())
++                                  .count();
++    const std::string path = std::string(XBOX360PS5_DATA_ROOT "/memexport-trail-") +
++                             std::to_string(seconds) + ".txt";
++    const int trail_fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
++    if (trail_fd >= 0) {
++      mt::trail::writer.store(
++          [](int f, const void* data, unsigned long size) -> long {
++            return long(::write(f, data, size_t(size)));
++          },
++          std::memory_order_relaxed);
++      mt::trail::start_ns.store(xbox360ps5::frame_cost::NowNs(), std::memory_order_relaxed);
++      mt::trail::fd.store(trail_fd, std::memory_order_relaxed);
++      XELOGW("Memexport wait on touch (fix 278d): trail {} (one line per fault-path event, "
++             "stops at 64 MiB)",
++             path);
++    } else {
++      XELOGW("Memexport wait on touch (fix 278d): the trail {} could not be opened (errno {})",
++             path, errno);
++    }
++  }
+   if (on) {
      mt::used.store(true, std::memory_order_relaxed);
      mt::hook.store(&VulkanCommandProcessor::MemexportTouchHook, std::memory_order_relaxed);
      wt_pass_memory = memory_;
@@ -270,3 +485,23 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
      mt::pass_hook.store(&VulkanCommandProcessor::MemexportPassHook, std::memory_order_relaxed);
    } else {
      mt::pass_hook.store(nullptr, std::memory_order_relaxed);  // fix 278b
+   }
+   wt_on_ = on;  // a deferral still open after "off" closes at the next draw (lifecycle)
++  if (mt::trail::On()) {
++    // Fix 278d: the heartbeat, once a second.
++    namespace tr = mt::trail;
++    char here = 0;
++    tr::Line l = tr::Begin(xbox360ps5::frame_cost::NowNs(), uint64_t(pthread_self()), "H",
++                           uint64_t(reinterpret_cast<uintptr_t>(&here)));
++    l.Str(on ? " on" : " off").Str(" deferred").Dec(gate.deferred.load() ? 1 : 0)
++        .Str(" gen").Dec(gate.defer_gen.load()).Str(" closed").Dec(gate.closed_gen.load())
++        .Str(" request").Dec(gate.request.load() ? 1 : 0).Str(" latch")
++        .Dec(gate.latch.load() ? 1 : 0).Str(" passes").Dec(gate.deferral_passes.load())
++        .Str(" not_jit").Dec(gate.not_jit.load()).Str(" nested_lock")
++        .Dec(gate.nested_lock.load()).Str(" bytes").Dec(tr::bytes.load())
++        .Str(" dropped").Dec(tr::dropped.load());
++    tr::Emit(l);
++  }
+   if (!wt_on_) {
+     return;
+   }

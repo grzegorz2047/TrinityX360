@@ -28,6 +28,8 @@
 //      fix 235's real MergePiece fuzzed 3000 times: it never writes outside its piece;
 //  (k) fix 278d: the forms 278c decoded wrongly are refused; only JIT code is decoded, read no
 //      further than its function; no wait under a nested global lock; the crash report's step;
+//  (l) fix 278d's trail: the line format, a long line cut, zero, the 64 MiB stop, the depth
+//      scope; the tree's trail points;
 //  (h) the assembled tree: the dispatch by owner bits, the coverage test in the four views, the
 //      sync point deferring after the serve and before the close, the deferral order (start,
 //      arm, check), the close releasing waiters only after the merge (and on a failed wait),
@@ -953,6 +955,49 @@ void CheckStores() {
   Expect(merges == 3000, "(j) 3000 merges fuzzed");
 }
 
+// ---- (l) fix 278d: the trail -----------------------------------------------------------------
+std::string trail_out;
+long TrailWrite(int, const void* data, unsigned long size) {
+  trail_out.append(static_cast<const char*>(data), size);
+  return long(size);
+}
+
+void CheckTrail() {
+  namespace tr = mt::trail;
+  Expect(!tr::On(), "(l) the trail is off until fix 278 opens it");
+  tr::Line off = tr::Begin(1000, 1, "X", 2);
+  tr::Emit(off);  // no fd: nothing, no crash
+  tr::writer = &TrailWrite;
+  tr::start_ns = 1000000;
+  tr::fd = 3;
+  {
+    mt::DepthScope a;
+    mt::DepthScope b;
+    tr::Line l = tr::Begin(3500000, 0xABC, "P", 0x7FFF1234);
+    l.Str(" pc").Hex(0x2B0001234).Str(" a").Hex(0xA3A44100).Str(" r ").Str("passed");
+    tr::Emit(l);
+  }
+  Expect(mt::fault_depth == 0, "(l) the depth scope unwinds");
+  Expect(trail_out == "2500 tABC P d2 sp7FFF1234 pc2B0001234 aA3A44100 r passed\n",
+         "(l) a trail line: " + trail_out);
+  tr::Line big = tr::Begin(0, 0, "Z", 0);
+  for (int i = 0; i < 100; ++i) big.Str("0123456789");
+  Expect(big.n <= sizeof(big.buf) - 2, "(l) a long line is cut, never overflows");
+  tr::Line zero = tr::Begin(0, 0, "Z", 0);
+  zero.Hex(0).Dec(0);
+  Expect(std::string(zero.buf, zero.n).find(" sp0") != std::string::npos,
+         "(l) zero prints as 0");
+  trail_out.clear();
+  tr::bytes = tr::kCap - 10;
+  tr::Line l2 = tr::Begin(0, 0, "Q", 0);
+  tr::Emit(l2);
+  Expect(trail_out.empty() && tr::dropped == 1, "(l) at 64 MiB the trail stops and counts");
+  tr::fd = -1;
+  tr::bytes = 0;
+  tr::dropped = 0;
+  tr::writer = nullptr;
+}
+
 std::string Body(const std::string& text, const std::string& signature) {
   const size_t at = text.find(signature);
   if (at == std::string::npos) return std::string();
@@ -1125,6 +1170,29 @@ void CheckTree() {
            "xbox360ps5::memexport_touch::hook_step = 0;", "return true;",
            "xbox360ps5::memexport_touch::hook_step = 0;"},
           "fix 278d: the step marker around the pass hook");
+  // Fix 278d: the trail.
+  InOrder(mmio,
+          {"fault_host_pc.store(", "xbox360ps5::memexport_touch::DepthScope memexport_depth;",
+           "xbox360ps5::memexport_touch::hook_step = 1;"},
+          "fix 278d: the fault path's depth for the whole fault");
+  InOrder(Body(vk, "bool VulkanCommandProcessor::MemexportPassHook("),
+          {"if (mt::fault_depth >= mt::kMaxDepth) {", "\"nested 4, refused\"", "return false;",
+           "if (!WtJitCode(ex->pc(), code)) {", "\"not JIT, refused\"", "return false;",
+           "WtTrail(\"P\", ex->pc(), guest_virtual, is_write, wt::PassName(pass));"},
+          "fix 278d: the pass hook's trail and nesting guard");
+  InOrder(Body(vk, "void VulkanCommandProcessor::MemexportTouchHook("),
+          {"if (!gpu && mt::fault_depth >= mt::kMaxDepth) {", "\"nested 4, refused\"",
+           "\"global lock held before, no wait\"", "gpu ? \"GPU thread\" : \"wait\"",
+           "result = wt::Touch(", "\"w\",", "\" waited \"", "tr::Emit(l);"},
+          "fix 278d: the touch hook's trail and nesting guard");
+  InOrder(Body(vk, "void VulkanCommandProcessor::MemexportWaitTouchRefresh() {"),
+          {"if (on && !mt::trail::On()) {", "\"/memexport-trail-\"",
+           "O_WRONLY | O_CREAT | O_APPEND", "mt::trail::fd.store(trail_fd", "\"H\"",
+           "tr::Emit(l);"},
+          "fix 278d: the trail opens with 278 on; the heartbeat");
+  Expect(vk.find("\"D\",") != std::string::npos && vk.find("\"C\",") != std::string::npos &&
+             vk.find("\"c\",") != std::string::npos,
+         "(h) fix 278d: deferral, close and closed lines from the GPU thread");
   InOrder(Body(mem, "static void MemexportTouchNotify("),
           {"if (!owners.any_probe || xbox360ps5::memexport_touch::emulating_store) {"},
           "fix 278c: the emulated store's own callbacks do not reach the hook");
@@ -1158,6 +1226,7 @@ int main() {
   CheckLines();
   CheckPass();
   CheckStores();
+  CheckTrail();
   CheckTree();
   if (failures) {
     std::printf("check-memexport-wait-touch: %d failures\n", failures);
