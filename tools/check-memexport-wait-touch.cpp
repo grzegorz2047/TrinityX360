@@ -21,6 +21,11 @@
 //      sign extension, 16-bit merge), the pass decision, the snapshot's overflow, the limit, the
 //      code table and the third line; the model above also lets reads of other data through
 //      (and catches a pass that does not know the pending bytes);
+//  (j) fix 278c: write-pass and places; the store decoder (the two MOVBE stores Halo: Reach
+//      waited on, MOV, MOV m8 with AH-BH, immediates) and what it refuses (lock, xchg, RMW,
+//      vector); the bytes a store writes; byte loads; PassWrite against a brute-force reading of
+//      the rule in 200000 random cases (a passed store never meets a unit with pending bytes);
+//      fix 235's real MergePiece fuzzed 3000 times: it never writes outside its piece;
 //  (h) the assembled tree: the dispatch by owner bits, the coverage test in the four views, the
 //      sync point deferring after the serve and before the close, the deferral order (start,
 //      arm, check), the close releasing waiters only after the merge (and on a failed wait),
@@ -703,7 +708,7 @@ void CheckPass() {
   Expect(wt::PassRead(false, false, true, false, true, header, 4, snap, 0, 512) ==
                  wt::Pass::kNotDeferred &&
              wt::PassRead(true, true, true, false, true, header, 4, snap, 0, 512) ==
-                 wt::Pass::kOther &&
+                 wt::Pass::kWriteOff &&
              wt::PassRead(true, false, false, false, true, header, 4, snap, 0, 512) ==
                  wt::Pass::kUndecodable &&
              wt::PassRead(true, false, true, true, true, header, 4, snap, 0, 512) ==
@@ -726,23 +731,217 @@ void CheckPass() {
   wt::BeginDeferral(g);
   Expect(g.deferral_passes == 0, "(i) a new deferral starts its own count");
   wt::PcTable t;
-  const uint8_t code[8] = {0x0F, 0x38, 0xF0, 0x0C, 0x02, 0x90, 0x90, 0x90};
+  const uint8_t code[12] = {0x0F, 0x38, 0xF0, 0x0C, 0x02, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
   for (uint64_t pc = 1; pc <= wt::PcTable::kSlots + 2; ++pc) t.Find(pc, code);
-  ++t.Find(1, code)->passed;
-  ++t.Find(1, code)->passed;
+  ++t.Find(1, code)->passed_loads;
+  ++t.Find(1, code)->passed_loads;
   ++t.Find(2, code)->waited_outside;
+  ++t.Find(2, code)->waited_write_b;
+  t.Find(3, code)->refused[size_t(wt::Pass::kUndecodable)] = 7;
+  t.Find(3, code)->refused[size_t(wt::Pass::kUnitPending)] = 1;
   g.passed = 5;
+  g.passed_stores = 1;
   g.not_passed_inside = 1;
-  const std::string line =
-      wt::PassLine(g, t, 30.0, [](uint64_t pc) { return "pc" + std::to_string(pc); });
-  Expect(line.rfind("Memexport wait on touch (fix 278b), last 30 s: reads outside the pending "
-                    "bytes let through without a wait 5; not let through: inside 1, not a load "
-                    "it decodes 0, a write, a page crossing or a shared page 0, over the limit "
-                    "0; code: pc1 passed 2, waited inside 0, outside 0 (bytes 0F 38 F0 0C 02 90 "
-                    "90 90); pc2 passed 0, waited inside 0, outside 1 (bytes",
-                    0) == 0 &&
-             line.find("; 2 others") != std::string::npos && t.used == 0 && g.passed == 0,
-         "(i) the third line, most first, and the counts start over: " + line);
+  g.waits_write_b = 1;
+  const std::vector<std::string> lines =
+      wt::PassLines(g, t, 30.0, 3, [](uint64_t pc) { return "pc" + std::to_string(pc); });
+  Expect(lines.size() == 4, "(i) the third line and three places");
+  if (lines.size() == 4) {
+    Expect(lines[0] ==
+               "Memexport wait on touch (fix 278c), last 30 s: let through without a wait: reads "
+               "4, writes 1; not let through: inside the pending bytes 1, not an access it "
+               "decodes 0, a page crossing or a shared page 0, over the limit 0, a write with "
+               "write-pass off 0, a write into a unit with pending bytes 0; writes that waited: "
+               "into a unit without pending bytes 0, into a unit with pending bytes 1; 32 places, "
+               "2 more not kept",
+           "(i) the third line: " + lines[0]);
+    Expect(lines[1] ==
+               "Memexport wait on touch (fix 278c), place 1: pc3: let through reads 0, writes 0; "
+               "waited inside 0, outside 0 (writes into a unit without pending bytes 0, with 0); "
+               "not let through: not decoded 7, unit with pending bytes 1; bytes 0F 38 F0 0C 02 "
+               "90 90 90 90 90 90 90",
+           "(i) the refused place comes first (most faults): " + lines[1]);
+    Expect(lines[2].find("place 2: pc1: let through reads 2, writes 0;") != std::string::npos &&
+               lines[3].find("place 3: pc2: let through reads 0, writes 0; waited inside 0, "
+                             "outside 1 (writes into a unit without pending bytes 0, with 1); "
+                             "not let through: none;") != std::string::npos,
+           "(i) the other places: " + lines[2] + " | " + lines[3]);
+  }
+  Expect(t.used == 0 && g.passed == 0 && g.waits_write_b == 0, "(i) the counts start over");
+}
+
+// ---- (j) fix 278c: stores ------------------------------------------------------------------
+wt::Access A(std::vector<uint8_t> bytes, bool store, bool* ok) {
+  bytes.resize(16, 0x90);
+  wt::Access a;
+  *ok = store ? wt::DecodeStore(bytes.data(), &a) : wt::DecodeLoad(bytes.data(), &a);
+  return a;
+}
+
+void CheckStores() {
+  Expect(!P("on").write_pass && P("on write-pass on").write_pass && P("places 3").places == 3 &&
+             P("places 99").places == 16 && P("on").places == 8,
+         "(j) write-pass off by default, places 8 (0-16)");
+  bool ok = false;
+  // The two stores seen in Halo: Reach (278b console run).
+  wt::Access a = A({0x44, 0x0F, 0x38, 0xF1, 0x24, 0x07}, true, &ok);  // movbe [rdi+rax], r12d
+  Expect(ok && a.store && a.length == 6 && a.size == 4 && a.byte_swap && a.reg == 12 &&
+             a.has_base && a.base == 7 && a.has_index && a.index == 0,
+         "(j) 44 0F 38 F1 24 07: movbe [rdi+rax], r12d");
+  a = A({0x44, 0x0F, 0x38, 0xF1, 0x2C, 0x07}, true, &ok);
+  Expect(ok && a.reg == 13 && a.size == 4, "(j) 44 0F 38 F1 2C 07: movbe [rdi+rax], r13d");
+  Expect(!A({0x44, 0x0F, 0x38, 0xF1, 0x24, 0x07}, false, &ok).store && !ok,
+         "(j) a store is not a load");
+  a = A({0x48, 0x0F, 0x38, 0xF1, 0x0C, 0x02}, true, &ok);
+  Expect(ok && a.size == 8, "(j) movbe m64");
+  a = A({0x66, 0x0F, 0x38, 0xF1, 0x0C, 0x02}, true, &ok);
+  Expect(ok && a.size == 2, "(j) movbe m16");
+  a = A({0x89, 0x0C, 0x02}, true, &ok);
+  Expect(ok && a.size == 4 && !a.byte_swap && a.length == 3, "(j) mov m32, ecx");
+  a = A({0x88, 0x0C, 0x02}, true, &ok);
+  Expect(ok && a.size == 1 && a.reg == 1 && !a.high8, "(j) mov m8, cl");
+  a = A({0x88, 0x24, 0x02}, true, &ok);
+  Expect(ok && a.reg == 0 && a.high8, "(j) mov m8, ah (no REX)");
+  a = A({0x40, 0x88, 0x34, 0x02}, true, &ok);
+  Expect(ok && a.reg == 6 && !a.high8, "(j) mov m8, sil (REX)");
+  a = A({0xC7, 0x04, 0x02, 0x78, 0x56, 0x34, 0x12}, true, &ok);
+  Expect(ok && a.has_imm && a.imm == 0x12345678 && a.size == 4 && a.length == 7,
+         "(j) mov m32, imm32");
+  a = A({0x48, 0xC7, 0x04, 0x02, 0xFE, 0xFF, 0xFF, 0xFF}, true, &ok);
+  Expect(ok && a.size == 8 && a.imm == 0xFFFFFFFFFFFFFFFEull && a.length == 8,
+         "(j) mov m64, imm32 sign-extended");
+  a = A({0x66, 0xC7, 0x44, 0x02, 0x10, 0x34, 0x12}, true, &ok);
+  Expect(ok && a.size == 2 && a.imm == 0x1234 && a.length == 7 && a.displacement == 0x10,
+         "(j) mov m16, imm16 with disp8");
+  a = A({0xC6, 0x04, 0x02, 0xAB}, true, &ok);
+  Expect(ok && a.size == 1 && a.imm == 0xAB && a.length == 4, "(j) mov m8, imm8");
+  a = A({0x8A, 0x0C, 0x02}, false, &ok);
+  Expect(ok && !a.store && a.size == 1 && a.dest_bits == 8 && a.reg == 1, "(j) mov cl, m8");
+  a = A({0x8A, 0x3C, 0x02}, false, &ok);
+  Expect(ok && a.reg == 3 && a.high8, "(j) mov bh, m8 (no REX)");
+  const std::vector<std::vector<uint8_t>> refused = {
+      {0xF0, 0x0F, 0xB1, 0x0C, 0x02},  // lock cmpxchg (the guest's stwcx)
+      {0x87, 0x0C, 0x02},              // xchg (locked)
+      {0xC7, 0x0C, 0x02, 0, 0, 0, 0},  // C7 /1: not a mov
+      {0x01, 0x0C, 0x02},              // add m32, ecx (read-modify-write)
+      {0xC5, 0xFA, 0x11, 0x04, 0x02},  // vmovss m32, xmm0
+      {0xC5, 0xF9, 0x7F, 0x04, 0x02},  // vmovdqa m128, xmm0
+      {0x66, 0x88, 0x0C, 0x02},        // 66 with an 8-bit store
+      {0x89, 0xC1},                    // mov ecx, eax
+  };
+  for (size_t i = 0; i < refused.size(); ++i) {
+    A(refused[i], true, &ok);
+    Expect(!ok, "(j) not a store it lets through: case " + std::to_string(i));
+  }
+  // The bytes a store writes.
+  uint64_t regs[16] = {};
+  regs[0] = 0x1122334455667788ull;  // rax
+  regs[12] = 0xAABBCCDDull;
+  uint8_t out[8] = {};
+  a = A({0x44, 0x0F, 0x38, 0xF1, 0x24, 0x07}, true, &ok);
+  wt::StoreBytes(a, regs, out);
+  Expect(out[0] == 0xAA && out[1] == 0xBB && out[2] == 0xCC && out[3] == 0xDD,
+         "(j) movbe m32, r12d: big-endian in memory");
+  a = A({0x88, 0x24, 0x02}, true, &ok);  // mov m8, ah
+  wt::StoreBytes(a, regs, out);
+  Expect(out[0] == 0x77, "(j) mov m8, ah: bits 8-15");
+  a = A({0x89, 0x0C, 0x02}, true, &ok);
+  regs[1] = 0x12345678;
+  wt::StoreBytes(a, regs, out);
+  Expect(out[0] == 0x78 && out[3] == 0x12, "(j) mov m32, ecx: as the register");
+  a = A({0x66, 0xC7, 0x44, 0x02, 0x10, 0x34, 0x12}, true, &ok);
+  wt::StoreBytes(a, regs, out);
+  Expect(out[0] == 0x34 && out[1] == 0x12, "(j) mov m16, imm16");
+  a = A({0x8A, 0x3C, 0x02}, false, &ok);  // mov bh, m8
+  const uint8_t b5[1] = {0x5A};
+  Expect(wt::LoadResult(a, b5, 0xFFFFFFFFFFFFFFFFull) == 0xFFFFFFFFFFFF5AFFull,
+         "(j) mov bh, m8: only bits 8-15 change");
+  a = A({0x8A, 0x0C, 0x02}, false, &ok);
+  Expect(wt::LoadResult(a, b5, 0xFFFFFFFFFFFFFFFFull) == 0xFFFFFFFFFFFFFF5Aull,
+         "(j) mov cl, m8: only bits 0-7 change");
+  // The decision, against a brute-force reading of the rule.
+  wt::Snapshot snap;
+  snap.Publish(std::vector<mb::Range>{{0x03A44380, 0x8C000}});
+  Expect(wt::PassWrite(true, true, true, false, true, 0x03AD2000, 4, 12, snap, 0, 512) ==
+                 wt::Pass::kPassed &&
+             wt::PassWrite(true, true, true, false, true, 0x03AD0400, 4, 12, snap, 0, 512) ==
+                 wt::Pass::kUnitPending &&
+             wt::PassWrite(true, true, true, false, true, 0x03A44100, 4, 12, snap, 0, 512) ==
+                 wt::Pass::kUnitPending &&
+             wt::PassWrite(true, true, true, false, true, 0x03A50000, 4, 12, snap, 0, 512) ==
+                 wt::Pass::kInside &&
+             wt::PassWrite(true, false, true, false, true, 0x03AD2000, 4, 12, snap, 0, 512) ==
+                 wt::Pass::kWriteOff &&
+             wt::PassWrite(true, true, true, false, true, 0x03AD2000, 4, 12, snap, 512, 512) ==
+                 wt::Pass::kBudget &&
+             wt::PassWrite(false, true, true, false, true, 0x03AD2000, 4, 12, snap, 0, 512) ==
+                 wt::Pass::kNotDeferred,
+         "(j) Halo's piece: a free unit passes, the units at both ends wait, inside waits");
+  std::mt19937 rng(278);
+  uint64_t passed = 0, checked = 0;
+  for (int n = 0; n < 200000; ++n) {
+    wt::Snapshot s;
+    std::vector<mb::Range> pieces;
+    const uint32_t count = 1 + rng() % 4;
+    for (uint32_t i = 0; i < count; ++i) {
+      pieces.push_back({uint32_t(rng() % 0x40000), uint32_t(1 + rng() % 0x3000)});
+    }
+    s.Publish(pieces);
+    const uint32_t size = 1u << (rng() % 4);
+    const uint32_t address = uint32_t(rng() % 0x44000);
+    const wt::Pass p = wt::PassWrite(true, true, true, false, true, address, size, 12, s, 0, 512);
+    bool bytes_pending = false, unit_pending = false;
+    const uint32_t ufirst = address & ~0xFFFu, ulast = ((address + size - 1) & ~0xFFFu) + 0x1000;
+    for (const mb::Range& r : pieces) {
+      if (address < r.start + r.length && r.start < address + size) bytes_pending = true;
+      if (ufirst < r.start + r.length && r.start < ulast) unit_pending = true;
+    }
+    ++checked;
+    if (p == wt::Pass::kPassed) {
+      ++passed;
+      Expect(!bytes_pending && !unit_pending, "(j) a passed store never meets a pending unit");
+    }
+    if (!unit_pending) {
+      Expect(p == wt::Pass::kPassed, "(j) a store into a free unit passes");
+    }
+  }
+  Expect(passed > 1000 && passed < checked, "(j) the fuzz covers both answers");
+  // Fix 235's merge stores only inside its piece: fuzzed with the real MergePiece, clean and dirty
+  // units, the bytes around the piece (in the same units) never change.
+  uint64_t merges = 0;
+  for (int n = 0; n < 3000; ++n) {
+    const uint32_t unit_log2 = 12;
+    std::vector<uint8_t> guest(0x4000), before(0x4000), after(0x4000), snapshot(0x4000);
+    for (auto& b : guest) b = uint8_t(rng());
+    const uint32_t start = 0x100 + (rng() % 0xF00) * 4 + (rng() % 2 ? 0 : rng() % 4);
+    const uint32_t size = 1 + rng() % (0x4000 - start - 0x100);
+    for (uint32_t i = 0; i < 0x4000; ++i) {
+      before[i] = guest[i];
+      after[i] = rng() % 3 ? before[i] : uint8_t(rng());
+      snapshot[i] = rng() % 5 ? guest[i] : uint8_t(rng());
+    }
+    const std::vector<uint8_t> around = guest;
+    const uint32_t dirty_mask = uint32_t(rng());
+    mb::MergeCounts counts;
+    mb::MergePiece(guest.data() + start, before.data() + start, after.data() + start, start, size,
+                   unit_log2,
+                   [&](uint32_t unit) {
+                     mb::UnitState u;
+                     u.dirty = (dirty_mask >> (unit & 31)) & 1;
+                     u.snapshot = snapshot.data() + (size_t(unit) << unit_log2);
+                     return u;
+                   },
+                   counts);
+    for (uint32_t i = 0; i < 0x4000; ++i) {
+      if (i >= start && i < start + size) continue;
+      if (guest[i] != around[i]) {
+        Expect(false, "(j) fix 235's merge wrote outside its piece at " + std::to_string(i));
+        break;
+      }
+    }
+    ++merges;
+  }
+  Expect(merges == 3000, "(j) 3000 merges fuzzed");
 }
 
 std::string Body(const std::string& text, const std::string& signature) {
@@ -855,23 +1054,39 @@ void CheckTree() {
   const std::string mmio = ReadText(".deps/xenia-canary/src/xenia/cpu/mmio_handler.cc");
   InOrder(mmio,
           {"auto lock = global_critical_region_.Acquire();", "fault_host_pc.store(",
-           "if (!is_write && ex->fault_address() < uint64_t(physical_membase_)) {",
-           "memexport_touch::pass_hook.load(", "if (pass(ex, fault_guest_virtual_address)) {",
-           "return true;", "access_violation_callback_("},
-          "fix 278b: a read fault is offered to the pass hook first, under the lock");
+           "if (ex->fault_address() < uint64_t(physical_membase_)) {",
+           "memexport_touch::pass_hook.load(",
+           "if (pass(ex, fault_guest_virtual_address, is_write)) {", "return true;",
+           "access_violation_callback_("},
+          "fix 278b/c: a fault is offered to the pass hook first, under the lock");
   InOrder(Body(mem, "bool PhysicalHeap::MemexportProbeOnlyRead("),
           {"flags.notify_on_read & flags.probe_read & ~flags.other_read & bit",
            "*physical = GetPhysicalAddress(virtual_address);"},
           "fix 278b: only pages the probes watch alone");
   InOrder(Body(vk, "bool VulkanCommandProcessor::MemexportPassHook("),
           {"if (!memory || !gate.deferred.load(std::memory_order_seq_cst)) {",
-           "wt::DecodeLoad(code, &load);", "wt::EffectiveAddress(load, ex->thread_context()->int_registers);",
-           "if (ea <= fault && fault - ea < load.size) {",
-           "memory->MemexportProbeOnlyRead(first, &physical);", "wt::PassRead(",
-           "case wt::Pass::kPassed:", "return false;", "memory->TranslatePhysical(physical)",
-           "ex->ModifyIntRegister(load.reg);", "wt::LoadResult(load, bytes, reg);",
-           "ex->set_resume_pc(ex->pc() + load.length);", "return true;"},
-          "fix 278b: decode, check, then emulate");
+           "is_write ? wt::DecodeStore(code, &access) : wt::DecodeLoad(code, &access);",
+           "wt::EffectiveAddress(access, ex->thread_context()->int_registers);",
+           "if (ea <= fault && fault - ea < access.size) {",
+           "memory->MemexportProbeOnlyRead(first, &physical);", "wt::PassWrite(", "wt::PassRead(",
+           "if (pass != wt::Pass::kPassed) {", "return false;", "if (is_write) {",
+           "wt::StoreBytes(access, ex->thread_context()->int_registers, bytes);",
+           "mt::emulating_store = true;",
+           "memory->TriggerPhysicalMemoryCallbacks(xe::global_critical_region::Acquire(), first,",
+           "access.size, true, true, false);", "mt::emulating_store = false;",
+           "std::memcpy(memory->TranslatePhysical(physical), bytes, access.size);", "} else {",
+           "ex->ModifyIntRegister(access.reg);", "wt::LoadResult(access, bytes, reg);",
+           "ex->set_resume_pc(ex->pc() + access.length);", "return true;"},
+          "fix 278b/c: decode, check, then emulate; a store's exact invalidation (without the "
+          "hook, without unprotecting) before the store");
+  InOrder(Body(mem, "static void MemexportTouchNotify("),
+          {"if (!owners.any_probe || xbox360ps5::memexport_touch::emulating_store) {"},
+          "fix 278c: the emulated store's own callbacks do not reach the hook");
+  InOrder(Body(mem, "bool PhysicalHeap::TriggerCallbacks("),
+          {"if (caller_exact) {", "exact = exact_unwatch::Compute(", "for (auto invalidation_callback :",
+           "if (caller_exact) {", "if (!exact.pages) {", "return true;"},
+          "fix 278c relies on it: an exact range covering no whole page unprotects and unwatches "
+          "nothing");
   InOrder(Body(vk, "bool VulkanCommandProcessor::MemexportDefer("),
           {"wt::BeginDeferral(gate);", "wt::PendingSnapshot().Publish(pieces);",
            "memory_->EnablePhysicalMemoryAccessCallbacks("},
@@ -879,7 +1094,7 @@ void CheckTree() {
   InOrder(Body(vk, "void VulkanCommandProcessor::MemexportWaitTouchRefresh() {"),
           {"gate.pass_limit.store(wt_settings_.pass ? wt_settings_.pass_limit : 0,",
            "mt::pass_hook.store(&VulkanCommandProcessor::MemexportPassHook",
-           "mt::pass_hook.store(nullptr", "wt::PassLine(gate, pcs, window, map_pc)"},
+           "mt::pass_hook.store(nullptr", "wt::PassLines(gate, pcs, window, wt_settings_.places, map_pc)"},
           "fix 278b: the hook only while 278 is on, and its line");
 }
 #endif
@@ -896,6 +1111,7 @@ int main() {
   CheckThreads();
   CheckLines();
   CheckPass();
+  CheckStores();
   CheckTree();
   if (failures) {
     std::printf("check-memexport-wait-touch: %d failures\n", failures);
