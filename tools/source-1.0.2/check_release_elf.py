@@ -17,6 +17,8 @@ In each executable (the ELF, and the signed eboot.bin, which keeps .rodata reada
   * no candidate label: nothing like 1.0.3_candidate_37 anywhere, and no label containing
     "candidate". A bare "candidate_" is not an error: RADV's ray-tracing shaders carry names such
     as candidate_infos and intersection_candidate_aabb_opaque.
+  * no test-only marker (fix 273c): "xbox360ps5-diag-test-only" is compiled in only by compile-time
+    test options (XBOX360PS5_DIAG_HEAP_NEW: fix 265's operator new), never by a release build.
 In SOURCES.json: version is this one, release is true, fixes were applied and none was left out.
 """
 import argparse
@@ -34,6 +36,8 @@ LABELS = (b'TrinityX360 v', b'BOOT version ')
 # and PS5X360Reloaded's (1.0.3 to 1.0.5, before the rename to TrinityX360).
 OLD_LABELS = (b'PS5X360 v', b'PS5X360Reloaded v')
 # A candidate label wherever it is: the web status JSON and game-log headers carry the bare version.
+# Fix 273c: compiled in only by compile-time test options (xbox360ps5/heap_map.hpp).
+TEST_ONLY_MARKER = b'xbox360ps5-diag-test-only'
 CANDIDATE_VERSION = re.compile(rb'[0-9]+\.[0-9]+\.[0-9]+[._-]?candidate[0-9A-Za-z_]*', re.IGNORECASE)
 
 
@@ -73,6 +77,9 @@ def binary_problems(data, version, name='eboot'):
     found = sorted({m.group(0).decode('latin-1') for m in CANDIDATE_VERSION.finditer(data)})
     if found:
         problems.append(f'{name}: candidate version strings: {found}')
+    if TEST_ONLY_MARKER in data:
+        problems.append(f'{name}: the test-only marker "{TEST_ONLY_MARKER.decode()}" '
+                        '(built with a compile-time test option)')
     return problems
 
 

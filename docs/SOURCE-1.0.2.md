@@ -462,6 +462,7 @@ also listed here.
 | 272 (`272-thread-reclaim`) | issue #112: games that start many short background tasks while they load (Deca Sports Freedom) no longer run out of room for new ones and stop on a loading screen for good. |
 | 273 (`273-runtime-diag`) | diagnostics can be switched on and off while a game runs, from `diag.txt` in the app's data folder, so a problem can be measured without a special test build. Off by default; nothing changes for players who have no such file. |
 | 273b (`273b-diag-web-census`) | more diagnostics that can be switched on from `diag.txt` while a game runs (GPU call times, thread counts, a thread measurement), and the file can be written from the settings page. Off by default. |
+| 273c (`273c-diag-thread-cpu-heap-map`) | two more diagnostics for `diag.txt`: how much CPU each emulator thread uses (`thread-cpu`), and the memory map at the emulator's start or on demand (`heap-map`). Off by default. |
 
 ## Comparison with the official executable
 

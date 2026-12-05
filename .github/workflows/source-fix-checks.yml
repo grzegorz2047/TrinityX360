@@ -305,6 +305,8 @@ on:
       - 'tools/check-thread-census.cpp'
       - 'tools/check-diag-gpu-api.cpp'
       - 'tools/check-diag-py.py'
+      - 'tools/check-diag-thread-cpu.cpp'
+      - 'tools/check-diag-heap-map.cpp'
       - 'tools/diag.py'
       - 'tools/check-power-guard.cpp'
       - 'tools/check-memexport-batch.cpp'

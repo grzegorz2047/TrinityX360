@@ -309,6 +309,8 @@ checks=(
   check-diag-web.cpp               # fix 273b
   check-thread-census.cpp          # fix 273b
   check-diag-gpu-api.cpp           # fix 273b
+  check-diag-thread-cpu.cpp        # fix 273c
+  check-diag-heap-map.cpp          # fix 273c
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -602,6 +604,8 @@ declare -A fix_of=(
   [check-diag-web.cpp]=273b
   [check-thread-census.cpp]=273b
   [check-diag-gpu-api.cpp]=273b
+  [check-diag-thread-cpu.cpp]=273c
+  [check-diag-heap-map.cpp]=273c
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
 # line in build/fix-checks/<check>.includes for compile-one.sh.

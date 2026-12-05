@@ -13,7 +13,10 @@ Checks, over the title (src, platform, port, include, reconstructed) and the cor
       cannot be added without its alias or a decision here;
   (c) every diag::Enabled/OneIn/Snapped/Line/Due/SetReporter/Words hook names an Id of the enum;
   (d) the lifecycle: Load, SetSink and Start in main, SetTitle in LoadGameConfigs, Stop() before
-      each ShutdownLogging in canary_game_main.cpp; nothing toggles gpu_diag::enabled from diag.
+      each ShutdownLogging in canary_game_main.cpp; nothing toggles gpu_diag::enabled from diag;
+  (e) fix 273c: the test-only marker "xbox360ps5-diag-test-only" appears only inside an
+      `#if defined(XBOX360PS5_DIAG_HEAP_NEW)` block (a compile-time test option), never in what a
+      release compiles.
 Skipped on a tree without fix 273, but fails when SOURCES.json lists it.
 """
 import argparse
@@ -98,7 +101,7 @@ def main():
                 failures.append(f'(b) {path.relative_to(tree)}:{line}: {name} is read from the data root '
                                 'but is neither a diag alias nor on check-diag-sites.py\'s allow-list')
     # (c) hooks name real ids
-    hook = re.compile(r'diag::(?:Enabled|OneIn|Snapped|Line|Due|SetReporter|Words)\(\s*'
+    hook = re.compile(r'diag::(?:Enabled|OneIn|Snapped|Line|Due|SetReporter|SetSnapper|Words)\(\s*'
                       r'(?:xbox360ps5::)?(?:diag::)?Id::(k[A-Za-z0-9]+)')
     for path, text in texts.items():
         for m in hook.finditer(text):
@@ -131,6 +134,21 @@ def main():
     at = t.find('void LoadGameConfigs(')
     if at < 0 or 'xbox360ps5::diag::SetTitle(title_id);' not in t[at:at + 600]:
         failures.append('(d) title_switch.cpp: LoadGameConfigs does not call diag::SetTitle(title_id)')
+
+    # (e) the test-only marker only under its compile-time option
+    for path, text in texts.items():
+        for m in re.finditer(r'xbox360ps5-diag-test-only', text):
+            opened = []
+            for line in text[:m.start()].split('\n'):
+                s = line.strip()
+                if s.startswith('#if'):
+                    opened.append(s)
+                elif s.startswith('#endif') and opened:
+                    opened.pop()
+            if not any('XBOX360PS5_DIAG_HEAP_NEW' in o for o in opened):
+                line = text.count('\n', 0, m.start()) + 1
+                failures.append(f'(e) {path.relative_to(tree)}:{line}: the test-only marker outside '
+                                '#if defined(XBOX360PS5_DIAG_HEAP_NEW)')
 
     for f in failures:
         print('FAIL:', f)
