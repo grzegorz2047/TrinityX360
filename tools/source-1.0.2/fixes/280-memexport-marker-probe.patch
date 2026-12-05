@@ -1,0 +1,444 @@
+diff --git a/include/xbox360ps5/memexport_marker_probe.hpp b/include/xbox360ps5/memexport_marker_probe.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/memexport_marker_probe.hpp
+@@ -0,0 +1,164 @@
++// SPDX-License-Identifier: MIT
++// Fix 280 (tools/source-1.0.2/fixes/280-memexport-marker-probe.patch), TEST ONLY: never in a
++// candidate or a release. How far behind is the GPU when the guest touches a deferred memexport
++// period (fix 278)? It decides fix 279's design (a touch that waits only for its own exports):
++// if the exports announced to the guest are long finished when it touches, 279 gains; if they
++// are about as far behind as everything else, it does not (review M9).
++//
++// At each announcement that has new exports since the last one (a deferrable sync point while
++// fix 278 defers), the GPU thread records the barrier fix 235's close records before its copy
++// (the exports -> transfer), then a vkCmdFillBuffer of a sequence number into a small mapped
++// buffer, then transfer -> host: marker A, in submission order. At each touch that waits, the
++// fault handler reads the marker word before the wait (already complete?) and polls it while
++// waiting (when it completed), and notes whether A's submission had been handed to the queue.
++// The GPU thread counts markers it later finds complete (proof that the word is seen at all).
++//
++// Self-contained (fix 273's framework is not on this base): memexport-marker-probe.txt in the
++// data root, `on` or `off` (absent: off). Off: one relaxed load at a deferral and at a touch.
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <string>
++
++#include "xbox360ps5/memexport_batch.hpp"  // ShippingLabel
++
++#if defined(XBOX360PS5_VERSION)
++static_assert(!xbox360ps5::memexport_batch::ShippingLabel(XBOX360PS5_VERSION),
++              "fix 280 is a test-only probe: remove it from candidate and release builds");
++#endif
++
++namespace xbox360ps5::marker_probe {
++
++struct Settings {
++  bool on = false;
++  uint32_t not_understood = 0;
++  bool operator==(const Settings& o) const {
++    return on == o.on && not_understood == o.not_understood;
++  }
++  bool operator!=(const Settings& o) const { return !(*this == o); }
++};
++inline Settings Parse(const char* text, size_t length) {
++  Settings s;
++  std::string word;
++  bool comment = false;
++  for (size_t i = 0; i <= length; ++i) {
++    const char c = i < length ? text[i] : '\n';
++    if (c == '\n' || c == '\r') comment = false;
++    if (comment) continue;
++    if (c == '#') comment = true;
++    if (c == '#' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\0') {
++      if (word == "on" || word == "1") {
++        s.on = true;
++      } else if (word == "off" || word == "0") {
++        s.on = false;
++      } else if (!word.empty()) {
++        ++s.not_understood;
++      }
++      word.clear();
++      continue;
++    }
++    word += char((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
++  }
++  return s;
++}
++inline Settings LoadSwitch(const char* path, std::string* from) {
++  Settings s;
++  if (from) *from = "the default (no file)";
++  if (FILE* file = std::fopen(path, "rb")) {
++    char text[256] = {};
++    const size_t got = std::fread(text, 1, sizeof(text) - 1, file);
++    std::fclose(file);
++    s = Parse(text, got);
++    if (from) *from = path;
++  }
++  return s;
++}
++
++// Shared between the GPU thread (records, sees) and the fault handler (reads, polls).
++struct State {
++  std::atomic<bool> on{false};
++  std::atomic<const volatile uint32_t*> word{nullptr};  // the marker word (mapped)
++  std::atomic<uint32_t> marker{0};       // A: the newest marker recorded in this deferral, 0 none
++  std::atomic<uint64_t> marker_sub{0};   // the submission it was recorded into
++  std::atomic<uint64_t> upcoming{0};     // the GPU thread's next submission number (a mirror)
++  // Counters, taken by the GPU thread's line.
++  std::atomic<uint64_t> recorded{0}, seen_complete{0};
++  std::atomic<uint64_t> touches{0}, no_marker{0}, complete_at_touch{0}, not_submitted{0};
++  std::array<std::atomic<uint64_t>, 3> done_after{};  // A completed after 0-2, 2-8, 8+ ms
++  std::array<std::atomic<uint64_t>, 3> close_took{};  // the whole wait: 0-2, 2-8, 8+ ms
++  std::atomic<uint64_t> done_after_us{0}, close_us{0}, never_seen{0};
++};
++inline State& Global() {
++  static State state;
++  return state;
++}
++inline bool Reached(uint32_t word, uint32_t marker) { return int32_t(word - marker) >= 0; }
++inline uint32_t Bucket(uint64_t ns) {
++  const uint64_t us = ns / 1000;
++  if (us < 2000) return 0;
++  if (us < 8000) return 1;
++  return 2;
++}
++
++// One waited touch, as the fault handler measured it. `done_ns` is the wait time until the
++// marker was seen complete (UINT64_MAX: not seen before the wait ended), `wait_ns` the whole
++// wait, `complete` whether it was complete before the wait, `submitted` whether A's submission
++// had been handed to the queue at the touch, `had_marker` whether this deferral had one.
++inline void NoteTouch(State& s, bool had_marker, bool complete, bool submitted, uint64_t done_ns,
++                      uint64_t wait_ns) {
++  s.touches.fetch_add(1, std::memory_order_relaxed);
++  s.close_took[Bucket(wait_ns)].fetch_add(1, std::memory_order_relaxed);
++  s.close_us.fetch_add(wait_ns / 1000, std::memory_order_relaxed);
++  if (!had_marker) {
++    s.no_marker.fetch_add(1, std::memory_order_relaxed);
++    return;
++  }
++  if (!submitted) s.not_submitted.fetch_add(1, std::memory_order_relaxed);
++  if (complete) {
++    s.complete_at_touch.fetch_add(1, std::memory_order_relaxed);
++    return;
++  }
++  if (done_ns == UINT64_MAX) {
++    s.never_seen.fetch_add(1, std::memory_order_relaxed);
++    return;
++  }
++  s.done_after[Bucket(done_ns)].fetch_add(1, std::memory_order_relaxed);
++  s.done_after_us.fetch_add(done_ns / 1000, std::memory_order_relaxed);
++}
++
++inline std::string Line(State& s, double window_s) {
++  auto take = [](std::atomic<uint64_t>& a) { return a.exchange(0, std::memory_order_relaxed); };
++  const uint64_t recorded = take(s.recorded), seen = take(s.seen_complete);
++  const uint64_t touches = take(s.touches), no_marker = take(s.no_marker);
++  const uint64_t complete = take(s.complete_at_touch), not_submitted = take(s.not_submitted);
++  const uint64_t d0 = take(s.done_after[0]), d1 = take(s.done_after[1]), d2 = take(s.done_after[2]);
++  const uint64_t c0 = take(s.close_took[0]), c1 = take(s.close_took[1]), c2 = take(s.close_took[2]);
++  const uint64_t done_us = take(s.done_after_us), close_us = take(s.close_us);
++  const uint64_t never = take(s.never_seen);
++  const uint64_t done_n = d0 + d1 + d2;
++  char buf[900];
++  std::snprintf(
++      buf, sizeof(buf),
++      "Memexport marker probe (fix 280, TEST ONLY), last %.0f s: markers recorded %llu, seen "
++      "complete later by the GPU thread %llu; waited touches %llu: no marker in the deferral "
++      "%llu, marker A already complete %llu, A's submission not handed to the queue yet %llu; "
++      "A completed during the wait after 0-2 ms %llu, 2-8 ms %llu, 8+ ms %llu (%.2f ms on "
++      "average), not seen before the wait ended %llu; the whole wait took 0-2 ms %llu, 2-8 ms "
++      "%llu, 8+ ms %llu (%.2f ms on average)",
++      window_s, static_cast<unsigned long long>(recorded),
++      static_cast<unsigned long long>(seen), static_cast<unsigned long long>(touches),
++      static_cast<unsigned long long>(no_marker), static_cast<unsigned long long>(complete),
++      static_cast<unsigned long long>(not_submitted), static_cast<unsigned long long>(d0),
++      static_cast<unsigned long long>(d1), static_cast<unsigned long long>(d2),
++      done_n ? double(done_us) / 1000.0 / double(done_n) : 0.0,
++      static_cast<unsigned long long>(never), static_cast<unsigned long long>(c0),
++      static_cast<unsigned long long>(c1), static_cast<unsigned long long>(c2),
++      touches ? double(close_us) / 1000.0 / double(touches) : 0.0);
++  return buf;
++}
++
++}  // namespace xbox360ps5::marker_probe
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+@@ -62,6 +62,7 @@
+ #include "xbox360ps5/frame_cost.hpp"  // fix 49
+ #include "xbox360ps5/memexport_touch_probe.hpp"  // fix 277
+ #include "xbox360ps5/memexport_wait_touch.hpp"  // fix 278
++#include "xbox360ps5/memexport_marker_probe.hpp"  // fix 280 (TEST ONLY)
+ #endif
+ #include "xbox360ps5/draw_memo.hpp"  // fix 268
+ 
+@@ -626,6 +627,11 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   static bool MemexportPassHook(xe::Exception* ex, uint32_t guest_virtual, bool is_write);
+   void MemexportWaitTouchServe(bool idle_point);
+   void MemexportWaitTouchRefresh();
++  // Fix 280 (TEST ONLY, xbox360ps5/memexport_marker_probe.hpp): the marker-distance probe.
++  bool MarkerProbeBuffer();
++  void MarkerProbeRecord(bool new_deferral);
++  void MarkerProbeSee();
++  void MarkerProbeRefresh();
+   uint32_t MbMaxExports() const {
+     return wt_on_ ? std::max(mb_settings_.max_exports, wt_settings_.exports)
+                   : mb_settings_.max_exports;
+@@ -1341,6 +1347,15 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   uint64_t wt_last_export_submission_ = 0;
+   uint64_t wt_lazy_checked_ns_ = 0;
+   uint64_t wt_last_wait_ns_ = 0;  // fix 278e: this close's wait for the GPU
++  // Fix 280 (TEST ONLY): the marker buffer (one mapped word), the sequence, the switch.
++  bool mp_on_ = false;
++  bool mp_logged_ = false;
++  VkBuffer mp_buffer_ = VK_NULL_HANDLE;
++  VkDeviceMemory mp_memory_ = VK_NULL_HANDLE;
++  volatile uint32_t* mp_word_ = nullptr;
++  uint32_t mp_seq_ = 0, mp_seen_ = 0, mp_last_exports_ = 0;
++  xbox360ps5::marker_probe::Settings mp_settings_;
++  std::chrono::steady_clock::time_point mp_checked_, mp_summary_;
+   std::chrono::steady_clock::time_point wt_checked_, wt_summary_;
+ #endif
+ 
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -8906,6 +8906,23 @@ void VulkanCommandProcessor::MemexportTouchHook(uint32_t address, bool is_write,
+       mt::hook_step = 5;
+       const uint64_t trail_pc = fault ? mt::fault_host_pc.load(std::memory_order_relaxed) : 0;
+       const uint64_t wait_start = xbox360ps5::frame_cost::NowNs();
++      // Fix 280 (TEST ONLY): marker A of this deferral, before the wait.
++      namespace mprobe = xbox360ps5::marker_probe;
++      mprobe::State& probe = mprobe::Global();
++      const bool probe_on = probe.on.load(std::memory_order_relaxed);
++      uint32_t probe_a = 0;
++      const volatile uint32_t* probe_word = nullptr;
++      bool probe_complete = false, probe_submitted = false;
++      uint64_t probe_done_ns = UINT64_MAX;
++      if (probe_on) {
++        probe_a = probe.marker.load(std::memory_order_acquire);
++        probe_word = probe.word.load(std::memory_order_relaxed);
++        if (probe_a && probe_word) {
++          probe_complete = mprobe::Reached(*probe_word, probe_a);
++          probe_submitted = probe.upcoming.load(std::memory_order_relaxed) >
++                            probe.marker_sub.load(std::memory_order_relaxed);
++        }
++      }
+       if (!gpu && mt::fault_depth >= mt::kMaxDepth) {
+         // Fix 278d: nested 4 deep in the fault path: no wait, 278 off for the run.
+         WtTrail("W", trail_pc, address, is_write, "nested 4, refused");
+@@ -8926,7 +8943,11 @@ void VulkanCommandProcessor::MemexportTouchHook(uint32_t address, bool is_write,
+           [] { xe::global_critical_region::mutex().unlock(); },
+           [] { xe::global_critical_region::mutex().lock(); },
+           [] { return xbox360ps5::frame_cost::NowNs(); },
+-          [](uint32_t round) {
++          [&](uint32_t round) {
++            if (probe_a && probe_word && !probe_complete && probe_done_ns == UINT64_MAX &&
++                mprobe::Reached(*probe_word, probe_a)) {
++              probe_done_ns = xbox360ps5::frame_cost::NowNs() - wait_start;  // fix 280
++            }
+             if (round < 64) {
+               std::this_thread::yield();
+             } else {
+@@ -8935,6 +8956,16 @@ void VulkanCommandProcessor::MemexportTouchHook(uint32_t address, bool is_write,
+           });
+       }
+       mt::hook_step = 6;
++      if (probe_on && result == wt::TouchResult::kWaited) {
++        // Fix 280 (TEST ONLY): one waited touch.
++        const uint64_t waited = xbox360ps5::frame_cost::NowNs() - wait_start;
++        if (probe_a && probe_word && !probe_complete && probe_done_ns == UINT64_MAX &&
++            mprobe::Reached(*probe_word, probe_a)) {
++          probe_done_ns = waited;  // seen only at the end of the wait
++        }
++        mprobe::NoteTouch(probe, probe_a != 0, probe_complete, probe_submitted, probe_done_ns,
++                          waited);
++      }
+       if (xbox360ps5::memexport_touch::trail::On()) {
+         namespace tr = xbox360ps5::memexport_touch::trail;
+         char here = 0;
+@@ -9220,6 +9251,150 @@ bool VulkanCommandProcessor::MemexportPassHook(xe::Exception* ex, uint32_t guest
+   return true;
+ }
+ 
++// Fix 280 (TEST ONLY): one mapped word the GPU writes markers into (fix 234's readback memory
++// type, cached and coherent on this console).
++bool VulkanCommandProcessor::MarkerProbeBuffer() {
++  namespace mprobe = xbox360ps5::marker_probe;
++  if (mp_buffer_ != VK_NULL_HANDLE) {
++    return true;
++  }
++  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
++  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
++  const VkDevice device = vulkan_device->device();
++  VkBufferCreateInfo buffer_info = {};
++  buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
++  buffer_info.size = 256;
++  buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++  buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++  VkBuffer buffer;
++  if (dfn.vkCreateBuffer(device, &buffer_info, nullptr, &buffer) != VK_SUCCESS) {
++    XELOGW("Memexport marker probe (fix 280): no buffer; the probe stays off");
++    return false;
++  }
++  VkMemoryRequirements requirements;
++  dfn.vkGetBufferMemoryRequirements(device, buffer, &requirements);
++  const uint32_t type = ui::vulkan::util::ChooseMemoryType(
++      vulkan_device->memory_types(), requirements.memoryTypeBits,
++      ui::vulkan::util::MemoryPurpose::kReadback);
++  VkDeviceMemory memory = VK_NULL_HANDLE;
++  void* mapped = nullptr;
++  bool ok = type != UINT32_MAX;
++  if (ok) {
++    VkMemoryAllocateInfo alloc_info = {};
++    alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
++    alloc_info.allocationSize = requirements.size;
++    alloc_info.memoryTypeIndex = type;
++    ok = dfn.vkAllocateMemory(device, &alloc_info, nullptr, &memory) == VK_SUCCESS;
++  }
++  ok = ok && dfn.vkBindBufferMemory(device, buffer, memory, 0) == VK_SUCCESS;
++  ok = ok && dfn.vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS &&
++       mapped;
++  if (!ok) {
++    if (memory != VK_NULL_HANDLE) {
++      dfn.vkFreeMemory(device, memory, nullptr);
++    }
++    dfn.vkDestroyBuffer(device, buffer, nullptr);
++    XELOGW("Memexport marker probe (fix 280): the buffer could not be mapped; the probe stays off");
++    return false;
++  }
++  mp_buffer_ = buffer;
++  mp_memory_ = memory;
++  mp_word_ = static_cast<volatile uint32_t*>(mapped);
++  *mp_word_ = 0;
++  const bool coherent =
++      (vulkan_device->memory_types().host_coherent & (uint32_t(1) << type)) != 0;
++  mprobe::Global().word.store(mp_word_, std::memory_order_release);
++  XELOGW("Memexport marker probe (fix 280, TEST ONLY): marker word in memory type {} ({})", type,
++         coherent ? "host coherent" : "NOT host coherent: the host may see markers late");
++  return true;
++}
++
++// Fix 280 (TEST ONLY): marker A at an announcement with exports since the last marker, after the
++// barrier fix 235's close records before its copy (so A completes when the exports before it
++// have), in submission order; then transfer -> host.
++void VulkanCommandProcessor::MarkerProbeRecord(bool new_deferral) {
++  namespace mprobe = xbox360ps5::marker_probe;
++  mprobe::State& probe = mprobe::Global();
++  if (new_deferral) {
++    mp_last_exports_ = 0;
++    probe.marker.store(0, std::memory_order_release);
++  }
++  if (mb_batch_.exports() == mp_last_exports_ || !MarkerProbeBuffer() ||
++      !BeginSubmission(true)) {
++    return;
++  }
++  mp_last_exports_ = mb_batch_.exports();
++  shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
++  SubmitBarriers(true);
++  ++mp_seq_;
++  if (!mp_seq_) {
++    ++mp_seq_;
++  }
++  deferred_command_buffer_.CmdVkFillBuffer(mp_buffer_, 0, 4, mp_seq_);
++  PushBufferMemoryBarrier(mp_buffer_, 0, VK_WHOLE_SIZE, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                          VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
++                          VK_ACCESS_HOST_READ_BIT);
++  SubmitBarriers(true);
++  probe.marker_sub.store(GetCurrentSubmission(), std::memory_order_relaxed);
++  probe.upcoming.store(GetCurrentSubmission(), std::memory_order_relaxed);
++  probe.marker.store(mp_seq_, std::memory_order_release);
++  probe.recorded.fetch_add(1, std::memory_order_relaxed);
++}
++
++// Fix 280 (TEST ONLY): at serve points, the markers the GPU has written since (the proof that
++// the host sees the word at all), and the submission mirror for the touches.
++void VulkanCommandProcessor::MarkerProbeSee() {
++  namespace mprobe = xbox360ps5::marker_probe;
++  mprobe::State& probe = mprobe::Global();
++  probe.upcoming.store(GetCurrentSubmission(), std::memory_order_relaxed);
++  if (!mp_word_) {
++    return;
++  }
++  const uint32_t word = *mp_word_;
++  if (word != mp_seen_ && mprobe::Reached(word, mp_seen_)) {
++    probe.seen_complete.fetch_add(word - mp_seen_, std::memory_order_relaxed);
++    mp_seen_ = word;
++  }
++}
++
++// Fix 280 (TEST ONLY): memexport-marker-probe.txt at most once a second; the line every 30 s.
++void VulkanCommandProcessor::MarkerProbeRefresh() {
++  namespace mprobe = xbox360ps5::marker_probe;
++  const auto now = std::chrono::steady_clock::now();
++  if (mp_logged_ && now - mp_checked_ < std::chrono::seconds(1)) {
++    return;
++  }
++  mp_checked_ = now;
++  std::string from;
++  const mprobe::Settings next =
++      mprobe::LoadSwitch(XBOX360PS5_DATA_ROOT "/memexport-marker-probe.txt", &from);
++  if (!mp_logged_ || next != mp_settings_) {
++    mp_settings_ = next;
++    XELOGW(
++        "Memexport marker probe (fix 280, TEST ONLY): {}; {} words not understood; from {} "
++        "(it measures only while fix 278 defers: memexport-wait-touch.txt on)",
++        mp_settings_.on ? "on" : "off", mp_settings_.not_understood, from);
++    if (mp_settings_.on && !mp_on_) {
++      mp_summary_ = now;
++      mprobe::Line(mprobe::Global(), 1.0);  // the counters start over
++    }
++    mp_logged_ = true;
++  }
++  const bool on = mp_settings_.on && MarkerProbeBuffer();
++  mprobe::Global().on.store(on, std::memory_order_relaxed);
++  mp_on_ = on;
++  if (!mp_on_) {
++    return;
++  }
++  MarkerProbeSee();
++  const double window = std::chrono::duration<double>(now - mp_summary_).count();
++  if (window < 30.0) {
++    return;
++  }
++  XELOGW("{}", mprobe::Line(mprobe::Global(), window));
++  mp_summary_ = now;
++}
++
+ // Fix 278: at a sync point the guest only learns of progress from, the period stays open: the
+ // deferral starts (a fault from now on waits), then every pending piece gets the probes' read
+ // watch, then the watches are checked in every view. Not covered in full: the caller closes.
+@@ -9280,6 +9455,9 @@ bool VulkanCommandProcessor::MemexportDefer(uint32_t cause, uint32_t address, ui
+     }
+   }
+   ++wt_window_.deferred[cause < mb::kCauseCount ? cause : mb::kLifecycle];
++  if (XE_UNLIKELY(mp_on_)) {
++    MarkerProbeRecord(!was);  // fix 280 (TEST ONLY)
++  }
+   return true;
+ }
+ 
+@@ -9289,6 +9467,9 @@ void VulkanCommandProcessor::MemexportWaitTouchServe(bool idle_point) {
+   namespace mb = xbox360ps5::memexport_batch;
+   namespace wt = xbox360ps5::wait_on_touch;
+   wt::Gate& gate = wt::Global();
++  if (XE_UNLIKELY(mp_on_)) {
++    MarkerProbeSee();  // fix 280 (TEST ONLY)
++  }
+   if (!gate.deferred.load(std::memory_order_seq_cst)) {
+     return;
+   }
+@@ -10713,6 +10894,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+   MemexportBatchRefresh();  // fix 235: the switch and the line
+   MemexportTouchRefresh();  // fix 277: the probe's switch and lines
+   MemexportWaitTouchRefresh();  // fix 278: the switch and lines
++  MarkerProbeRefresh();  // fix 280 (TEST ONLY): the marker probe's switch and line
+   DrawMemoRefresh();  // fix 268: the switch and the line
+   if (submission_open_) {
+     mb_exports_in_submission_ = 0;

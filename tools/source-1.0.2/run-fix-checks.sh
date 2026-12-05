@@ -309,6 +309,7 @@ checks=(
   check-thread-reclaim.cpp         # fix 272
   check-memexport-touch-probe.cpp  # fix 277
   check-memexport-wait-touch.cpp   # fixes 278, 278b-278g
+  check-memexport-marker-probe.cpp # fix 280 (test only)
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -602,6 +603,7 @@ declare -A fix_of=(
   [check-thread-reclaim.cpp]=272
   [check-memexport-touch-probe.cpp]=277
   [check-memexport-wait-touch.cpp]=278g
+  [check-memexport-marker-probe.cpp]=280
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
 # line in build/fix-checks/<check>.includes for compile-one.sh.
