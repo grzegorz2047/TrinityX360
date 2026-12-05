@@ -14,7 +14,8 @@ and the GPL source tarball.
    ("TrinityX360 v<version>") and boot line of exactly this version pass, RADV's own
    "candidate_" names pass, and a candidate label, another version (1.0.30 is not 1.0.3), a
    missing line, an older name's label (the official app's "PS5X360 v<version>" or
-   "PS5X360Reloaded v<version>", the name until 1.0.5; alone or next to the new one) or a
+   "PS5X360Reloaded v<version>", the name until 1.0.5; alone or next to the new one), the
+   test-only marker "xbox360ps5-diag-test-only" (fix 273c: a compile-time test option) or a
    SOURCES.json leaving a fix out fail.
    With --candidate-elf, on a real test build (one labelled "TrinityX360 v..._candidate_N"):
    its candidate label fails, and the same ELF with
@@ -189,6 +190,8 @@ def check_elf_logic(tmp):
         'old name label too': GOOD + b'PS5X360Reloaded v1.0.3\x00',
         'old name label instead': GOOD.replace(LABEL, b'PS5X360Reloaded v1.0.3\x00'),
         'fallback boot line too': GOOD + b'BOOT version 1.0.2\x00',
+        # Fix 273c: a build with a compile-time test option (XBOX360PS5_DIAG_HEAP_NEW).
+        'test-only marker': GOOD + b'xbox360ps5-diag-test-only\x00',
         '1.0.30 is not 1.0.3': GOOD.replace(LABEL, b'TrinityX360 v1.0.30\x00'),
         'no label': GOOD.replace(LABEL, b'TrinityX360 development build\x00'),
         'no boot line': GOOD.replace(b'BOOT version 1.0.3\x00', b''),

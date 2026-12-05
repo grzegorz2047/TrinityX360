@@ -1,0 +1,864 @@
+diff --git a/include/xbox360ps5/thread_cpu.hpp b/include/xbox360ps5/thread_cpu.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/thread_cpu.hpp
+@@ -0,0 +1,205 @@
++// SPDX-License-Identifier: MIT
++// Fix 273c (tools/source-1.0.2/fixes/273c-diag-thread-cpu-heap-map.patch): the `thread-cpu` probe
++// of the runtime diagnostics (diag_switch.hpp). Off unless diag.txt has `thread-cpu on`.
++//
++// While it is on, a sampler thread of its own (src/canary_game_main.cpp, ThreadCpuSampler) sends
++// SIGUSR2 to every emulator thread in the kernel's object table (the guest XThreads and the host
++// XThreads such as GPU Commands), once a second, as MEASURE does (with a reference held on each).
++// The thread's own handler reads its CPU clock (clock_gettime(CLOCK_THREAD_CPUTIME_ID), already
++// imported) and the CPU it is on (crash_report.cpp, TrySampleThreadCpu). The process CPU clock
++// (CLOCK_PROCESS_CPUTIME_ID) gives what the sampled threads do not: threads outside the object
++// table (audio, the web page, the log writer, this sampler), "unaccounted".
++//
++// When the thread CPU clock does not work on the console, the sampler falls back to 10 rounds a
++// second and counts where each thread was when it answered: in guest or title code ("busy") or
++// elsewhere (system libraries, waits: "waiting"). Cruder, and it still answers "busy or waiting".
++//
++// This file holds the pure part: the per-thread accounting over a window and the log line, for
++// the host check tools/check-diag-thread-cpu.cpp.
++#pragma once
++#include <algorithm>
++#include <cstdint>
++#include <cstdio>
++#include <map>
++#include <string>
++#include <vector>
++
++namespace xbox360ps5::thread_cpu {
++
++inline constexpr unsigned kListed = 16;          // threads named in a line; the rest are counted
++inline constexpr double kIdleMsPerS = 1.0;       // below this a thread counts as idle
++inline constexpr int kClockRoundMs = 1000;       // a round a second with the thread CPU clock
++inline constexpr int kFallbackRoundMs = 100;     // 10 rounds a second without it
++
++// One thread in one round.
++struct Seen {
++  uint64_t key = 0;       // the XThread: its object's address and handle
++  std::string name;
++  bool answered = false;  // the thread answered the signal in time
++  int64_t cpu_ns = -1;    // its thread CPU clock when it answered; -1 when not read
++  int cpu = -1;           // the CPU it was on
++  bool busy = false;      // fallback: in guest or title code when it answered
++};
++
++struct Entry {
++  std::string name;
++  int64_t last_ns = -1;    // the thread CPU clock at its last answer (-1: none yet)
++  uint64_t window_ns = 0;  // CPU time in the open window
++  uint64_t cpus = 0;       // CPUs seen on in the window
++  uint32_t samples = 0, busy = 0, missed = 0;
++  bool present = true;     // in the object table at the last round
++};
++
++class Accounts {
++ public:
++  // One round: every thread the object table listed, answered or not. A thread's CPU time before
++  // its first answer is not counted (it shows in "unaccounted"). process_ns: the process CPU
++  // clock read in the round, -1 when it cannot be read.
++  void Round(const std::vector<Seen>& seen, bool fallback, int64_t process_ns) {
++    for (auto& [key, entry] : entries_) entry.present = false;
++    for (const Seen& s : seen) {
++      Entry& e = entries_[s.key];
++      e.name = s.name;
++      e.present = true;
++      if (!s.answered) {
++        ++e.missed;
++        ++missed_;
++        continue;
++      }
++      ++e.samples;
++      if (s.cpu >= 0 && s.cpu < 64) e.cpus |= uint64_t(1) << s.cpu;
++      if (fallback) {
++        e.busy += s.busy ? 1 : 0;
++      } else if (s.cpu_ns >= 0) {
++        if (e.last_ns >= 0 && s.cpu_ns >= e.last_ns) e.window_ns += uint64_t(s.cpu_ns - e.last_ns);
++        e.last_ns = s.cpu_ns;
++      }
++    }
++    for (auto it = entries_.begin(); it != entries_.end();) {
++      // A thread gone from the table keeps what it did in this window until the line; one that
++      // never answered in the window is dropped at once.
++      if (!it->second.present && !it->second.window_ns && !it->second.samples) it = entries_.erase(it);
++      else ++it;
++    }
++    if (process_ns >= 0) {
++      if (process_last_ >= 0 && process_ns >= process_last_) process_window_ += uint64_t(process_ns - process_last_);
++      process_last_ = process_ns;
++      process_known_ = true;
++    }
++    ++rounds_;
++  }
++  // A round left out (MEASURE runs, or another sampler holds the signal).
++  void Skipped() { ++skipped_; }
++
++  // The window's line; the next window starts with the clocks where they are.
++  std::string Line(double window_s, bool fallback) {
++    if (window_s <= 0) window_s = 1;
++    struct Row { const Entry* e; double value; };
++    std::vector<Row> rows;
++    size_t threads = 0, idle = 0, ended = 0;
++    double sum_ms = 0;
++    for (const auto& [key, e] : entries_) {
++      if (!e.present) ++ended;
++      else ++threads;
++      double value;
++      if (fallback) {
++        value = e.samples ? 100.0 * double(e.busy) / double(e.samples) : 0.0;
++      } else {
++        value = double(e.window_ns) / 1e6 / window_s;
++        sum_ms += value;
++      }
++      // Idle: under 1 ms/s with the clock; never busy in its samples without it.
++      if (fallback ? e.busy == 0 : value < kIdleMsPerS) {
++        if (e.present) ++idle;
++        continue;
++      }
++      rows.push_back({&e, value});
++    }
++    std::stable_sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.value > b.value; });
++    char text[160];
++    std::snprintf(text, sizeof(text), "Diag thread-cpu over %.1f s (%s, %u rounds", window_s,
++                  fallback ? "samples, no thread CPU clock" : "thread CPU clock", rounds_);
++    std::string line = text;
++    if (skipped_) line += ", " + std::to_string(skipped_) + " skipped while MEASURE or another sampler ran";
++    line += "):";
++    double rest = 0;
++    size_t rest_count = 0;
++    for (size_t n = 0; n < rows.size(); ++n) {
++      const Entry& e = *rows[n].e;
++      if (n >= kListed) {
++        ++rest_count;
++        rest += rows[n].value;
++        continue;
++      }
++      if (fallback) {
++        std::snprintf(text, sizeof(text), " '%s' busy %.0f%% of %u samples cpus %llX%s;", e.name.c_str(),
++                      rows[n].value, e.samples, (unsigned long long)e.cpus, e.present ? "" : " (ended)");
++      } else {
++        std::snprintf(text, sizeof(text), " '%s' %.0f ms/s cpus %llX%s;", e.name.c_str(), rows[n].value,
++                      (unsigned long long)e.cpus, e.present ? "" : " (ended)");
++      }
++      line += text;
++    }
++    if (rest_count) {
++      std::snprintf(text, sizeof(text), fallback ? " %zu more busy threads;" : " %zu more threads %.0f ms/s;",
++                    rest_count, rest);
++      line += text;
++    }
++    std::snprintf(text, sizeof(text), " %zu threads, %zu idle (%s), %zu ended", threads, idle,
++                  fallback ? "never busy" : "<1 ms/s", ended);
++    line += text;
++    if (missed_) line += ", " + std::to_string(missed_) + " answers missed";
++    if (process_known_) {
++      const double process_ms = double(process_window_) / 1e6 / window_s;
++      if (fallback) {
++        std::snprintf(text, sizeof(text), "; process %.0f ms/s", process_ms);
++      } else {
++        std::snprintf(text, sizeof(text), "; sampled %.0f ms/s, process %.0f ms/s, unaccounted %.0f ms/s", sum_ms,
++                      process_ms, std::max(process_ms - sum_ms, 0.0));
++      }
++      line += text;
++    } else {
++      line += "; no process CPU clock";
++    }
++    // The next window.
++    for (auto it = entries_.begin(); it != entries_.end();) {
++      if (!it->second.present) {
++        it = entries_.erase(it);
++        continue;
++      }
++      Entry& e = it->second;
++      e.window_ns = 0;
++      e.cpus = 0;
++      e.samples = e.busy = e.missed = 0;
++      ++it;
++    }
++    process_window_ = 0;
++    rounds_ = skipped_ = missed_ = 0;
++    return line;
++  }
++
++  // The probe went off: everything is forgotten (the next round is a new baseline).
++  void Reset() { *this = Accounts(); }
++  size_t size() const { return entries_.size(); }
++
++ private:
++  std::map<uint64_t, Entry> entries_;
++  int64_t process_last_ = -1;
++  uint64_t process_window_ = 0;
++  bool process_known_ = false;
++  uint32_t rounds_ = 0, skipped_ = 0, missed_ = 0;
++};
++
++// The key of an XThread: its object's address and its handle (a handle or an address alone can
++// come back for a new thread).
++inline uint64_t Key(const void* object, uint32_t handle) {
++  return (uint64_t(handle) << 32) ^ uint64_t(reinterpret_cast<uintptr_t>(object));
++}
++
++// Fallback: where a sample was (crash_report.hpp, ThreadSample): busy in the title's code or the
++// generated guest code (0x40000000-0x4FFFFFFF), else waiting or in a system library.
++inline bool Busy(bool in_title, unsigned long long rip) {
++  return in_title || (rip >= 0x40000000ull && rip < 0x50000000ull);
++}
++
++}  // namespace xbox360ps5::thread_cpu
+diff --git a/include/xbox360ps5/heap_map.hpp b/include/xbox360ps5/heap_map.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/heap_map.hpp
+@@ -0,0 +1,133 @@
++// SPDX-License-Identifier: MIT
++// Fix 273c (tools/source-1.0.2/fixes/273c-diag-thread-cpu-heap-map.patch): the `heap-map` probe
++// of the runtime diagnostics (diag_switch.hpp), ported from the test-only fix 265 without its
++// operator new. Off unless diag.txt has `heap-map on` (read before the emulator's setup) or a
++// `heap-map snap N` line is written while a game runs.
++//
++// At five points of the emulator's setup (before it; the audio, graphics and input factories
++// that Emulator::Setup calls in that order; after it) and at each snap, one line with the direct
++// memory free and the memory map's large regions, then the regions of 16 MiB or more that
++// appeared or went since the previous point (the first point of a process gives the summary only:
++// ReportPlatformMemory writes the whole map to boot.log after the setup). The walk is
++// sceKernelVirtualQuery (crash_report.cpp, MemoryRegions), already used by the crash report.
++//
++// The pure parts are here for the host check tools/check-diag-heap-map.cpp; the hooks are in
++// src/canary_game_main.cpp.
++#pragma once
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <mutex>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace xbox360ps5::heap_map {
++
++inline constexpr uint64_t kLarge = uint64_t(16) << 20;  // regions this large are compared
++inline constexpr size_t kLinesPerStage = 24;            // difference lines per point; the rest counted
++inline constexpr size_t kMaxRegions = 400;              // the walk stops there
++
++// One region of the memory map (sceKernelVirtualQuery).
++struct Region {
++  uint64_t start = 0, end = 0;
++  int protection = 0, type = 0;
++};
++
++// The regions of at least kLarge that are in one list and not in the other (same start, end,
++// protection and type): "Diag heap-map <stage>: new|gone <start>-<end> <n> MiB prot=<p> type=<t>",
++// at most kLinesPerStage, and a last line with how many more.
++inline std::vector<std::string> MapDifference(const std::string& stage, const std::vector<Region>& before,
++                                              const std::vector<Region>& after) {
++  std::vector<std::string> lines;
++  size_t more = 0;
++  const auto same = [](const Region& a, const Region& b) {
++    return a.start == b.start && a.end == b.end && a.protection == b.protection && a.type == b.type;
++  };
++  const auto add = [&](const char* what, const Region& region) {
++    if (region.end - region.start < kLarge) return;
++    if (lines.size() >= kLinesPerStage) {
++      ++more;
++      return;
++    }
++    char text[200];
++    std::snprintf(text, sizeof(text), "Diag heap-map %s: %s %012llx-%012llx %llu MiB prot=%x type=%x", stage.c_str(),
++                  what, (unsigned long long)region.start, (unsigned long long)region.end,
++                  (unsigned long long)((region.end - region.start) >> 20), unsigned(region.protection),
++                  unsigned(region.type));
++    lines.push_back(text);
++  };
++  for (const Region& region : after) {
++    bool kept = false;
++    for (const Region& old : before) kept = kept || same(old, region);
++    if (!kept) add("new", region);
++  }
++  for (const Region& region : before) {
++    bool kept = false;
++    for (const Region& now : after) kept = kept || same(now, region);
++    if (!kept) add("gone", region);
++  }
++  if (more) {
++    char text[160];
++    std::snprintf(text, sizeof(text), "Diag heap-map %s: %llu more changed regions not written", stage.c_str(),
++                  (unsigned long long)more);
++    lines.push_back(text);
++  }
++  return lines;
++}
++
++// "Diag heap-map after setup: direct free 5787 MiB; map 212 regions, 9 of 16 MiB or more holding
++// 1904 MiB" (direct_free < 0: not known).
++inline std::string StageLine(const std::string& stage, int64_t direct_free, const std::vector<Region>& map,
++                             bool walk_cut) {
++  uint64_t large = 0, large_bytes = 0;
++  for (const Region& r : map) {
++    if (r.end - r.start < kLarge) continue;
++    ++large;
++    large_bytes += r.end - r.start;
++  }
++  char text[240];
++  char free_text[48];
++  if (direct_free >= 0) std::snprintf(free_text, sizeof(free_text), "%llu MiB", (unsigned long long)(direct_free >> 20));
++  else std::snprintf(free_text, sizeof(free_text), "not known");
++  std::snprintf(text, sizeof(text), "Diag heap-map %s: direct free %s; map %zu regions%s, %llu of 16 MiB or more holding %llu MiB",
++                stage.c_str(), free_text, map.size(), walk_cut ? " (walk cut there)" : "",
++                (unsigned long long)large, (unsigned long long)(large_bytes >> 20));
++  return text;
++}
++
++// The previous point's map and the lines of the next one. The setup points run on the main
++// thread and a snap on the diag thread: one at a time.
++class Mapper {
++ public:
++  std::vector<std::string> Stage(const std::string& stage, std::vector<Region> now, int64_t direct_free,
++                                 bool walk_cut) {
++    std::lock_guard<std::mutex> lock(mu_);
++    std::vector<std::string> lines{StageLine(stage, direct_free, now, walk_cut)};
++    if (have_) {
++      for (std::string& line : MapDifference(stage, last_, now)) lines.push_back(std::move(line));
++    }
++    last_ = std::move(now);
++    have_ = true;
++    return lines;
++  }
++
++ private:
++  std::mutex mu_;
++  std::vector<Region> last_;
++  bool have_ = false;
++};
++
++#if defined(XBOX360PS5_DIAG_HEAP_NEW)
++// A compile-time test option only (fix 265's operator new, which lives on its test branch, not in
++// this fix): a build made with it carries this marker, which tools/source-1.0.2/check_release_elf.py
++// refuses in a release, and needs a work label ("1.0.10-work-...").
++__attribute__((used)) inline const char kTestOnlyMarker[] = "xbox360ps5-diag-test-only";
++constexpr bool IsWorkLabel(const char* label) {
++  for (const char* at = label; *at; ++at)
++    if (at[0] == '-' && at[1] == 'w' && at[2] == 'o' && at[3] == 'r' && at[4] == 'k' && at[5] == '-') return true;
++  return false;
++}
++#endif
++
++}  // namespace xbox360ps5::heap_map
+diff --git a/include/xbox360ps5/diag_switch.hpp b/include/xbox360ps5/diag_switch.hpp
+--- a/include/xbox360ps5/diag_switch.hpp
++++ b/include/xbox360ps5/diag_switch.hpp
+@@ -62,6 +62,8 @@ enum class Id : uint16_t {
+   kGpuApi,        // fix 273b: gpu_diag's measurement sites without memory_boost (gpu_diag::Timed)
+   kThreadCensus,  // fix 273b: guest threads made, ended, alive; entry points; lifetimes
+   kMeasure,       // fix 273b: `measure snap N` takes one thread measurement (MEASURE)
++  kThreadCpu,     // fix 273c: CPU time per emulator thread (thread_cpu.hpp)
++  kHeapMap,       // fix 273c: the memory map's large regions at the setup points and on snap
+   kCount
+ };
+ 
+@@ -86,6 +88,12 @@ inline constexpr Info kProbes[size_t(Id::kCount)] = {
+      "guest threads made, ended, alive; top entry points with creator and lifetime; host threads"},
+     {"measure", "273b", Kind::kIntrusive, 30, 4, 600, "",
+      "'snap N' takes one thread measurement as the guide's does (the picture stands still ~13 s)"},
++    {"thread-cpu", "273c", Kind::kIntrusive, 10, 2, 600, "",
++     "CPU ms/s per emulator thread from its own CPU clock (a SIGUSR2 to each thread a second), the "
++     "process's and the unaccounted rest; without that clock, busy or waiting from samples at 10 Hz"},
++    {"heap-map", "273c", Kind::kMeasure, 30, 64, 0, "",
++     "direct memory free and the memory map's regions of 16 MiB or more that changed, at five points "
++     "of the emulator's setup (when on at start); 'snap N' compares the map now with the last one"},
+ };
+ 
+ // The old switch files that are re-read while a game runs. A diag line for one of these names
+@@ -552,6 +560,8 @@ inline Resolved Resolve(const FileView& global, const FileView& own, std::string
+ // the process may end while the detached thread still waits).
+ using Sink = void (*)(const char* line);
+ using Reporter = void (*)(double window_s, uint32_t gen);
++// Fix 273c: called on the diag thread once for each new snap value of its probe (on or not).
++using Snapper = void (*)(uint32_t snap);
+ 
+ struct Clock {
+   uint64_t mono_ns = 0;  // steady clock
+@@ -620,6 +630,8 @@ struct Core {
+   uint64_t drops_reported_ns = 0;
+   std::array<std::atomic<Reporter>, size_t(Id::kCount)> reporters{};
+   std::array<Window, size_t(Id::kCount)> report_windows{};
++  std::array<std::atomic<Snapper>, size_t(Id::kCount)> snappers{};  // fix 273c
++  std::array<uint32_t, size_t(Id::kCount)> snap_seen{};             // the diag thread's (poll_mu)
+   std::atomic<Sink> sink{nullptr};
+   std::atomic<int> in_sink{0};
+   std::atomic<bool> stopped{false};
+@@ -747,6 +759,16 @@ inline bool Due(Id id, Window& w, uint64_t now_ns, double* window_s) {
+ inline void SetReporter(Id id, Reporter reporter) {
+   core().reporters[size_t(id)].store(reporter, std::memory_order_release);
+ }
++// Fix 273c: probes whose snap is serviced on the diag thread (heap-map's map walk). A snap from
++// before this call does not fire.
++inline void SetSnapper(Id id, Snapper snapper) {
++  Core& c = core();
++  std::lock_guard<std::mutex> lock(c.poll_mu);
++  c.snap_seen[size_t(id)] = SnapValue(id);
++  c.snappers[size_t(id)].store(snapper, std::memory_order_release);
++}
++// Fix 273c: Stop() was called (the log is closing): samplers of their own end their loops.
++inline bool Stopped() { return core().stopped.load(std::memory_order_relaxed); }
+ 
+ // The probe's own words ("reads on"), for its owner thread when words_gen moved. Takes a mutex
+ // for a pointer copy: never per draw.
+@@ -1075,6 +1097,14 @@ inline void Reports(Core& c, const Clock& clock) {
+   }
+ }
+ 
++// Fix 273c: the snaps serviced here (SetSnapper), after Apply published the new values.
++inline void Snaps(Core& c) {
++  for (size_t i = 0; i < size_t(Id::kCount); ++i) {
++    Snapper s = c.snappers[i].load(std::memory_order_acquire);
++    if (s && Snapped(Id(i), c.snap_seen[i])) s(c.snap_seen[i]);
++  }
++}
++
+ inline void ClockSelfTest() {
+   std::string out = "Diag: clocks (for thread-cpu, fix 273c): ";
+ #if defined(_WIN32)
+@@ -1147,6 +1177,7 @@ inline void Poll(const Clock& clock) {
+     for (const std::string& note : c.own_file.parsed.notes) Emit("Diag: " + note);
+   detail::Apply(c, clock, title, title_changed);
+   detail::Reports(c, clock);
++  detail::Snaps(c);  // fix 273c
+ }
+ 
+ // Synchronous, before the emulator's Setup: reads diag.txt (and diag-<ID>.txt when the title is
+diff --git a/include/xbox360ps5/sample_ticket.hpp b/include/xbox360ps5/sample_ticket.hpp
+--- a/include/xbox360ps5/sample_ticket.hpp
++++ b/include/xbox360ps5/sample_ticket.hpp
+@@ -17,6 +17,7 @@
+ 
+ #include <atomic>
+ #include <cstdint>
++#include <mutex>
+ #include <thread>
+ 
+ namespace xbox360ps5 {
+@@ -58,6 +59,16 @@ class Ticket {
+   std::atomic<uintptr_t> target_{0};
+ };
+ 
++// Fix 273c: one sampler at a time. The ticket holds one pending request, and a second Ask would
++// leave the first one waiting for an answer that never comes: SampleThread (MEASURE), ProbeThread
++// (WHERE lines) and TrySampleThreadCpu (the thread-cpu probe, which does not wait for it) take
++// this mutex from the request to the copy of the answer. The signal handler never takes it.
++// Never destroyed (a sampler may still run while the process ends).
++inline std::mutex& SamplerMutex() {
++  static std::mutex* mutex = new std::mutex();
++  return *mutex;
++}
++
+ }  // namespace sample_ticket
+ }  // namespace xbox360ps5
+ 
+diff --git a/include/xbox360ps5/crash_report.hpp b/include/xbox360ps5/crash_report.hpp
+--- a/include/xbox360ps5/crash_report.hpp
++++ b/include/xbox360ps5/crash_report.hpp
+@@ -49,8 +49,28 @@ void ProbeThread(void* thread, const char* name);
+ // slot: when the caller's call was through an import slot (`call *slot(%rip)`), that slot's offset
+ // in the title, which names the imported function through the ELF's relocations; else 0.
+ // cpu: the CPU the thread was on when sampled.
+-struct ThreadSample { unsigned long long rip = 0, caller = 0, caller2 = 0, slot = 0; int cpu = -1; bool in_title = false; };
++// cpu_ns (fix 273c): the thread's own CPU clock when TrySampleThreadCpu asked for it; else -1.
++struct ThreadSample {
++  unsigned long long rip = 0, caller = 0, caller2 = 0, slot = 0;
++  int cpu = -1;
++  bool in_title = false;
++  long long cpu_ns = -1;
++};
+ bool SampleThread(void* thread, ThreadSample* out);
++// Fix 273c: the same sample with the thread's CPU clock (clock_gettime(CLOCK_THREAD_CPUTIME_ID)
++// in its signal handler) in cpu_ns, -1 when that clock fails; for the thread-cpu probe. 1: answered;
++// 0: not answered in time; -1: another sampler (MEASURE, a WHERE probe) is asking, nothing was
++// sent. One sampler at a time: SampleThread and ProbeThread wait for each other, this one does not.
++int TrySampleThreadCpu(void* thread, ThreadSample* out);
++// Fix 273c: the memory map's regions (sceKernelVirtualQuery, as ReportPlatformMemory walks it) for
++// the heap-map probe: at most `cap`, returns how many. DirectMemoryFree: the direct memory free,
++// in bytes; -1 when the kernel does not say.
++struct MapRegion {
++  unsigned long long start = 0, end = 0;
++  int protection = 0, type = 0;
++};
++size_t MemoryRegions(MapRegion* out, size_t cap);
++long long DirectMemoryFree();
+ // Whether every page of a range can be read, found without touching it: the
+ // kernel answers an unreadable address with an error instead of a fault.
+ bool HostReadable(const void* address, size_t bytes);
+diff --git a/platform/ps5/crash_report.cpp b/platform/ps5/crash_report.cpp
+--- a/platform/ps5/crash_report.cpp
++++ b/platform/ps5/crash_report.cpp
+@@ -8,6 +8,8 @@
+ #include "xbox360ps5/sample_ticket.hpp"  // fix 126
+ #include <cstring>
+ #include <atomic>
++#include <ctime>  // fix 273c: the thread CPU clock in the sampling handler
++#include <mutex>  // fix 273c: one sampler at a time
+ #include <cstddef>
+ #include <cstdint>
+ #include <fcntl.h>
+@@ -238,6 +240,9 @@ const char* probe_name = "";
+ // answer goes into sample_slot, which the sampler copies out once it is answered.
+ sample_ticket::Ticket sample_ticket_;
+ ThreadSample sample_slot;
++// Fix 273c: the pending request wants the thread's CPU clock (TrySampleThreadCpu sets it under the
++// sampler mutex before its Ask, and clears it after its Finish).
++std::atomic<bool> sample_wants_cpu{false};
+ // A ProbeThread request (a WHERE line) and its thread: a late answer to a sample prints nothing.
+ std::atomic<bool> where_wanted{false};
+ std::atomic<uintptr_t> where_target{0};
+@@ -251,6 +256,17 @@ void Probe(int, siginfo_t*, void* context) {
+     out->caller = out->caller2 = out->slot = 0;
+     out->cpu = sceKernelGetCurrentCpu();
+     out->in_title = InCode(m[20]);
++    out->cpu_ns = -1;
++#if defined(CLOCK_THREAD_CPUTIME_ID)
++    // Fix 273c: the thread-cpu probe's request. clock_gettime is async-signal-safe; errno is kept
++    // for the code this signal interrupted.
++    if (sample_wants_cpu.load(std::memory_order_relaxed)) {
++      const int saved_errno = errno;
++      struct timespec ts{};
++      if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) out->cpu_ns = (long long)ts.tv_sec * 1000000000ll + ts.tv_nsec;
++      errno = saved_errno;
++    }
++#endif
+     if (!out->in_title && !(m[20] >= 0x40000000 && m[20] < 0x50000000)) {
+       for (uint64_t at = m[23] & ~uint64_t(7), end = at + 0x300; at < end; at += 8) {
+         uint64_t value;
+@@ -271,7 +287,8 @@ void Probe(int, siginfo_t*, void* context) {
+     }
+     if (out->in_title) out->rip -= CodeStart();
+     sample_ticket_.Done(claimed);
+-    return;
++    // Fix 273c: no return here. Two SIGUSR2 sent close together may arrive as one, so a WHERE
++    // request for this thread is answered by the same signal (it was swallowed before).
+   }
+   // Fix 126: only the thread a ProbeThread asked answers with a WHERE line.
+   if (where_target.load() != self || !where_wanted.exchange(false)) return;
+@@ -323,6 +340,7 @@ bool HostReadable(const void* address, size_t bytes) {
+ bool SampleThread(void* thread, ThreadSample* out) {
+   InstallProbe();
+   if (!thread || !out) return false;
++  std::lock_guard<std::mutex> one_sampler(sample_ticket::SamplerMutex());  // fix 273c
+   // Fix 126: a request the thread does not answer within the wait is cancelled; its late answer
+   // finds nothing to write into, so there is no second wait.
+   const uint64_t round = sample_ticket_.Ask(reinterpret_cast<uintptr_t>(thread));
+@@ -335,9 +353,32 @@ bool SampleThread(void* thread, ThreadSample* out) {
+   *out = sample_slot;
+   return true;
+ }
++int TrySampleThreadCpu(void* thread, ThreadSample* out) {
++  // Fix 273c: SampleThread with the thread's CPU clock, for the thread-cpu probe; it never waits
++  // for another sampler (MEASURE holds the mutex for one request at a time).
++  InstallProbe();
++  if (!thread || !out) return 0;
++  std::unique_lock<std::mutex> one_sampler(sample_ticket::SamplerMutex(), std::try_to_lock);
++  if (!one_sampler.owns_lock()) return -1;
++  sample_wants_cpu.store(true, std::memory_order_relaxed);
++  const uint64_t round = sample_ticket_.Ask(reinterpret_cast<uintptr_t>(thread));
++  int answered = 0;
++  if (pthread_kill(reinterpret_cast<pthread_t>(thread), SIGUSR2)) {
++    sample_ticket_.Finish(round);
++  } else {
++    for (int wait = 0; wait < 400 && !sample_ticket_.Answered(round); ++wait) usleep(50);
++    if (sample_ticket_.Finish(round)) {
++      *out = sample_slot;
++      answered = 1;
++    }
++  }
++  sample_wants_cpu.store(false, std::memory_order_relaxed);
++  return answered;
++}
+ void ProbeThread(void* thread, const char* name) {
+   InstallProbe();
+   if (!thread) return;
++  std::lock_guard<std::mutex> one_sampler(sample_ticket::SamplerMutex());  // fix 273c
+   probe_name = name;
+   probe_done = false;
+   where_target = reinterpret_cast<uintptr_t>(thread);
+@@ -628,4 +669,29 @@ void ReportPlatformMemory() {
+   for (const auto& line : lines) pointers.push_back(line.c_str());
+   StageBlock(pointers.data(), pointers.size(), true);
+ }
++size_t MemoryRegions(MapRegion* out, size_t cap) {
++  // Fix 273c: ReportPlatformMemory's walk for the heap-map probe; allocates nothing.
++  struct Info { void* start; void* end; int64_t offset; int protection; int type; unsigned flags; char name[32]; } info;
++  size_t count = 0;
++  uintptr_t at = 0;
++  while (out && count < cap) {
++    info = {};
++    if (sceKernelVirtualQuery(reinterpret_cast<void*>(at), 1, &info, sizeof(info)) != 0) break;
++    out[count].start = uintptr_t(info.start);
++    out[count].end = uintptr_t(info.end);
++    out[count].protection = info.protection;
++    out[count].type = info.type;
++    ++count;
++    if (uintptr_t(info.end) <= at) break;
++    at = uintptr_t(info.end);
++  }
++  return count;
++}
++long long DirectMemoryFree() {
++  size_t free_bytes = 0;
++  int64_t free_at = 0;
++  if (sceKernelAvailableDirectMemorySize(0, sceKernelGetDirectMemorySize(), 0x10000, &free_at, &free_bytes) != 0)
++    return -1;
++  return (long long)free_bytes;
++}
+ }
+diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
+--- a/src/canary_game_main.cpp
++++ b/src/canary_game_main.cpp
+@@ -218,6 +218,8 @@ int PictureState();  // 1: a picture with content was shown; -1: only black for
+ #include "xbox360ps5/net_share_web.hpp"  // fix 252: the settings page's network shares
+ #include "xbox360ps5/diag_switch.hpp"  // fix 273: runtime diagnostics (diag.txt)
+ #include "xbox360ps5/thread_census.hpp"  // fix 273b: the census reporter
++#include "xbox360ps5/heap_map.hpp"  // fix 273c: the heap-map probe
++#include "xbox360ps5/thread_cpu.hpp"  // fix 273c: the thread-cpu probe
+ #include "third_party/imgui/imgui.h"
+ #include <algorithm>
+ #include <atomic>
+@@ -2511,6 +2513,166 @@ void MeasurePerformance(xe::Emulator& emulator, float fps) {
+   }
+   xe::FlushLog();
+ }
++// Fix 273c: the thread-cpu probe's sampler (xbox360ps5/thread_cpu.hpp). No thread exists until
++// diag.txt switches the probe on (the UI loop looks once a second); it then samples every thread
++// of the object table once a second (10 times a second without the thread CPU clock), with a
++// reference held on each during a round as MEASURE does, leaves rounds out while MEASURE runs,
++// and is stopped and joined before the emulator goes (the object is declared after it).
++class ThreadCpuSampler {
++ public:
++  explicit ThreadCpuSampler(xe::Emulator& emulator) : emulator_(emulator) {}
++  ThreadCpuSampler(const ThreadCpuSampler&) = delete;
++  ThreadCpuSampler& operator=(const ThreadCpuSampler&) = delete;
++  ~ThreadCpuSampler() { Stop(); }
++  // The UI loop, once a second: one relaxed load while the probe is off.
++  void Poll() {
++    if (started_ || !xbox360ps5::diag::Enabled(xbox360ps5::diag::Id::kThreadCpu)) return;
++    started_ = true;
++    thread_ = std::thread([this] { Run(); });
++  }
++  // While MEASURE samples the threads (the picture stands still), rounds are left out.
++  void Pause(bool paused) { paused_.store(paused, std::memory_order_relaxed); }
++  void Stop() {
++    {
++      std::lock_guard<std::mutex> lock(mu_);
++      stop_ = true;
++    }
++    cv_.notify_all();
++    if (thread_.joinable()) thread_.join();
++  }
++
++ private:
++  // False when stopping (Stop, or the diagnostics stopped before the log closes).
++  bool Wait(int ms) {
++    std::unique_lock<std::mutex> lock(mu_);
++    cv_.wait_for(lock, std::chrono::milliseconds(ms), [this] { return stop_; });
++    return !stop_ && !xbox360ps5::diag::Stopped();
++  }
++  bool Stopping() {
++    std::lock_guard<std::mutex> lock(mu_);
++    return stop_;
++  }
++  static int64_t ReadClock(long id, int* error) {
++    struct timespec ts{};
++    if (id < 0 || clock_gettime(clockid_t(id), &ts) != 0) {
++      if (error) *error = id < 0 ? 0 : errno;
++      return -1;
++    }
++    return int64_t(ts.tv_sec) * 1000000000ll + int64_t(ts.tv_nsec);
++  }
++#if defined(CLOCK_THREAD_CPUTIME_ID)
++  static constexpr long kThreadClock = long(CLOCK_THREAD_CPUTIME_ID);
++#else
++  static constexpr long kThreadClock = -1;
++#endif
++#if defined(CLOCK_PROCESS_CPUTIME_ID)
++  static constexpr long kProcessClock = long(CLOCK_PROCESS_CPUTIME_ID);
++#else
++  static constexpr long kProcessClock = -1;
++#endif
++  void Run() {
++    namespace diag = xbox360ps5::diag;
++    namespace tc = xbox360ps5::thread_cpu;
++    tc::Accounts accounts;
++    diag::Window window;
++    bool fallback = false, checked = false, was_on = false;
++    int round_ms = tc::kClockRoundMs;
++    const auto fall_back = [&](const std::string& why) {
++      fallback = true;
++      accounts.Reset();
++      window = diag::Window();
++      diag::Line(diag::Id::kThreadCpu, "Diag thread-cpu: " + why +
++                                           "; falling back to samples at 10 Hz (busy: in guest or title code; "
++                                           "else waiting or in a system library)");
++    };
++    while (Wait(round_ms)) {
++      if (!diag::Enabled(diag::Id::kThreadCpu)) {
++        if (was_on) {
++          accounts.Reset();
++          window = diag::Window();
++          was_on = false;
++        }
++        round_ms = tc::kClockRoundMs;
++        continue;
++      }
++      was_on = true;
++      if (!checked) {
++        checked = true;
++        int error = 0;
++        if (ReadClock(kThreadClock, &error) < 0)
++          fall_back("thread CPU clock unsupported (errno " + std::to_string(error) + ")");
++      }
++      if (paused_.load(std::memory_order_relaxed)) {
++        accounts.Skipped();
++      } else {
++        std::vector<tc::Seen> seen;
++        bool skipped = false, clock_failed = false;
++        {
++          auto threads = emulator_.kernel_state()->object_table()->GetObjectsByType<xe::kernel::XThread>();
++          for (auto& thread : threads) {
++            if (Stopping() || paused_.load(std::memory_order_relaxed)) {
++              skipped = true;
++              break;
++            }
++            if (!thread->thread() || !thread->is_running()) continue;
++            tc::Seen s;
++            s.key = tc::Key(thread.get(), thread->handle());
++            s.name = thread->thread_name();
++            xbox360ps5::ThreadSample sample;
++            const int answer = xbox360ps5::TrySampleThreadCpu(thread->thread()->native_handle(), &sample);
++            if (answer < 0) {
++              skipped = true;
++              break;
++            }
++            s.answered = answer > 0;
++            if (s.answered) {
++              s.cpu = sample.cpu;
++              s.cpu_ns = sample.cpu_ns;
++              s.busy = tc::Busy(sample.in_title, sample.rip);
++              if (!fallback && sample.cpu_ns < 0) clock_failed = true;
++            }
++            seen.push_back(std::move(s));
++          }
++        }
++        if (skipped) accounts.Skipped();
++        else accounts.Round(seen, fallback, ReadClock(kProcessClock, nullptr));
++        if (clock_failed && !fallback) fall_back("the thread CPU clock failed in the signal handler");
++      }
++      round_ms = fallback ? tc::kFallbackRoundMs : tc::kClockRoundMs;
++      double window_s = 0;
++      if (diag::Due(diag::Id::kThreadCpu, window, diag::Now().mono_ns, &window_s))
++        diag::Line(diag::Id::kThreadCpu, accounts.Line(window_s, fallback), int64_t(window.closed_gen));
++    }
++  }
++
++  xe::Emulator& emulator_;
++  std::thread thread_;
++  bool started_ = false;  // the UI thread's
++  std::atomic<bool> paused_{false};
++  std::mutex mu_;
++  std::condition_variable cv_;
++  bool stop_ = false;
++};
++// Fix 273c: the heap-map probe (xbox360ps5/heap_map.hpp): direct memory free and the memory map's
++// large regions that changed since the last point. The setup points call it only while the probe
++// is on; a `heap-map snap N` line calls it on the diag thread (HeapMapSnap).
++xbox360ps5::heap_map::Mapper& HeapMapper() {
++  static auto* mapper = new xbox360ps5::heap_map::Mapper();
++  return *mapper;
++}
++void HeapMapStage(const std::string& stage) {
++  namespace hm = xbox360ps5::heap_map;
++  std::vector<xbox360ps5::MapRegion> raw(hm::kMaxRegions);
++  const size_t count = xbox360ps5::MemoryRegions(raw.data(), raw.size());
++  std::vector<hm::Region> now;
++  now.reserve(count);
++  for (size_t n = 0; n < count; ++n)
++    now.push_back({uint64_t(raw[n].start), uint64_t(raw[n].end), raw[n].protection, raw[n].type});
++  for (const std::string& line :
++       HeapMapper().Stage(stage, std::move(now), int64_t(xbox360ps5::DirectMemoryFree()), count >= raw.size()))
++    xbox360ps5::diag::Line(xbox360ps5::diag::Id::kHeapMap, line);
++}
++void HeapMapSnap(uint32_t snap) { HeapMapStage("snap " + std::to_string(snap)); }
+ // The profile the user chose in the launcher, kept between runs (fix 165: in the user's data folder).
+ std::string ProfileFile() { return (xbox360ps5::user_storage::Root() / "profile.txt").string(); }
+ uint64_t SavedProfile() {
+@@ -3254,6 +3416,7 @@ int main(int argc, char** argv) {
+   xbox360ps5::diag::SetSink([](const char* line) { XELOGW("{}", line); });
+   xbox360ps5::diag::SetReporter(xbox360ps5::diag::Id::kThreadCensus,
+                                 &xbox360ps5::thread_census::Report);  // fix 273b
++  xbox360ps5::diag::SetSnapper(xbox360ps5::diag::Id::kHeapMap, &HeapMapSnap);  // fix 273c
+   xbox360ps5::diag::Load(XBOX360PS5_DATA_ROOT, settings_title);
+   xbox360ps5::diag::Start();
+   // The settings page for a phone on the same network. Its key is shown on
+@@ -3518,17 +3681,24 @@ int main(int argc, char** argv) {
+       core_cache /= "opengl";
+     ApplyNetworkConf();
+     xe::Emulator emulator("", storage, saves.root, core_cache);
++    // Fix 273c: after the emulator, so it is stopped and joined before the emulator goes.
++    ThreadCpuSampler thread_cpu_sampler(emulator);
+     BootTiming("emulator made");  // fix 93f
+     Stage("BOOT emulator setup");
+     BootTiming("emulator setup");  // fix 93c
++    if (xbox360ps5::diag::Enabled(xbox360ps5::diag::Id::kHeapMap)) HeapMapStage("before setup");  // fix 273c
+     xbox360ps5::DualSenseInput* input = nullptr;
+     std::array<xbox360ps5::DualSenseInput*, 4> player_inputs{};
+     // Xenia Canary c28af1125: with_presentation (true: the game is shown, as on the PC).
+     auto status = emulator.Setup(&window, &drawer, true, true,
+       [](xe::cpu::Processor* cpu) -> std::unique_ptr<xe::apu::AudioSystem> {
++        if (xbox360ps5::diag::Enabled(xbox360ps5::diag::Id::kHeapMap))
++          HeapMapStage("audio factory (memory and processor made)");  // fix 273c
+         return std::make_unique<xbox360ps5::CanaryAudioSystem>(cpu);
+       },
+       [&started]() -> std::unique_ptr<xe::gpu::GraphicsSystem> {
++        if (xbox360ps5::diag::Enabled(xbox360ps5::diag::Id::kHeapMap))
++          HeapMapStage("graphics factory (audio system made)");  // fix 273c
+         // The OpenGL option is the same renderer on the console's OpenGL driver (glvk carries
+         // out its Vulkan calls there): the driver is chosen before the graphics system starts.
+         if (started.renderer == int(xbox360ps5::Renderer::kOpenGL)) {
+@@ -3538,6 +3708,8 @@ int main(int argc, char** argv) {
+         return std::make_unique<xe::gpu::vulkan::VulkanGraphicsSystem>();
+       },
+       [&input, &player_inputs, &pad](xe::ui::Window*) {
++        if (xbox360ps5::diag::Enabled(xbox360ps5::diag::Id::kHeapMap))
++          HeapMapStage("input factory (graphics system made, not set up)");  // fix 273c
+         std::vector<std::unique_ptr<xe::hid::InputDriver>> drivers;
+         for (uint32_t slot = 0; slot < 4; ++slot) {
+           auto driver = std::make_unique<xbox360ps5::DualSenseInput>(
+@@ -3549,6 +3721,7 @@ int main(int argc, char** argv) {
+     XELOGI("ENGINE SETUP {:08X}", status);
+     Stage("BOOT emulator setup returned");
+     BootTiming("emulator setup returned");  // fix 93c
++    if (xbox360ps5::diag::Enabled(xbox360ps5::diag::Id::kHeapMap)) HeapMapStage("after setup");  // fix 273c
+     xbox360ps5::ReportPlatformMemory();
+     BootTiming("platform memory reported after the setup");  // fix 93f
+     if (status) { recover_gl_initialization(); result = 4; }
+@@ -4912,10 +5085,13 @@ int main(int argc, char** argv) {
+             measure_at = std::chrono::steady_clock::time_point::max();
+             // Fix 47: the picture stands still on purpose while the threads are sampled.
+             xbox360ps5::hang_watch::ui_loop.Mark(xbox360ps5::hang_watch::kUiMeasure);
++            thread_cpu_sampler.Pause(true);  // fix 273c
+             MeasurePerformance(emulator, fps);
++            thread_cpu_sampler.Pause(false);  // fix 273c
+             xbox360ps5::hang_watch::ui_loop.Mark(xbox360ps5::hang_watch::kUiSample);
+           }
+           if (std::chrono::steady_clock::now() - sample_at >= std::chrono::seconds(1)) {
++            thread_cpu_sampler.Poll();  // fix 273c: one relaxed load a second while thread-cpu is off
+             const auto at = std::chrono::steady_clock::now();
+             auto* processor = emulator.graphics_system()->command_processor();
+             const uint64_t frames = processor->refreshed_output_count();
+@@ -5353,6 +5529,7 @@ int main(int argc, char** argv) {
+       // Fix 93c: back from a game, the next process shows the notice again from its first frame.
+       xbox360ps5::leaving_notice::Remember(storage / "leaving-notice.txt", xbox360ps5::leaving_notice::Current(),
+                                            xbox360ps5::leaving_notice::NowMs());
++      thread_cpu_sampler.Stop();  // fix 273c: no signal to the threads while the title restarts
+       xbox360ps5::diag::Stop();  // fix 273: no diag line after the log closes
+       Stage("BOOT restarting the title");
+       {
