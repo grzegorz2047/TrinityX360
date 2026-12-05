@@ -850,8 +850,12 @@ void CheckTree() {
     Before(worker, "OnMemexportSyncPoint(xbox360ps5::memexport_batch::kLifecycle);",
            "ShutdownContext();", "shutdown closes first");
     const std::string shutdown = Body(vk, "void VulkanCommandProcessor::ShutdownContext()");
-    Expect(shutdown.find("{\n  StopAsyncSubmit();  // fix 134\n  AwaitAllQueueOperationsCompletion();") !=
-                   std::string::npos &&
+    // Fix 282 stops fix 278 first (a lifecycle close that may still submit), then fix 134's order.
+    Expect((shutdown.find("{\n  StopAsyncSubmit();  // fix 134\n  AwaitAllQueueOperationsCompletion();") !=
+                    std::string::npos ||
+                shutdown.find("{\n#if XE_PLATFORM_PS5\n  MemexportWaitTouchStop();  // fix 282: before the "
+                              "worker stops (the close may submit)\n#endif\n  StopAsyncSubmit();  // fix 134\n  "
+                              "AwaitAllQueueOperationsCompletion();") != std::string::npos) &&
                shutdown.find("MemexportBatchFreeBuffer();") != std::string::npos,
            "(h) shutdown frees the buffers after fix 134's order");
     // Fix 49's count of the memexport readback wait stays one; the close is counted as one too.

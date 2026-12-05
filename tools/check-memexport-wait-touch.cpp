@@ -1276,8 +1276,17 @@ void CheckTree() {
           {"MemexportWaitTouchServe(true);"}, "PrepareForWait serves");
   InOrder(vk, {"MemexportTouchRefresh();  // fix 277", "MemexportWaitTouchRefresh();  // fix 278"},
           "the refresh");
-  Expect(vk.find("wt::LoadSwitch(XBOX360PS5_DATA_ROOT \"/memexport-wait-touch.txt\", &from)") !=
-                 std::string::npos,
+  // Fix 282: read with the running title (the file, else Halo: Reach's preset), still in one place.
+  size_t switch_reads = 0;
+  for (size_t at = vk.find("\"/memexport-wait-touch.txt\""); at != std::string::npos;
+       at = vk.find("\"/memexport-wait-touch.txt\"", at + 1)) {
+    ++switch_reads;
+  }
+  Expect(switch_reads == 1 &&
+             (vk.find("wt::LoadSwitch(XBOX360PS5_DATA_ROOT \"/memexport-wait-touch.txt\", &from)") !=
+                  std::string::npos ||
+              vk.find("wt::LoadSwitchFor(XBOX360PS5_DATA_ROOT \"/memexport-wait-touch.txt\",") !=
+                  std::string::npos),
          "(h) the switch is read in one place");
   size_t caps = 0;
   for (size_t at = vk.find("MbMaxExports())"); at != std::string::npos;

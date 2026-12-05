@@ -392,8 +392,13 @@ void CheckTree() {
   Expect(vk.find("async_worker_thread_->set_name(\"GPU Submit worker\");") != std::string::npos &&
              vk.find("new kernel::XHostThread(") != std::string::npos,
          "the worker is a named host thread, listed and placed like the others");
+  // Fix 282 stops fix 278 first (its close may still submit), then the worker as before.
   Expect(vk.find("void VulkanCommandProcessor::ShutdownContext() {\n  StopAsyncSubmit();  // fix 134\n  "
-                 "AwaitAllQueueOperationsCompletion();") != std::string::npos,
+                 "AwaitAllQueueOperationsCompletion();") != std::string::npos ||
+             vk.find("void VulkanCommandProcessor::ShutdownContext() {\n#if XE_PLATFORM_PS5\n  "
+                     "MemexportWaitTouchStop();  // fix 282: before the worker stops (the close may submit)\n"
+                     "#endif\n  StopAsyncSubmit();  // fix 134\n  AwaitAllQueueOperationsCompletion();") !=
+                 std::string::npos,
          "the worker stops before shutdown");
   const std::string game_main = Read("src/canary_game_main.cpp");
   const size_t parts = game_main.find("XELOGW(\"{}\", frame_cost_submit_parts.Line(double(summary_samples)));");

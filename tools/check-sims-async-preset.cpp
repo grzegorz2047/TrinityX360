@@ -98,8 +98,13 @@ void CheckTree() {
   const size_t refresh_end =
       refresh == std::string::npos ? std::string::npos : vk.find("\nbool VulkanCommandProcessor::", refresh + 1);
   const std::string refresh_body = refresh == std::string::npos ? std::string() : vk.substr(refresh, refresh_end - refresh);
-  const size_t chunk_pos =
+  // Fix 282: ChunkFor gives the cvar's chunk (floor 16) to every title but Halo: Reach.
+  size_t chunk_pos =
       refresh_body.find("next.chunk_kib = std::max<uint32_t>(cvars::gpu_async_submit_chunk_kib, 16);");
+  if (chunk_pos == std::string::npos) {
+    chunk_pos = refresh_body.find(
+        "next.chunk_kib = async_submit::ChunkFor(cvars::gpu_async_submit_chunk_kib, title_id, wt_on_,");
+  }
   const size_t parse_pos = refresh_body.find("not_understood = async_submit::Parse(text, next);");
   Expect(refresh != std::string::npos, "fix 215: RefreshAsyncSubmitSettings in the tree");
   Expect(vk.find("DEFINE_uint32(gpu_async_submit_chunk_kib, 256,") != std::string::npos,
