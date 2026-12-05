@@ -469,6 +469,7 @@ also listed here.
 | 278c (`278c-memexport-pass-writes`) | part of the 278 switch: with `write-pass on`, the game's writes to other data next to the batched exports no longer wait either (only where no exported data shares the same 4 KiB), and the log names the remaining slow places | host-checked (`tools/check-memexport-wait-touch.cpp`) |
 | 278d (`278d-memexport-jit-only`) | part of the 278 switch: safety after a crash in a test of 278c; only the game's own translated code is examined when it touches the watched memory, a thread already holding the emulator's global lock never waits, and a crash in this path is named in the crash report | host-checked (`tools/check-memexport-wait-touch.cpp`) |
 | 278e (`278e-memexport-early-close`) | part of the 278 switch: when the game reads the watched memory in a tight loop, the emulator finishes the batch early instead of handling every read, and the log names any emulator code that touched that memory | host-checked (`tools/check-memexport-wait-touch.cpp`) |
+| 278f (`278f-memexport-write-pass-all`) | part of the 278 switch: with `write-pass all`, the game's writes next to the batched exports never wait; the emulator finishes the batch on its own thread before it draws again | host-checked (`tools/check-memexport-wait-touch.cpp`) |
 
 ## Comparison with the official executable
 

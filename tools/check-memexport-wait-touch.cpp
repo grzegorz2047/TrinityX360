@@ -33,6 +33,11 @@
 //  (m) fix 278e: page counts per deferral (16 pages), the budgets (page first), the hard cap,
 //      the host-fault table and its text; the tree: the early close request, the stat fix,
 //      the trail compiled out, DescribeCodeAddress;
+//  (n) fix 278f: write-pass all; the decision lets a store into a unit with pending bytes through,
+//      never the bytes; fix 235's real MergePiece with that unit dirty and its snapshot from
+//      before the store keeps the CPU's bytes and lands the exports, 2000 cases; the tree: the
+//      same invalidation before the store, the hazard close in the draw prologue, 235's dirty
+//      path from the invalidation callback;
 //  (h) the assembled tree: the dispatch by owner bits, the coverage test in the four views, the
 //      sync point deferring after the serve and before the close, the deferral order (start,
 //      arm, check), the close releasing waiters only after the merge (and on a failed wait),
@@ -773,8 +778,9 @@ void CheckPass() {
                "write-pass off 0, a write into a unit with pending bytes 0; writes that waited: "
                "into a unit without pending bytes 0, into a unit with pending bytes 1; faults in "
                "host code (not decoded) 0; waits refused under a nested global lock 0; early "
-               "closes asked by the budget: per deferral 0, per page 0; host code faults 0; 32 "
-               "places, 2 more not kept",
+               "closes asked by the budget: per deferral 0, per page 0; writes let through into "
+               "units with pending bytes 0, fix 235's pre-flight closes after CPU writes 0; host "
+               "code faults 0; 32 places, 2 more not kept",
            "(i) the third line: " + lines[0]);
     Expect(lines[1] ==
                "Memexport wait on touch (fix 278c), place 1: pc3: let through reads 0, writes 0; "
@@ -971,6 +977,91 @@ void CheckStores() {
     ++merges;
   }
   Expect(merges == 3000, "(j) 3000 merges fuzzed");
+}
+
+// ---- (n) fix 278f: `write-pass all` ------------------------------------------------------------
+void CheckWriteAll() {
+  Expect(P("on write-pass all").write_pass && P("on write-pass all").write_all &&
+             P("on write-pass on").write_pass && !P("on write-pass on").write_all &&
+             !P("on write-pass off").write_pass && !P("on write-pass off").write_all &&
+             P("on write-pass all").not_understood == 0,
+         "(n) write-pass off|on|all");
+  wt::Snapshot snap;
+  snap.Publish(std::vector<mb::Range>{{0x03A44380, 0x8C000}});
+  Expect(wt::PassWrite(true, true, true, false, true, 0x03AD0400, 4, 12, snap, 0, 64, true) ==
+                 wt::Pass::kPassed &&
+             wt::PassWrite(true, true, true, false, true, 0x03A44100, 4, 12, snap, 0, 64, true) ==
+                 wt::Pass::kPassed &&
+             wt::PassWrite(true, true, true, false, true, 0x03AD0400, 4, 12, snap, 0, 64, false) ==
+                 wt::Pass::kUnitPending,
+         "(n) `all` lets a store into a unit with pending bytes through, `on` does not");
+  Expect(wt::PassWrite(true, true, true, false, true, 0x03A50000, 4, 12, snap, 0, 64, true) ==
+                 wt::Pass::kInside &&
+             wt::PassWrite(true, true, true, false, true, 0x03A4437E, 4, 12, snap, 0, 64, true) ==
+                 wt::Pass::kInside &&
+             wt::PassWrite(true, true, false, false, true, 0x03AD0400, 4, 12, snap, 0, 64, true) ==
+                 wt::Pass::kUndecodable &&
+             wt::PassWrite(true, true, true, true, true, 0x03AD0400, 4, 12, snap, 0, 64, true) ==
+                 wt::Pass::kOther &&
+             wt::PassWrite(true, false, true, false, true, 0x03AD0400, 4, 12, snap, 0, 64, true) ==
+                 wt::Pass::kWriteOff,
+         "(n) never the pending bytes, a refused instruction, a crossing, or with write-pass off");
+  // Fix 235's own merge with the unit the store went into: the unit is dirty, its snapshot taken
+  // before the store (SharedMemory::MarkBatchDirty, run by NoteBatchCpuWrite in the store's own
+  // invalidation callback), the CPU's bytes next to the piece; the close (MergePiece, which takes
+  // MergeKeepCpu for a dirty unit) keeps them, and the GPU's exports land around them.
+  std::mt19937 rng(2781);
+  uint64_t kept = 0, landed = 0;
+  for (int n = 0; n < 2000; ++n) {
+    const uint32_t unit_log2 = 12;
+    std::vector<uint8_t> guest(0x3000), before(0x3000), after(0x3000), snapshot(0x3000);
+    for (auto& b : guest) b = uint8_t(rng());
+    // The piece starts inside the middle unit (0x1000-0x1FFF), dword-aligned, as exports are.
+    const uint32_t start = 0x1000 + 4 * (1 + rng() % 0x300);
+    const uint32_t size = 4 * (1 + rng() % ((0x2FF0 - start) / 4));
+    for (uint32_t i = 0; i < 0x3000; ++i) {
+      before[i] = guest[i];
+      after[i] = (i >= start && i < start + size && rng() % 3 == 0) ? uint8_t(rng()) : guest[i];
+    }
+    snapshot = guest;  // the unit's bytes when the CPU first wrote it
+    // The CPU's store: up to 8 bytes in the middle unit, before the piece (never its bytes).
+    std::vector<std::pair<uint32_t, uint8_t>> cpu;
+    if (start > 0x1000) {
+      const uint32_t at = 0x1000 + rng() % (start - 0x1000);
+      const uint32_t len = std::min<uint32_t>(1 + rng() % 8, start - at);
+      for (uint32_t i = 0; i < len; ++i) {
+        guest[at + i] = uint8_t(guest[at + i] + 1 + rng() % 254);
+        cpu.push_back({at + i, guest[at + i]});
+      }
+    }
+    mb::MergeCounts counts;
+    mb::MergePiece(guest.data() + start, before.data() + start, after.data() + start, start, size,
+                   unit_log2,
+                   [&](uint32_t unit) {
+                     mb::UnitState u;
+                     u.dirty = unit == 1;  // the unit the CPU wrote
+                     u.snapshot = snapshot.data() + (size_t(unit) << unit_log2);
+                     return u;
+                   },
+                   counts);
+    for (const auto& c : cpu) {
+      if (guest[c.first] != c.second) {
+        Expect(false, "(n) fix 235's merge lost a CPU byte at " + std::to_string(c.first));
+        break;
+      }
+      ++kept;
+    }
+    for (uint32_t i = start; i < start + size; ++i) {
+      if (guest[i] != after[i]) {
+        Expect(false, "(n) an exported byte did not land at " + std::to_string(i));
+        break;
+      }
+      ++landed;
+    }
+  }
+  Expect(kept > 1000 && landed > 100000,
+         "(n) CPU bytes kept " + std::to_string(kept) + ", exported bytes landed " +
+             std::to_string(landed));
 }
 
 // ---- (m) fix 278e: the budgets ask for an early close; host faults --------------------------
@@ -1252,6 +1343,38 @@ void CheckTree() {
   Expect(vk.find("\"D\",") != std::string::npos && vk.find("\"C\",") != std::string::npos &&
              vk.find("\"c\",") != std::string::npos,
          "(h) fix 278d: deferral, close and closed lines from the GPU thread");
+  // Fix 278f.
+  InOrder(Body(vk, "bool VulkanCommandProcessor::MemexportPassHook("),
+          {"passes, limit, gate.write_all.load(std::memory_order_relaxed))", "if (is_write) {",
+           "memory->TriggerPhysicalMemoryCallbacks(", "std::memcpy(memory->TranslatePhysical(physical), bytes, access.size);",
+           "if (wt::UnitHasPending(wt::PendingSnapshot(), physical, access.size,",
+           "gate.passed_stores_b.fetch_add("},
+          "fix 278f: a store into a unit with pending bytes goes through the same invalidation "
+          "(fix 235's NoteBatchCpuWrite) before the store, and is counted");
+  InOrder(Body(vk, "void VulkanCommandProcessor::FlushMemexportBatch(uint32_t cause) {"),
+          {"++mb_stats_.closes[", "if (XE_UNLIKELY(wt_on_) && cause == mb::kPreflightCpu) {",
+           "hazard_closes.fetch_add("},
+          "fix 278f: fix 235's pre-flight closes after CPU writes are counted");
+  InOrder(vk,
+          {"MemexportWaitTouchServe(false);  // fix 278: a waiting thread's close",
+           "} else if (shared_memory_->BatchHazard()) {", "preflight = mb::kPreflightCpu;",
+           "FlushMemexportBatch(preflight);",
+           "// Two iterations because a submission"},
+          "fix 278f relies on it: fix 235's hazard close is still in the draw prologue, before "
+          "anything of the draw is recorded");
+  const std::string sm = ReadText(".deps/xenia-canary/src/xenia/gpu/shared_memory.cc");
+  InOrder(sm,
+          {"void SharedMemory::MarkBatchDirty(uint32_t unit) {", "std::memcpy(batch_snap_pool_",
+           "memory().TranslatePhysical(unit << page_size_log2_)",
+           "void SharedMemory::NoteBatchCpuWrite(", "MarkBatchDirty(unit);",
+           "batch_hazard_.store(true", "NoteBatchCpuWrite(page_first, page_last, hit_address);"},
+          "fix 278f relies on it: a CPU write into a pending unit snapshots it first, marks it "
+          "dirty and sets the hazard, from the invalidation callback");
+  InOrder(Body(sm, "uint32_t SharedMemory::EndBatchPeriod(std::vector<uint32_t>* cpu_writes) {"),
+          {"batch_dirty_bits_[i]", "batch_pending_bits_[i]", "system_page_flags_valid_[unit >> 6], ~bit",
+           "++invalidated;"},
+          "fix 278f relies on it: after the merge, the GPU copy of every dirty pending unit is "
+          "dropped, so its next use uploads the merged bytes with the CPU's write");
   // Fix 278e.
   InOrder(Body(vk, "bool VulkanCommandProcessor::MemexportPassHook("),
           {"wt::HostFaultTable().Note(ex->pc(), guest_virtual, is_write,", "return false;",
@@ -1313,6 +1436,7 @@ int main() {
   CheckStores();
   CheckTrail();
   CheckBudgets();
+  CheckWriteAll();
   CheckTree();
   if (failures) {
     std::printf("check-memexport-wait-touch: %d failures\n", failures);
