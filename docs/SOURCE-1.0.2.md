@@ -465,6 +465,7 @@ also listed here.
 | 272 (`272-thread-reclaim`) | issue #112: games that start many short background tasks while they load (Deca Sports Freedom) no longer run out of room for new ones and stop on a loading screen for good. |
 | 277 (`277-memexport-touch-probe`) | a measure-only probe for games whose memory exports fix 235 batches (Halo: Reach): after each batch is delivered, does the game's CPU touch that memory before the next one, how soon, and from where in its code. Off unless `memexport-touch.txt` says `on`; changes nothing the game sees | host-checked (`tools/check-memexport-touch-probe.cpp`) |
 | 278 (`278-memexport-wait-on-touch`) | an A/B switch for games whose memory exports fix 235 batches (Halo: Reach), off by default: the GPU thread no longer waits for the GPU at every point the game could learn the exports are done; it waits only when the game's CPU actually touches that memory. Off unless `memexport-wait-touch.txt` says `on` | host-checked (`tools/check-memexport-wait-touch.cpp`) |
+| 278b (`278b-memexport-pass-outside`) | part of the 278 switch: the game's reads of other data that shares a memory page with the batched exports no longer wait for them; only reads of the exported bytes do | host-checked (`tools/check-memexport-wait-touch.cpp`) |
 
 ## Comparison with the official executable
 

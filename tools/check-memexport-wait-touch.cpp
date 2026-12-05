@@ -16,6 +16,11 @@
 //      same model, which proves it can see a stale read;
 //  (f) the same with real threads and the real Touch on a real mutex;
 //  (g) the lines word for word;
+//  (i) fix 278b: the pass words, the load decoder on real instruction bytes (MOVBE, MOV, MOVZX,
+//      MOVSX, MOVSXD; what it refuses), the effective address, the loaded value (swap, zero and
+//      sign extension, 16-bit merge), the pass decision, the snapshot's overflow, the limit, the
+//      code table and the third line; the model above also lets reads of other data through
+//      (and catches a pass that does not know the pending bytes);
 //  (h) the assembled tree: the dispatch by owner bits, the coverage test in the four views, the
 //      sync point deferring after the serve and before the close, the deferral order (start,
 //      arm, check), the close releasing waiters only after the merge (and on a failed wait),
@@ -207,9 +212,11 @@ void CheckGate() {
 }
 
 // ---- (e) the model ---------------------------------------------------------------------------
-// Two pages of exported bytes. gpu: the GPU's copy (version), mem: guest memory, announced: the
-// newest version a sync point told the guest of. A guest read must never see mem < announced.
-enum class Flaw { kNone, kNoWait, kSingleWait, kArmBeforeBegin };
+// Two host pages, each with pending exported bytes in its upper half and other data in its lower
+// half. gpu: the GPU's copy (version), mem: guest memory, announced: the newest version a sync
+// point told the guest of. A guest read of pending bytes must never see mem < announced. Fix
+// 278b: a read of the other half while deferred goes through the real PassRead (the watch stays).
+enum class Flaw { kNone, kNoWait, kSingleWait, kArmBeforeBegin, kPassInside };
 
 struct Model {
   Flaw flaw = Flaw::kNone;
@@ -227,8 +234,17 @@ struct Model {
   int depth = 0;  // the pause callback runs other actors; no nesting of waits
   enum State { kIdle, kRetry } state[2] = {kIdle, kIdle};
   int page_of[2] = {0, 0};
+  bool inside_of[2] = {true, true};
+  uint32_t limit = 512;
+  uint64_t passed = 0, budget = 0, outside_reads = 0;
+  wt::Snapshot snapshot;
 
-  explicit Model(uint32_t seed, Flaw f) : flaw(f), rng(seed) {}
+  explicit Model(uint32_t seed, Flaw f) : flaw(f), rng(seed) {
+    limit = R(2) ? 512 : 1 + R(3);  // also the limit at work
+  }
+  static uint32_t Address(int page, bool inside) {
+    return uint32_t(page) * 0x4000u + (inside ? 0x2000u : 0x100u);
+  }
   uint32_t R(uint32_t n) { return uint32_t(rng() % n); }
 
   void Close() {
@@ -245,7 +261,15 @@ struct Model {
       const bool arm_now = (gpu_step == 1) == (flaw == Flaw::kArmBeforeBegin);
       if (arm_now) {
         if (locked) return;
-        if (!gpu_was) watched[0] = watched[1] = true;
+        if (!gpu_was) {
+          const std::vector<mb::Range> pieces = {{0x2000, 0x2000}, {0x6000, 0x2000}};
+          if (flaw == Flaw::kPassInside) {
+            snapshot.Publish(std::vector<mb::Range>());  // broken: the pieces are not known
+          } else {
+            snapshot.Publish(pieces);
+          }
+          watched[0] = watched[1] = true;
+        }
       } else {
         wt::BeginDeferral(gate);
       }
@@ -329,9 +353,23 @@ struct Model {
   // One step of guest thread t. `nested`: called while the other waits (no wait of its own).
   void GuestStep(int t, bool nested) {
     if (locked) return;  // the global lock is held by the other thread's hook
-    if (state[t] == kIdle) page_of[t] = int(R(2));
+    if (state[t] == kIdle) {
+      page_of[t] = int(R(2));
+      inside_of[t] = R(2) != 0;
+    }
     const int p = page_of[t];
     if (watched[p]) {
+      // Fix 278b: the fault handler offers the read first (the lock held, no wait).
+      const wt::Pass pass =
+          wt::PassRead(gate.deferred, false, true, false, true, Address(p, inside_of[t]), 4,
+                       snapshot, gate.deferral_passes, limit);
+      if (pass == wt::Pass::kPassed) {
+        ++passed;
+        ++gate.deferral_passes;
+        Read(t);
+        return;
+      }
+      if (pass == wt::Pass::kBudget) ++budget;
       if (nested && gate.deferred) return;  // would wait: not inside another wait
       locked = true;
       Hook(t);
@@ -340,8 +378,15 @@ struct Model {
       state[t] = kRetry;  // the access runs again after the handler returns
       return;
     }
+    Read(t);
+  }
+  void Read(int t) {
     ++reads;
-    if (mem < announced) ++stale;
+    if (inside_of[t]) {
+      if (mem < announced) ++stale;
+    } else {
+      ++outside_reads;  // other data: not the exports
+    }
     state[t] = kIdle;
   }
   void Run(int steps) {
@@ -357,7 +402,7 @@ struct Model {
 };
 
 void CheckModel() {
-  uint64_t stale = 0, reads = 0, waits = 0, rounds = 0, deferrals = 0;
+  uint64_t stale = 0, reads = 0, waits = 0, rounds = 0, deferrals = 0, passed = 0, budget = 0;
   for (uint32_t seed = 1; seed <= 3000; ++seed) {
     Model m(seed, Flaw::kNone);
     m.Run(400);
@@ -366,7 +411,12 @@ void CheckModel() {
     waits += m.waits;
     rounds += m.rounds_seen;
     deferrals += m.deferrals;
+    passed += m.passed;
+    budget += m.budget;
   }
+  Expect(passed > 10000 && budget > 100,
+         "(e) fix 278b lets reads of the other data through, and the limit makes some wait "
+         "(passed " + std::to_string(passed) + ", over the limit " + std::to_string(budget) + ")");
   Expect(stale == 0, "(e) no stale read in 3000 interleavings (saw " + std::to_string(stale) + ")");
   Expect(reads > 100000 && waits > 1000 && deferrals > 10000,
          "(e) the model reads, defers and waits a lot (reads " + std::to_string(reads) +
@@ -375,11 +425,13 @@ void CheckModel() {
                          std::to_string(rounds) + ")");
   summary += "model: " + std::to_string(reads) + " reads, " + std::to_string(deferrals) +
              " deferrals, " + std::to_string(waits) + " waits, " + std::to_string(rounds) +
-             " second looks";
-  const Flaw flaws[] = {Flaw::kNoWait, Flaw::kSingleWait, Flaw::kArmBeforeBegin};
+             " second looks, " + std::to_string(passed) + " reads let through";
+  const Flaw flaws[] = {Flaw::kNoWait, Flaw::kSingleWait, Flaw::kArmBeforeBegin,
+                        Flaw::kPassInside};
   const char* names[] = {"no wait", "one wait without the second look",
-                         "arming before the deferral starts"};
-  for (int f = 0; f < 3; ++f) {
+                         "arming before the deferral starts",
+                         "letting reads through without knowing the pending bytes"};
+  for (int f = 0; f < 4; ++f) {
     uint64_t bad = 0;
     for (uint32_t seed = 1; seed <= 3000 && !bad; ++seed) {
       Model m(seed, flaws[f]);
@@ -530,13 +582,167 @@ void CheckLines() {
                "(400 calls)",
            "(g) line 1: " + l[0]);
     Expect(l[1] ==
-               "Memexport wait on touch (fix 278), last 30 s: touches that waited 50 (reads 48, "
-               "writes 2, not faults 0; guest 50, host 0), 3.33 ms/s in all, 2.00 ms on "
+               "Memexport wait on touch (fix 278), last 30 s: touches that waited 50 (inside the "
+               "pending bytes 0, outside them on a watched page 0; reads 48, writes 2, not "
+               "faults 0; guest 50, host 0), 3.33 ms/s in all, 2.00 ms on "
                "average, 9.00 ms at most, again for a newer deferral 0; gave up 0, GPU-thread "
                "touches 0; the GPU thread waited for the GPU at closes 100.00 ms/s (402 closes)",
            "(g) line 2: " + l[1]);
   }
   Expect(g.waits == 0 && g.wait_ns == 0, "(g) the gate's counters start over");
+}
+
+// ---- (i) fix 278b: the words, the decoder, the value, the decision ----------------------------
+wt::Load D(std::vector<uint8_t> bytes, bool* ok) {
+  bytes.resize(16, 0x90);
+  wt::Load l;
+  *ok = wt::DecodeLoad(bytes.data(), &l);
+  return l;
+}
+
+void CheckPass() {
+  const wt::Settings d = P("on");
+  Expect(d.pass && d.pass_limit == 512, "(i) reads let through by default, 512 a deferral");
+  const wt::Settings s = P("on pass off pass-limit 7");
+  Expect(!s.pass && s.pass_limit == 7 && s.not_understood == 0, "(i) pass off, pass-limit");
+  Expect(P("pass-limit 0").pass_limit == 1 && P("pass-limit 999999").pass_limit == 100000 &&
+             P("pass maybe").not_understood == 2,
+         "(i) the limit's clamps, a malformed pass word");
+  bool ok = false;
+  wt::Load l = D({0x0F, 0x38, 0xF0, 0x0C, 0x02}, &ok);  // movbe ecx, [rdx+rax]
+  Expect(ok && l.length == 5 && l.size == 4 && l.dest_bits == 32 && l.byte_swap && l.reg == 1 &&
+             l.has_base && l.base == 2 && l.has_index && l.index == 0 && l.scale == 1 &&
+             l.displacement == 0,
+         "(i) movbe ecx, [rdx+rax] (the JIT's 32-bit guest load)");
+  l = D({0x44, 0x0F, 0x38, 0xF0, 0x24, 0x02}, &ok);  // movbe r12d, [rdx+rax]
+  Expect(ok && l.length == 6 && l.reg == 12 && l.size == 4, "(i) movbe r12d (REX.R)");
+  l = D({0x48, 0x0F, 0x38, 0xF0, 0x0C, 0x02}, &ok);
+  Expect(ok && l.size == 8 && l.dest_bits == 64, "(i) movbe rcx (REX.W)");
+  l = D({0x66, 0x0F, 0x38, 0xF0, 0x0C, 0x02}, &ok);
+  Expect(ok && l.size == 2 && l.dest_bits == 16 && l.length == 6, "(i) movbe cx (66)");
+  l = D({0x8B, 0x4C, 0x02, 0x10}, &ok);  // mov ecx, [rdx+rax+0x10]
+  Expect(ok && l.length == 4 && !l.byte_swap && l.displacement == 0x10, "(i) mov, disp8");
+  l = D({0x8B, 0x8C, 0x02, 0x00, 0x01, 0x00, 0x00}, &ok);
+  Expect(ok && l.length == 7 && l.displacement == 0x100, "(i) mov, disp32");
+  l = D({0x8B, 0x4A, 0xF0}, &ok);  // mov ecx, [rdx-0x10]
+  Expect(ok && l.length == 3 && l.has_base && l.base == 2 && !l.has_index &&
+             l.displacement == -16,
+         "(i) mov, base and a negative disp8, no SIB");
+  l = D({0x8B, 0x0C, 0x85, 0x00, 0x10, 0x00, 0x00}, &ok);  // mov ecx, [rax*4+0x1000]
+  Expect(ok && l.length == 7 && !l.has_base && l.has_index && l.index == 0 && l.scale == 4 &&
+             l.displacement == 0x1000,
+         "(i) SIB without a base, scale 4");
+  l = D({0x41, 0x8B, 0x0C, 0x24}, &ok);  // mov ecx, [r12]
+  Expect(ok && l.has_base && l.base == 12 && !l.has_index && l.length == 4,
+         "(i) [r12] (SIB, no index)");
+  l = D({0x0F, 0xB6, 0x0C, 0x02}, &ok);
+  Expect(ok && l.size == 1 && !l.sign_extend && l.dest_bits == 32, "(i) movzx ecx, byte");
+  l = D({0x48, 0x0F, 0xBF, 0x0C, 0x02}, &ok);
+  Expect(ok && l.size == 2 && l.sign_extend && l.dest_bits == 64, "(i) movsx rcx, word");
+  l = D({0x48, 0x63, 0x0C, 0x02}, &ok);
+  Expect(ok && l.size == 4 && l.sign_extend && l.dest_bits == 64, "(i) movsxd rcx, dword");
+  const std::vector<std::vector<uint8_t>> rejected = {
+      {0x8B, 0x0D, 0, 0, 0, 0},              // RIP-relative
+      {0x8B, 0xC8},                          // mov ecx, eax
+      {0xC5, 0xFA, 0x6F, 0x04, 0x02},        // vmovdqu
+      {0xF0, 0x8B, 0x0C, 0x02},              // lock
+      {0x67, 0x8B, 0x0C, 0x02},              // address size
+      {0x65, 0x8B, 0x0C, 0x02},              // gs:
+      {0x8B, 0x24, 0x02},                    // mov esp, [...]
+      {0x89, 0x0C, 0x02},                    // a store
+      {0x0F, 0x38, 0xF1, 0x0C, 0x02},        // movbe store
+      {0x63, 0x0C, 0x02},                    // movsxd without REX.W
+      {0x66, 0x0F, 0xB6, 0x0C, 0x02},        // movzx with 66
+  };
+  for (size_t i = 0; i < rejected.size(); ++i) {
+    D(rejected[i], &ok);
+    Expect(!ok, "(i) not decoded: case " + std::to_string(i));
+  }
+  // The address and the value.
+  uint64_t regs[16] = {};
+  regs[2] = 0x1000;  // rdx: the membase
+  regs[0] = 0x30;    // rax
+  l = D({0x8B, 0x4C, 0x82, 0x08}, &ok);  // mov ecx, [rdx+rax*4+8]
+  Expect(ok && wt::EffectiveAddress(l, regs) == 0x1000 + 0xC0 + 8, "(i) the effective address");
+  const uint8_t mem[8] = {0x11, 0x22, 0x33, 0x84, 0x55, 0x66, 0x77, 0x88};
+  l = D({0x0F, 0x38, 0xF0, 0x0C, 0x02}, &ok);
+  Expect(wt::LoadResult(l, mem, 0xFFFFFFFFFFFFFFFFull) == 0x11223384ull,
+         "(i) movbe r32: swapped, the upper half cleared");
+  l = D({0x8B, 0x0C, 0x02}, &ok);
+  Expect(wt::LoadResult(l, mem, 0) == 0x84332211ull, "(i) mov r32: as in memory");
+  l = D({0x66, 0x0F, 0x38, 0xF0, 0x0C, 0x02}, &ok);
+  Expect(wt::LoadResult(l, mem, 0xAAAABBBBCCCCDDDDull) == 0xAAAABBBBCCCC1122ull,
+         "(i) movbe r16: the upper 48 bits stay");
+  l = D({0x48, 0x0F, 0x38, 0xF0, 0x0C, 0x02}, &ok);
+  Expect(wt::LoadResult(l, mem, 0) == 0x1122338455667788ull, "(i) movbe r64");
+  l = D({0x48, 0x0F, 0xBE, 0x0C, 0x02}, &ok);
+  const uint8_t neg[1] = {0x80};
+  Expect(wt::LoadResult(l, neg, 0) == 0xFFFFFFFFFFFFFF80ull, "(i) movsx r64, m8: sign");
+  l = D({0x0F, 0xBE, 0x0C, 0x02}, &ok);
+  Expect(wt::LoadResult(l, neg, 0xFFFFFFFF00000000ull) == 0xFFFFFF80ull,
+         "(i) movsx r32, m8: sign to 32 bits, the upper half cleared");
+  l = D({0x0F, 0xB7, 0x0C, 0x02}, &ok);
+  Expect(wt::LoadResult(l, mem + 2, 0xFFFFFFFFFFFFFFFFull) == 0x8433ull, "(i) movzx r32, m16");
+  l = D({0x48, 0x63, 0x0C, 0x02}, &ok);
+  Expect(wt::LoadResult(l, mem, 0) == 0xFFFFFFFF84332211ull, "(i) movsxd r64, m32");
+  // The decision.
+  wt::Snapshot snap;
+  snap.Publish(std::vector<mb::Range>{{0x03A44380, 0x8C000}});
+  Expect(wt::Overlaps(snap, 0x03A44380, 1) && !wt::Overlaps(snap, 0x03A44000, 0x380) &&
+             wt::Overlaps(snap, 0x03A4437C, 8) && !wt::Overlaps(snap, 0x03AD0380, 4),
+         "(i) the pending bytes, exactly");
+  const uint32_t header = 0x03A44100;
+  Expect(wt::PassRead(true, false, true, false, true, header, 4, snap, 0, 512) ==
+             wt::Pass::kPassed,
+         "(i) a read of the other data on the page goes through");
+  Expect(wt::PassRead(true, false, true, false, true, 0x03A50000, 4, snap, 0, 512) ==
+             wt::Pass::kInside &&
+             wt::PassRead(true, false, true, false, true, 0x03A4437E, 4, snap, 0, 512) ==
+                 wt::Pass::kInside,
+         "(i) a read of the pending bytes, or touching them, waits");
+  Expect(wt::PassRead(false, false, true, false, true, header, 4, snap, 0, 512) ==
+                 wt::Pass::kNotDeferred &&
+             wt::PassRead(true, true, true, false, true, header, 4, snap, 0, 512) ==
+                 wt::Pass::kOther &&
+             wt::PassRead(true, false, false, false, true, header, 4, snap, 0, 512) ==
+                 wt::Pass::kUndecodable &&
+             wt::PassRead(true, false, true, true, true, header, 4, snap, 0, 512) ==
+                 wt::Pass::kOther &&
+             wt::PassRead(true, false, true, false, false, header, 4, snap, 0, 512) ==
+                 wt::Pass::kOther &&
+             wt::PassRead(true, false, true, false, true, header, 4, snap, 512, 512) ==
+                 wt::Pass::kBudget &&
+             wt::PassRead(true, false, true, false, true, header, 4, snap, 0, 0) ==
+                 wt::Pass::kBudget,
+         "(i) no deferral, a write, not decoded, a crossing, a shared page, over the limit, "
+         "pass off: not let through");
+  wt::Snapshot many;
+  std::vector<mb::Range> lots(wt::Snapshot::kMax + 1, mb::Range{0x100, 4});
+  many.Publish(lots);
+  Expect(many.overflow && wt::Overlaps(many, 0x10000000, 4),
+         "(i) too many pieces: everything counts as pending");
+  wt::Gate g;
+  g.deferral_passes = 9;
+  wt::BeginDeferral(g);
+  Expect(g.deferral_passes == 0, "(i) a new deferral starts its own count");
+  wt::PcTable t;
+  const uint8_t code[8] = {0x0F, 0x38, 0xF0, 0x0C, 0x02, 0x90, 0x90, 0x90};
+  for (uint64_t pc = 1; pc <= wt::PcTable::kSlots + 2; ++pc) t.Find(pc, code);
+  ++t.Find(1, code)->passed;
+  ++t.Find(1, code)->passed;
+  ++t.Find(2, code)->waited_outside;
+  g.passed = 5;
+  g.not_passed_inside = 1;
+  const std::string line =
+      wt::PassLine(g, t, 30.0, [](uint64_t pc) { return "pc" + std::to_string(pc); });
+  Expect(line.rfind("Memexport wait on touch (fix 278b), last 30 s: reads outside the pending "
+                    "bytes let through without a wait 5; not let through: inside 1, not a load "
+                    "it decodes 0, a write, a page crossing or a shared page 0, over the limit "
+                    "0; code: pc1 passed 2, waited inside 0, outside 0 (bytes 0F 38 F0 0C 02 90 "
+                    "90 90); pc2 passed 0, waited inside 0, outside 1 (bytes",
+                    0) == 0 &&
+             line.find("; 2 others") != std::string::npos && t.used == 0 && g.passed == 0,
+         "(i) the third line, most first, and the counts start over: " + line);
 }
 
 std::string Body(const std::string& text, const std::string& signature) {
@@ -645,6 +851,36 @@ void CheckTree() {
   }
   Expect(caps == 2 && vkh.find("bool wt_on_ = false;") != std::string::npos,
          "(h) the export cap while deferring, off by default");
+  // Fix 278b.
+  const std::string mmio = ReadText(".deps/xenia-canary/src/xenia/cpu/mmio_handler.cc");
+  InOrder(mmio,
+          {"auto lock = global_critical_region_.Acquire();", "fault_host_pc.store(",
+           "if (!is_write && ex->fault_address() < uint64_t(physical_membase_)) {",
+           "memexport_touch::pass_hook.load(", "if (pass(ex, fault_guest_virtual_address)) {",
+           "return true;", "access_violation_callback_("},
+          "fix 278b: a read fault is offered to the pass hook first, under the lock");
+  InOrder(Body(mem, "bool PhysicalHeap::MemexportProbeOnlyRead("),
+          {"flags.notify_on_read & flags.probe_read & ~flags.other_read & bit",
+           "*physical = GetPhysicalAddress(virtual_address);"},
+          "fix 278b: only pages the probes watch alone");
+  InOrder(Body(vk, "bool VulkanCommandProcessor::MemexportPassHook("),
+          {"if (!memory || !gate.deferred.load(std::memory_order_seq_cst)) {",
+           "wt::DecodeLoad(code, &load);", "wt::EffectiveAddress(load, ex->thread_context()->int_registers);",
+           "if (ea <= fault && fault - ea < load.size) {",
+           "memory->MemexportProbeOnlyRead(first, &physical);", "wt::PassRead(",
+           "case wt::Pass::kPassed:", "return false;", "memory->TranslatePhysical(physical)",
+           "ex->ModifyIntRegister(load.reg);", "wt::LoadResult(load, bytes, reg);",
+           "ex->set_resume_pc(ex->pc() + load.length);", "return true;"},
+          "fix 278b: decode, check, then emulate");
+  InOrder(Body(vk, "bool VulkanCommandProcessor::MemexportDefer("),
+          {"wt::BeginDeferral(gate);", "wt::PendingSnapshot().Publish(pieces);",
+           "memory_->EnablePhysicalMemoryAccessCallbacks("},
+          "fix 278b: the pieces published before the arming, under the lock");
+  InOrder(Body(vk, "void VulkanCommandProcessor::MemexportWaitTouchRefresh() {"),
+          {"gate.pass_limit.store(wt_settings_.pass ? wt_settings_.pass_limit : 0,",
+           "mt::pass_hook.store(&VulkanCommandProcessor::MemexportPassHook",
+           "mt::pass_hook.store(nullptr", "wt::PassLine(gate, pcs, window, map_pc)"},
+          "fix 278b: the hook only while 278 is on, and its line");
 }
 #endif
 
@@ -659,6 +895,7 @@ int main() {
   CheckModel();
   CheckThreads();
   CheckLines();
+  CheckPass();
   CheckTree();
   if (failures) {
     std::printf("check-memexport-wait-touch: %d failures\n", failures);
