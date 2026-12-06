@@ -19,6 +19,13 @@
 //      Emulation (advanced) page's group, row and brief;
 //  (e) with the language folder as argument: every language translates the four texts, and the
 //      Polish ones are exact.
+// Fix 292b (the console run of 1.0.10-work-fix292 in GTA IV):
+//  (f) the guide's "Changed for this game" banner never covers the focused row: over the list's
+//      bottom as before, over its top when the focused row (the last of a page, as "Draw
+//      shortcuts" at 14/14 was) would be under it; with the old placement the last row was covered;
+//  (g) a game's own value changed in the guide while the game runs (no ForGame on that path) is
+//      named "the game's setting": the tree marks draw_memo_own there, a model of that path logs
+//      "the game's setting (Off)" where the console logged "the general setting (Off)".
 // Runs from the assembled 1.0.2 tree's root (run-fix-checks.sh). Skipped on a tree without fix
 // 292, but fails when SOURCES.json lists it.
 #undef NDEBUG
@@ -31,11 +38,17 @@
 #include <vector>
 
 #include "xbox360ps5/draw_memo.hpp"
+#include "xbox360ps5/option_groups.hpp"
 
 #if defined(XBOX360PS5_FIX292_DRAW_MEMO_OPTION)
 #define HAVE_FIX292 1
 #else
 #define HAVE_FIX292 0
+#endif
+#if HAVE_FIX292 && defined(XBOX360PS5_FIX292B_GUIDE)
+#define HAVE_FIX292B 1
+#else
+#define HAVE_FIX292B 0
 #endif
 
 namespace {
@@ -356,6 +369,91 @@ void CheckLanguages(const std::string& folder) {
 }
 #endif
 
+#if HAVE_FIX292B
+namespace og = xbox360ps5::option_groups;
+
+// (f) The guide's list as canary_game_main.cpp lays it out: top 304 + the tab bar (64), bottom 778,
+// kGuideRows (6) slots of 63; a few other tops too, so the rule does not hang on one layout.
+void CheckBanner() {
+  bool last_covered_before = false;
+  for (float list_top : {368.0f, 340.0f, 380.0f, 398.0f}) {
+    const float bottom = 778.0f;
+    for (int slot = 0; slot < 6; ++slot) {
+      const float focus_top = list_top + slot * 63.0f, focus_bottom = focus_top + 62.0f;
+      const float b = og::ChangedBannerBottom(list_top, bottom, true, focus_top, focus_bottom);
+      const float t = b - og::kChangedHeight;
+      char what[96];
+      std::snprintf(what, sizeof(what), "(f) list top %.0f, focused slot %d", list_top, slot + 1);
+      Expect(!(t < focus_bottom && b > focus_top), std::string(what) + ": the banner leaves the row visible");
+      Expect(t >= list_top && b <= bottom, std::string(what) + ": the banner stays inside the list");
+      const bool under_old = focus_bottom > bottom - 70.0f && focus_top < bottom - 10.0f;
+      if (under_old && list_top == 368.0f && slot == 5) last_covered_before = true;
+      Expect(under_old ? b == list_top + 70.0f : b == bottom - 10.0f,
+             std::string(what) + ": at the bottom as before, at the top only when the row is there");
+      Expect(og::ChangedBannerBottom(list_top, bottom, false, focus_top, focus_bottom) == bottom - 10.0f,
+             std::string(what) + ": no focused row (tab bar): at the bottom");
+    }
+  }
+  Expect(last_covered_before, "(f) control: the old place covered the guide's last row (as on the console)");
+
+  const std::string main = ReadText("src/canary_game_main.cpp");
+  Expect(!main.empty(), "(f) the tree's canary_game_main.cpp");
+  InOrder(main,
+          {"state_.group_changed = xbox360ps5::option_groups::ChangedLeft(state_.group_changed, frame_time);",
+           "const bool focus_listed = row_focus && state_.row >= first_row && state_.row < last_row;",
+           "const float banner_bottom = xbox360ps5::option_groups::ChangedBannerBottom(",
+           "list_top, bottom, focus_listed, focus_target, focus_target + 62);",
+           "list->AddRectFilled(at(left + 24, banner_bottom - 60), at(right - 24, banner_bottom),",
+           "list->AddRect(at(left + 24, banner_bottom - 60), at(right - 24, banner_bottom),",
+           "at(left + 46, banner_bottom - 49)", "at(left + 78, banner_bottom - 47)"},
+          "the banner placed by ChangedBannerBottom from the focused row");
+  Expect(main.find("bottom - 70") == std::string::npos, "(f) no banner left at the old fixed place");
+  InOrder(main, {"const float focus_target = list_top + std::max(0, state_.row - first_row) * 63.0f;",
+                 "ChangedBannerBottom("},
+          "the focused row's place is worked out before the banner");
+}
+
+// (g) The guide's per-game change: the value and the "game's own" mark set in place, then Apply.
+struct GuideSettings {
+  int draw_memo = dm::kPlayerAutomatic;
+  int draw_memo_own = 0;  // ForGame at the game's start: no own value yet
+  void Apply() const { dm::StorePlayer(draw_memo, draw_memo_own != 0); }
+};
+void CheckGuideOwn() {
+  for (bool marked : {true, false}) {
+    GuideSettings settings;
+    settings.Apply();
+    Refresh r;
+    r.Second(0x545407F2, nullptr);
+    settings.draw_memo = dm::kPlayerOff;  // Cross on "Draw shortcuts", kept for the game
+    if (marked) settings.draw_memo_own = 1;  // fix 292b
+    settings.Apply();
+    r.Second(0x545407F2, nullptr);
+    const bool game = r.lines.size() == 2 && From(r.lines[1], "the game's setting (Off)");
+    const bool general = r.lines.size() == 2 && From(r.lines[1], "the general setting (Off)");
+    if (marked)
+      Expect(game && r.settings.pieces == 0, "(g) the game's Off from the guide: \"from the game's setting (Off)\"");
+    else
+      Expect(general, "(g) control: without the mark the line says the general setting (the console's line)");
+  }
+  dm::StorePlayer(dm::kPlayerAutomatic, false);
+
+  const std::string main = ReadText("src/canary_game_main.cpp");
+  const size_t from = main.find("case GuideAction::option: {");
+  const size_t to = main.find("case GuideAction::capture:", from == std::string::npos ? 0 : from);
+  const std::string option =
+      from == std::string::npos || to == std::string::npos ? std::string() : main.substr(from, to - from);
+  InOrder(option,
+          {"int& value = settings.*option.field;", "if (for_game) {", "overrides[option.key] = value;",
+           "xbox360ps5::SaveGameOverrides(settings_title, overrides);",
+           "if (option.field == &xbox360ps5::Settings::draw_memo) settings.draw_memo_own = 1;",
+           "} else {", "global.*option.field = value;"},
+          "the guide marks a game's own draw memo choice before Apply");
+  InOrder(main, {"case GuideAction::option: {", "if (changed) {", "settings.Apply();"},
+          "the guide applies the change at once");
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -365,11 +463,20 @@ int main(int argc, char** argv) {
   CheckLive();
   CheckTree();
   if (argc > 1) CheckLanguages(argv[1]);
+#if HAVE_FIX292B
+  CheckBanner();
+  CheckGuideOwn();
+#else
+  if (ReadText("SOURCES.json").find("292b-") != std::string::npos) {
+    std::printf("FAIL: SOURCES.json lists fix 292b but its banner rule is missing\n");
+    return 1;
+  }
+#endif
   if (failures) {
     std::printf("check-draw-memo-option: %d failures\n", failures);
     return 1;
   }
-  std::printf("ok: draw memo player option (fix 292)\n");
+  std::printf("ok: draw memo player option (fix 292%s)\n", HAVE_FIX292B ? ", 292b" : "");
   return 0;
 #else
   (void)argc;

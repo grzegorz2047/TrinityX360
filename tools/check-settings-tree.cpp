@@ -251,7 +251,9 @@ void CheckHelp() {
              main.find("DrawHelpCard(list, medium") > main.find("    list->PopClipRect();\n    // Fix 149b: beside the focused option") &&
              main.find("DrawHelpCard(list, medium") < main.find("    // The 3D unfold:"),
          "(g) beside the guide, outside its clip, unfolding with it");
-  Expect(Has(main, "list->AddText(large, 30 * scale, at(left + 78, bottom - 57), fade(60, 44, 10, a), Tr(xbox360ps5::option_groups::kGuideChanged));"),
+  // Fix 292b: the same line, placed by ChangedBannerBottom (check-draw-memo-option.cpp).
+  Expect(Has(main, "list->AddText(large, 30 * scale, at(left + 78, bottom - 57), fade(60, 44, 10, a), Tr(xbox360ps5::option_groups::kGuideChanged));") ||
+             Has(main, "list->AddText(large, 30 * scale, at(left + 78, banner_bottom - 47), fade(60, 44, 10, a), Tr(xbox360ps5::option_groups::kGuideChanged));"),
          "(g) the warning after a change: one line, large");
   // Fix 149c: a size larger (24, 22, 22).
   Expect((Has(launcher, "if (const char* brief = option_groups::BriefOf(option.key)) wrapped(Tr(brief), 22, kText);") ||

@@ -317,7 +317,7 @@ checks=(
   check-halo-preset-284.cpp        # fix 284
   check-memexport-lazy-clock.cpp   # fix 285
   check-gta4-memo-preset.cpp       # fix 291
-  check-draw-memo-option.cpp       # fix 292
+  check-draw-memo-option.cpp       # fixes 292, 292b
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
