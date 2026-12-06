@@ -314,6 +314,8 @@ checks=(
   check-memexport-combined.cpp     # fix 282
   check-memexport-decoder-table.cpp # fix 282
   check-memexport-stop.cpp         # fix 282
+  check-halo-preset-284.cpp        # fix 284
+  check-memexport-lazy-clock.cpp   # fix 285
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -612,6 +614,8 @@ declare -A fix_of=(
   [check-memexport-combined.cpp]=282
   [check-memexport-decoder-table.cpp]=282
   [check-memexport-stop.cpp]=282
+  [check-halo-preset-284.cpp]=284
+  [check-memexport-lazy-clock.cpp]=285
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
 # line in build/fix-checks/<check>.includes for compile-one.sh.
