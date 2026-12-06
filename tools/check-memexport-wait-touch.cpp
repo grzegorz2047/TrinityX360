@@ -1293,7 +1293,10 @@ void CheckTree() {
        at = vk.find("MbMaxExports())", at + 1)) {
     ++caps;
   }
-  Expect(caps == 2 && vkh.find("bool wt_on_ = false;") != std::string::npos,
+  // Fix 293's period opening (before copies ahead) checks the same cap for its ranges.
+  const size_t caps_expected =
+      vk.find("mb_batch_.WouldExceed(ep_all_.data(), ep_all_.size(), mb_half_,") != std::string::npos ? 3 : 2;
+  Expect(caps == caps_expected && vkh.find("bool wt_on_ = false;") != std::string::npos,
          "(h) the export cap while deferring, off by default");
   // Fix 278b.
   const std::string mmio = ReadText(".deps/xenia-canary/src/xenia/cpu/mmio_handler.cc");

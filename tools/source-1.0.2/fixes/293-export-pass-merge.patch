@@ -1,0 +1,780 @@
+diff --git a/include/xbox360ps5/export_passes.hpp b/include/xbox360ps5/export_passes.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/export_passes.hpp
+@@ -0,0 +1,360 @@
++// SPDX-License-Identifier: MIT
++// Fix 293 (tools/source-1.0.2/fixes/293-export-pass-merge.patch): memory-export draws without a
++// render pass break each.
++//
++// Halo: Reach at its steady 20-fps spot (1.0.10-work-fix290): 37.8 ms of GPU time a frame, 30.3
++// ms of it in one render pass key (00000018: two 8888 colour targets, no depth, 1200x2192)
++// entered about 265 times a frame for about 355 draws, about 115 us an entry. Fix 235 batched
++// about 5200 exports a second (156,000 in 30 s: about 260 a frame), and every one of them ends
++// the render pass twice over: its "before" copy (the bytes not pending in the period yet, a
++// buffer copy, which no render pass may hold) and the shared memory barrier every draw after an
++// export gets (VulkanSharedMemory::Use: a draw that exports commits the previous draw's written
++// range, a draw that reads after one commits the whole buffer). The pass begins again for one
++// draw, and the GPU drains between them.
++//
++// Two switches, both off unless `export-passes.txt` in the data root says so:
++//  - `barriers merge`: the shared memory barrier between two draws is left out when they cannot
++//    see each other's bytes: the later draw's vertex fetch and index ranges miss every range a
++//    draw wrote since the last barrier (read after write), its exports miss them too (write after
++//    write) and miss every range a draw read since then (write after read). Anything else that
++//    uses the shared memory (copies, uploads, texture loads, resolves, readbacks) gets the
++//    barrier as before, over the whole buffer, covering every deferred draw. A draw that reads
++//    shared memory in a way not known here (a pixel shader's vertex fetch) never skips.
++//  - `before ahead`: at a period's first batched export (fix 235; the pass ends there anyway),
++//    the "before" copy is also taken for the ranges the period with the same number after the
++//    last swap exported in the previous frame. Those bytes become pending as if an export had
++//    touched them and changed nothing (the merge stores only dwords the GPU changed), so a later
++//    export there finds them pending and copies nothing. Fix 235's room, snapshot and hazard
++//    rules apply to them as to an export; when they do not fit, nothing is taken ahead.
++//
++// `on` sets both, `off` clears both; `count on` gives the lines without either. No Xenia headers
++// (tools/check-export-passes.cpp drives it).
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstdio>
++#include <string>
++#include <utility>
++#include <vector>
++
++#define XBOX360PS5_FIX293_EXPORT_PASSES 1
++
++namespace xbox360ps5::export_passes {
++
++// ---- The switch: export-passes.txt -----------------------------------------------------------
++//   barriers merge|each   leave out draw-to-draw barriers where no hazard is (default each)
++//   before ahead|each     take the "before" copy ahead at a period's start (default each)
++//   on | off | 1 | 0      both merge and ahead, or both each
++//   count on|off          the lines while both are off (default off; on while either is on)
++//   period S              the lines' window (5-600 s, default 30)
++// '#' starts a comment; words are split by blanks, tabs, CR and LF; any case.
++struct Settings {
++  bool merge = false;
++  bool ahead = false;
++  bool count = false;
++  uint32_t period_s = 30;
++  uint32_t not_understood = 0;
++  bool lines() const { return merge || ahead || count; }
++  bool operator==(const Settings& o) const {
++    return merge == o.merge && ahead == o.ahead && count == o.count && period_s == o.period_s &&
++           not_understood == o.not_understood;
++  }
++  bool operator!=(const Settings& o) const { return !(*this == o); }
++};
++
++inline bool ParseNumber(const std::string& word, uint32_t lo, uint32_t hi, uint32_t& out) {
++  if (word.empty() || word.size() > 10) return false;
++  uint64_t v = 0;
++  for (char c : word) {
++    if (c < '0' || c > '9') return false;
++    v = v * 10 + uint64_t(c - '0');
++  }
++  out = uint32_t(std::min<uint64_t>(std::max<uint64_t>(v, lo), hi));
++  return true;
++}
++
++inline Settings Parse(const char* text, size_t length) {
++  Settings s;
++  std::vector<std::string> words;
++  std::string word;
++  bool comment = false;
++  for (size_t i = 0; i <= length; ++i) {
++    const char c = i < length ? text[i] : '\n';
++    if (c == '\n' || c == '\r') comment = false;
++    if (comment) continue;
++    if (c == '#') comment = true;
++    if (c == '#' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\0') {
++      if (!word.empty()) words.push_back(word);
++      word.clear();
++      continue;
++    }
++    word += char((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
++  }
++  for (size_t i = 0; i < words.size(); ++i) {
++    const std::string& w = words[i];
++    const std::string next = i + 1 < words.size() ? words[i + 1] : std::string();
++    if (w == "on" || w == "1") {
++      s.merge = s.ahead = true;
++    } else if (w == "off" || w == "0") {
++      s.merge = s.ahead = false;
++    } else if (w == "barriers" && (next == "merge" || next == "each")) {
++      s.merge = next == "merge";
++      ++i;
++    } else if (w == "before" && (next == "ahead" || next == "each")) {
++      s.ahead = next == "ahead";
++      ++i;
++    } else if (w == "count" && (next == "on" || next == "off" || next == "1" || next == "0")) {
++      s.count = next == "on" || next == "1";
++      ++i;
++    } else if (w == "period" && ParseNumber(next, 5, 600, s.period_s)) {
++      ++i;
++    } else {
++      ++s.not_understood;
++    }
++  }
++  return s;
++}
++
++inline Settings LoadSwitch(const char* path, std::string* from) {
++  if (FILE* f = std::fopen(path, "rb")) {
++    std::string text;
++    char buffer[1024];
++    size_t got;
++    while ((got = std::fread(buffer, 1, sizeof(buffer), f)) > 0 && text.size() < 65536)
++      text.append(buffer, got);
++    std::fclose(f);
++    if (from) *from = std::string(path);
++    return Parse(text.data(), text.size());
++  }
++  if (from) *from = "no export-passes.txt (off)";
++  return Settings();
++}
++
++inline std::string SwitchLine(const Settings& s, const std::string& from) {
++  const std::string every = s.lines() ? ", lines every " + std::to_string(s.period_s) + " s" : "";
++  char text[640];
++  std::snprintf(text, sizeof(text),
++                "Export passes (fix 293): barriers %s, before copies %s%s; %u words not "
++                "understood; from %s",
++                s.merge ? "merge (none between draws that cannot see each other's bytes)"
++                        : "each (as before)",
++                s.ahead ? "ahead (at a period's start, for the ranges its number exported last frame)"
++                        : "each (as before)",
++                every.c_str(), s.not_understood, from.c_str());
++  return text;
++}
++
++// ---- Ranges ----------------------------------------------------------------------------------
++struct Range {
++  uint32_t start = 0, length = 0;
++};
++
++// Sorted, merged, half-open byte ranges; at most kMax (then full: the caller stops deferring).
++class RangeSet {
++ public:
++  static constexpr size_t kMax = 256;
++  bool empty() const { return spans_.empty(); }
++  size_t size() const { return spans_.size(); }
++  bool full() const { return spans_.size() >= kMax; }
++  void Clear() { spans_.clear(); }
++  bool Overlaps(uint32_t start, uint32_t length) const {
++    if (!length) return false;
++    const uint64_t end = uint64_t(start) + length;
++    auto it = std::upper_bound(spans_.begin(), spans_.end(), uint64_t(start),
++                               [](uint64_t s, const Span& a) { return s < a.second; });
++    return it != spans_.end() && it->first < end;
++  }
++  void Add(uint32_t start, uint32_t length) {
++    if (!length) return;
++    uint64_t s = start, e = uint64_t(start) + length;
++    // The first span ending at or after s (touching spans merge too).
++    auto it = std::lower_bound(spans_.begin(), spans_.end(), s,
++                               [](const Span& a, uint64_t v) { return a.second < v; });
++    auto last = it;
++    while (last != spans_.end() && last->first <= e) {
++      s = std::min(s, last->first);
++      e = std::max(e, last->second);
++      ++last;
++    }
++    it = spans_.erase(it, last);
++    spans_.insert(it, Span(s, e));
++  }
++  const std::vector<std::pair<uint64_t, uint64_t>>& spans() const { return spans_; }
++
++ private:
++  using Span = std::pair<uint64_t, uint64_t>;
++  std::vector<Span> spans_;
++};
++
++// ---- Draw-to-draw barriers of one buffer -----------------------------------------------------
++enum Refusal : uint8_t {
++  kSkipped = 0,
++  kNotAfterDraw,   // the last use was not a draw (an upload, a compute write): its barrier stays
++  kUnknownReads,   // the draw reads the buffer in a way not listed
++  kReadAfterWrite,
++  kWriteAfterWrite,
++  kWriteAfterRead,
++  kForeignRead,    // a copy or a compute pass read the buffer since the barrier; this draw writes
++  kFull,
++  kMergeOff,       // the merge is off: Use's barrier, as before
++  kRefusals
++};
++inline const char* RefusalName(uint32_t r) {
++  static const char* const names[kRefusals] = {
++      "skipped",          "after another use", "unknown reads", "read after write",
++      "write after write", "write after read",  "after a copy's read", "too many ranges",
++      "merge off"};
++  return r < kRefusals ? names[r] : "?";
++}
++
++class DrawBarriers {
++ public:
++  // Whether a draw writing `writes` and reading `reads` may go without a barrier after the
++  // draws since the last one. kSkipped records it; otherwise the caller emits the barrier, calls
++  // AfterBarrier and Record.
++  Refusal TrySkip(const Range* writes, size_t write_count, const Range* reads, size_t read_count,
++                  bool unknown_reads, bool last_use_was_draw) {
++    if (!last_use_was_draw) return kNotAfterDraw;
++    if (unknown_reads) return kUnknownReads;
++    if (written_.full() || read_.full()) return kFull;
++    if (write_count && foreign_read_) return kForeignRead;
++    for (size_t i = 0; i < read_count; ++i)
++      if (written_.Overlaps(reads[i].start, reads[i].length)) return kReadAfterWrite;
++    for (size_t i = 0; i < write_count; ++i) {
++      if (written_.Overlaps(writes[i].start, writes[i].length)) return kWriteAfterWrite;
++      if (read_.Overlaps(writes[i].start, writes[i].length)) return kWriteAfterRead;
++    }
++    Record(writes, write_count, reads, read_count, false);
++    return kSkipped;
++  }
++  // A draw ran after its barrier. With reads not listed (`unknown_reads`), a later writing draw
++  // cannot know what it read: that draw keeps its barrier, as after a copy's read.
++  void Record(const Range* writes, size_t write_count, const Range* reads, size_t read_count,
++              bool unknown_reads) {
++    for (size_t i = 0; i < write_count; ++i) written_.Add(writes[i].start, writes[i].length);
++    for (size_t i = 0; i < read_count; ++i) read_.Add(reads[i].start, reads[i].length);
++    if (unknown_reads) foreign_read_ = true;
++  }
++  // A barrier over the whole buffer was emitted: nothing is deferred any more.
++  void AfterBarrier() {
++    written_.Clear();
++    read_.Clear();
++    foreign_read_ = false;
++  }
++  // A use that is not a draw read the buffer (its ranges are not known).
++  void NoteForeignRead() { foreign_read_ = true; }
++  // Draws wrote since the last barrier: any other use needs a barrier over the whole buffer.
++  bool has_writes() const { return !written_.empty(); }
++  bool foreign_read() const { return foreign_read_; }
++  const RangeSet& written() const { return written_; }
++  const RangeSet& read() const { return read_; }
++
++ private:
++  RangeSet written_, read_;
++  bool foreign_read_ = true;  // at the start nothing is known of earlier reads
++};
++
++// ---- The "before" copies ahead ---------------------------------------------------------------
++// What each period (by its number after the swap) exported, kept for the next frame.
++class Predictor {
++ public:
++  static constexpr uint32_t kPeriods = 16;           // periods a frame remembered
++  static constexpr size_t kMaxRanges = RangeSet::kMax;
++  // A period opens: its number after the swap (kPeriods and more are not predicted).
++  uint32_t OnPeriodOpen() {
++    current_ = opened_++;  // now_ is empty: OnSwap and Clear empty it
++    return current_;
++  }
++  // The open period exported these ranges (any type with start and length).
++  template <typename R>
++  void OnExport(const R* ranges, size_t count) {
++    if (current_ >= kPeriods) return;
++    for (size_t i = 0; i < count && !now_[current_].full(); ++i)
++      now_[current_].Add(ranges[i].start, ranges[i].length);
++  }
++  // The ranges to take ahead for period `period` (what it exported last frame).
++  std::vector<Range> Ahead(uint32_t period) const {
++    std::vector<Range> out;
++    if (period >= kPeriods) return out;
++    for (const auto& span : last_[period].spans())
++      out.push_back({uint32_t(span.first), uint32_t(span.second - span.first)});
++    return out;
++  }
++  void OnSwap() {
++    for (uint32_t p = 0; p < kPeriods; ++p) {
++      last_[p] = now_[p];  // a period that did not open exported nothing
++      now_[p].Clear();
++    }
++    opened_ = 0;
++    current_ = kPeriods;
++  }
++  void Clear() {
++    for (uint32_t p = 0; p < kPeriods; ++p) {
++      last_[p].Clear();
++      now_[p].Clear();
++    }
++    opened_ = 0;
++    current_ = kPeriods;
++  }
++  uint32_t opened() const { return opened_; }
++
++ private:
++  std::array<RangeSet, kPeriods> last_, now_;
++  uint32_t opened_ = 0, current_ = kPeriods;
++};
++
++// ---- Counters and lines ----------------------------------------------------------------------
++struct Counters {
++  uint64_t frames = 0;
++  uint64_t passes = 0, passes_after_barriers = 0;  // render target cache passes begun
++  uint64_t barrier_draws = 0;                      // draws that asked (merge on)
++  uint64_t refused[kRefusals] = {};                // [kSkipped] = left out
++  uint64_t export_draws = 0, before_copies = 0;    // batched exports, those with a "before" copy
++  uint64_t ahead_periods = 0, ahead_refused = 0, ahead_ranges = 0, ahead_bytes = 0;
++};
++
++inline unsigned long long U(uint64_t v) { return static_cast<unsigned long long>(v); }
++
++inline std::vector<std::string> Lines(const Counters& c, double seconds, const Settings& s) {
++  std::vector<std::string> lines;
++  const double f = c.frames ? double(c.frames) : 1.0;
++  char text[900];
++  std::snprintf(text, sizeof(text),
++                "Export passes (fix 293), last %.0f s (barriers %s, before copies %s): %llu frames; "
++                "render passes begun %.1f a frame, %.1f of them after barriers ended one; batched "
++                "exports %.1f a frame, %.1f with a \"before\" copy",
++                seconds, s.merge ? "merge" : "each", s.ahead ? "ahead" : "each", U(c.frames),
++                double(c.passes) / f, double(c.passes_after_barriers) / f,
++                double(c.export_draws) / f, double(c.before_copies) / f);
++  lines.push_back(text);
++  if (s.merge) {
++    std::string by;
++    for (uint32_t r = 1; r < kRefusals; ++r) {
++      if (!c.refused[r]) continue;
++      char item[96];
++      std::snprintf(item, sizeof(item), "%s%s %.1f", by.empty() ? "" : ", ", RefusalName(r),
++                    double(c.refused[r]) / f);
++      by += item;
++    }
++    std::snprintf(text, sizeof(text),
++                  "Export passes (fix 293): draws a frame %.1f, barrier left out %.1f, kept %.1f "
++                  "(%s)",
++                  double(c.barrier_draws) / f, double(c.refused[kSkipped]) / f,
++                  double(c.barrier_draws - c.refused[kSkipped]) / f,
++                  by.empty() ? "none" : by.c_str());
++    lines.push_back(text);
++  }
++  if (s.ahead) {
++    std::snprintf(text, sizeof(text),
++                  "Export passes (fix 293): before copies ahead in %.1f periods a frame (%.1f "
++                  "refused: no room), %.1f ranges and %.1f KiB a frame",
++                  double(c.ahead_periods) / f, double(c.ahead_refused) / f,
++                  double(c.ahead_ranges) / f, double(c.ahead_bytes) / 1024.0 / f);
++    lines.push_back(text);
++  }
++  return lines;
++}
++
++}  // namespace xbox360ps5::export_passes
+diff --git a/include/xbox360ps5/memexport_batch.hpp b/include/xbox360ps5/memexport_batch.hpp
+--- a/include/xbox360ps5/memexport_batch.hpp
++++ b/include/xbox360ps5/memexport_batch.hpp
+@@ -328,8 +328,10 @@ class Batch {
+     return used > max_bytes || pieces_.size() + missing.size() > kMaxPieces;
+   }
+ 
+-  // Adds an export's ranges; `fresh` gets the new pieces (to copy "before" for).
+-  void Add(const Range* ranges, size_t count, uint64_t now_ns, std::vector<Piece>* fresh) {
++  // Adds an export's ranges; `fresh` gets the new pieces (to copy "before" for). Fix 293:
++  // `is_export` false for ranges taken ahead (pending, not an export).
++  void Add(const Range* ranges, size_t count, uint64_t now_ns, std::vector<Piece>* fresh,
++           bool is_export = true) {
+     std::vector<Range> missing;
+     for (size_t i = 0; i < count; ++i) {
+       missing.clear();
+@@ -345,6 +347,7 @@ class Batch {
+         if (fresh) fresh->push_back(p);
+       }
+     }
++    if (!is_export) return;
+     if (!exports_) first_ns_ = now_ns;
+     ++exports_;
+   }
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.h
+@@ -19,6 +19,9 @@
+ #include "xenia/gpu/trace_writer.h"
+ #include "xenia/memory.h"
+ #include "xenia/ui/vulkan/vulkan_upload_buffer_pool.h"
++#if XE_PLATFORM_PS5
++#include "xbox360ps5/export_passes.hpp"  // fix 293
++#endif
+ 
+ namespace xe {
+ namespace gpu {
+@@ -71,6 +74,19 @@ class VulkanSharedMemory : public SharedMemory {
+                                  const std::vector<xbox360ps5::memexport_batch::Piece>& pieces,
+                                  uint64_t& bytes, uint64_t& regions);
+ 
++  // Fix 293 (xbox360ps5/export_passes.hpp): with the merge on, a draw gets no barrier after the
++  // draws since the last one when none of them can see its bytes or it theirs; any other use
++  // gets one over the whole buffer. Off: as before (Use).
++  void SetDrawMerge(bool on);
++  bool draw_merge() const { return ep_merge_; }
++  // A draw's use: `writes` its exports, `reads` its vertex fetch and index ranges, `extent` the
++  // exports' extent (Use's written range). Returns kSkipped when no barrier was needed.
++  xbox360ps5::export_passes::Refusal UseForDraw(const xbox360ps5::export_passes::Range* writes,
++                                                size_t write_count,
++                                                const xbox360ps5::export_passes::Range* reads,
++                                                size_t read_count, bool unknown_reads,
++                                                std::pair<uint32_t, uint32_t> extent);
++
+  protected:
+ #endif
+   bool UploadRanges(const std::pair<uint32_t, uint32_t>* upload_page_ranges,
+@@ -96,6 +112,10 @@ class VulkanSharedMemory : public SharedMemory {
+   std::vector<VkBufferCopy> upload_regions_;
+ #if XE_PLATFORM_PS5
+   std::vector<xbox360ps5::hazard_upload::Span> hazard_inside_, hazard_outside_;  // fix 281
++  bool ep_merge_ = false;                                // fix 293
++  xbox360ps5::export_passes::DrawBarriers ep_barriers_;  // fix 293
++  // Fix 293: a barrier over the whole buffer from every draw access to `usage`.
++  void PushDrawMergeBarrier(Usage usage);
+ #endif
+ 
+   // Created temporarily, only for downloading.
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.cc
+@@ -271,6 +271,24 @@ void VulkanSharedMemory::Use(Usage usage,
+   written_range.second =
+       std::min(written_range.second, kBufferSize - written_range.first);
+   assert_true(usage != Usage::kRead || !written_range.second);
++#if XE_PLATFORM_PS5
++  // Fix 293: draws wrote without barriers between them: a use that is not a draw waits for all.
++  if (ep_merge_ && ep_barriers_.has_writes()) {
++    PushDrawMergeBarrier(usage);
++    last_usage_ = usage;
++    last_written_range_ = written_range;
++    if (usage == Usage::kRead) {
++      ep_barriers_.NoteForeignRead();
++    }
++    return;
++  }
++  if (ep_merge_ && (last_usage_ != usage || last_written_range_.second)) {
++    ep_barriers_.AfterBarrier();  // the barrier below orders every earlier access
++  }
++  if (ep_merge_ && usage == Usage::kRead) {
++    ep_barriers_.NoteForeignRead();
++  }
++#endif
+   if (last_usage_ != usage || last_written_range_.second) {
+     VkPipelineStageFlags src_stage_mask, dst_stage_mask;
+     VkAccessFlags src_access_mask, dst_access_mask;
+@@ -298,6 +316,79 @@ void VulkanSharedMemory::Use(Usage usage,
+   last_written_range_ = written_range;
+ }
+ 
++#if XE_PLATFORM_PS5
++void VulkanSharedMemory::SetDrawMerge(bool on) {
++  if (ep_merge_ == on) {
++    return;
++  }
++  if (ep_merge_ && (ep_barriers_.has_writes() || !ep_barriers_.read().empty())) {
++    // Leaving the merge: the deferred draws get their barrier now.
++    PushDrawMergeBarrier(last_usage_);
++  }
++  ep_merge_ = on;
++  ep_barriers_.AfterBarrier();
++  ep_barriers_.NoteForeignRead();  // reads before the merge are not known
++}
++
++void VulkanSharedMemory::PushDrawMergeBarrier(Usage usage) {
++  VkPipelineStageFlags src_stage_mask, dst_stage_mask, read_stage_mask, write_stage_mask;
++  VkAccessFlags src_access_mask, dst_access_mask, read_access_mask, write_access_mask;
++  GetUsageMasks(last_usage_, src_stage_mask, src_access_mask);
++  GetUsageMasks(Usage::kRead, read_stage_mask, read_access_mask);
++  GetUsageMasks(Usage::kGuestDrawReadWrite, write_stage_mask, write_access_mask);
++  GetUsageMasks(usage, dst_stage_mask, dst_access_mask);
++  command_processor_.PushBufferMemoryBarrier(
++      buffer_, 0, VK_WHOLE_SIZE, src_stage_mask | read_stage_mask | write_stage_mask,
++      dst_stage_mask, src_access_mask | read_access_mask | write_access_mask, dst_access_mask,
++      VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false);
++  ep_barriers_.AfterBarrier();
++}
++
++xbox360ps5::export_passes::Refusal VulkanSharedMemory::UseForDraw(
++    const xbox360ps5::export_passes::Range* writes, size_t write_count,
++    const xbox360ps5::export_passes::Range* reads, size_t read_count, bool unknown_reads,
++    std::pair<uint32_t, uint32_t> extent) {
++  namespace ep = xbox360ps5::export_passes;
++  const Usage usage =
++      extent.first < extent.second ? Usage::kGuestDrawReadWrite : Usage::kRead;
++  const std::pair<uint32_t, uint32_t> written =
++      usage == Usage::kRead ? std::pair<uint32_t, uint32_t>()
++                            : std::make_pair(extent.first, extent.second - extent.first);
++  if (!ep_merge_) {
++    Use(usage, written);
++    return ep::kMergeOff;
++  }
++  const bool after_draw =
++      last_usage_ == Usage::kRead || last_usage_ == Usage::kGuestDrawReadWrite;
++  const ep::Refusal refusal =
++      ep_barriers_.TrySkip(writes, write_count, reads, read_count, unknown_reads, after_draw);
++  if (refusal == ep::kSkipped) {
++    if (usage == Usage::kGuestDrawReadWrite) {
++      last_usage_ = usage;  // the masks of a later barrier cover the writes
++    }
++    return refusal;
++  }
++  // The barrier this draw needs: over the whole buffer if draws were deferred, else Use's own.
++  if (ep_barriers_.has_writes() || !ep_barriers_.read().empty()) {
++    PushDrawMergeBarrier(usage);
++    last_usage_ = usage;
++    last_written_range_ = written;
++  } else {
++    const bool barrier = last_usage_ != usage || last_written_range_.second;
++    const bool foreign = ep_barriers_.foreign_read() && !barrier;
++    ep_merge_ = false;  // Use's own rule, without the merge's bookkeeping
++    Use(usage, written);
++    ep_merge_ = true;
++    ep_barriers_.AfterBarrier();
++    if (foreign) {
++      ep_barriers_.NoteForeignRead();  // no barrier ordered those reads
++    }
++  }
++  ep_barriers_.Record(writes, write_count, reads, read_count, unknown_reads);
++  return refusal;
++}
++#endif
++
+ bool VulkanSharedMemory::InitializeTraceSubmitDownloads() {
+   ResetTraceDownload();
+   PrepareForTraceDownload();
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+@@ -64,6 +64,7 @@
+ #include "xbox360ps5/memexport_wait_touch.hpp"  // fix 278
+ #include "xbox360ps5/readback_touch.hpp"  // fix 289
+ #include "xbox360ps5/gpu_time.hpp"  // fix 290
++#include "xbox360ps5/export_passes.hpp"  // fix 293
+ #endif
+ #include "xbox360ps5/draw_memo.hpp"  // fix 268
+ 
+@@ -634,6 +635,8 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   void GpuTimeMark(uint8_t kind, uint32_t key, uint32_t a, uint32_t b);
+   void GpuTimeEnd();
+   void GpuTimeReadCompleted();
++  // Fix 293 (xbox360ps5/export_passes.hpp): export-passes.txt, the counters' lines.
++  void ExportPassesRefresh();
+   // Fix 278 (xbox360ps5/memexport_wait_touch.hpp): a sync point the guest learns of progress
+   // from does not close the period; its pages are watched and the first touch waits.
+   bool MemexportDefer(uint32_t cause, uint32_t address, uint32_t length);
+@@ -1347,6 +1350,16 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   bool mb_no_room_logged_ = false;  // an export that did not fit the snapshot room
+   uint64_t mb_held_back_seen_ = 0;
+   std::string mb_from_;
++  // Fix 293 (GPU thread): memory-export draws without a render pass break each. ep_lines_:
++  // counting (any switch on); the merge itself lives in the shared memory (SetDrawMerge).
++  bool ep_lines_ = false;
++  bool ep_logged_ = false;
++  xbox360ps5::export_passes::Settings ep_settings_;
++  xbox360ps5::export_passes::Counters ep_counters_;
++  xbox360ps5::export_passes::Predictor ep_predictor_;
++  std::vector<xbox360ps5::export_passes::Range> ep_reads_, ep_writes_, ep_ahead_;
++  std::vector<xbox360ps5::memexport_batch::Range> ep_all_;
++  std::chrono::steady_clock::time_point ep_checked_, ep_summary_;
+   // Fix 290 (GPU thread): the GPU time probe. gt_active_: this submission is being marked.
+   VkQueryPool gt_pool_ = VK_NULL_HANDLE;
+   double gt_ns_per_tick_ = 0;
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -5076,7 +5076,13 @@ bool VulkanCommandProcessor::SubmitBarriers(bool force_end_render_pass) {
+ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
+     VkRenderPass render_pass,
+     const VulkanRenderTargetCache::Framebuffer* framebuffer) {
++#if XE_PLATFORM_PS5
++  const bool ep_was_open = current_render_pass_ != VK_NULL_HANDLE;  // fix 293
++#endif
+   SubmitBarriers(false);
++#if XE_PLATFORM_PS5
++  const bool ep_barriers_ended = ep_was_open && current_render_pass_ == VK_NULL_HANDLE;
++#endif
+   if (current_render_pass_ == render_pass &&
+       current_framebuffer_ == framebuffer) {
+     return;
+@@ -5095,6 +5101,10 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
+     GpuTimeMark(xbox360ps5::gpu_time::kPass, framebuffer->render_pass_key.key,
+                 framebuffer->host_extent.width, framebuffer->host_extent.height);
+   }
++  if (XE_UNLIKELY(ep_lines_)) {  // fix 293: a pass begun
++    ++ep_counters_.passes;
++    ep_counters_.passes_after_barriers += ep_barriers_ended ? 1 : 0;
++  }
+ #endif
+   current_render_pass_ = render_pass;
+   current_framebuffer_ = framebuffer;
+@@ -6385,6 +6395,14 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+       }
+     }
+ 
++#if XE_PLATFORM_PS5
++    if (XE_UNLIKELY(ep_settings_.merge)) {  // fix 293: what the draw reads
++      ep_reads_.clear();
++      for (uint32_t i = 0; i < vfetch_current_queued; ++i) {
++        ep_reads_.push_back({vfetch_addresses[i] << 2, vfetch_sizes[i] << 2});
++      }
++    }
++#endif
+     if (vfetch_current_queued) {
+       // Pre-acquire the critical region so we're not repeatedly re-acquiring
+       // it in RequestRange - SharedMemory tracks dirty pages and only uploads
+@@ -6664,6 +6682,7 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+     for (const draw_util::MemExportRange& range : memexport_ranges_) {
+       ranges.push_back({range.base_address_dwords << 2, range.size_bytes});
+     }
++    const bool ep_opens = mb_batch_.empty();  // fix 293
+     if (mb_batch_.empty()) {
+       if (XE_UNLIKELY(mt_on_)) {
+         mt_tracker_.OnOpen(xbox360ps5::frame_cost::NowNs());  // fix 277: the next period opens
+@@ -6681,8 +6700,46 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+     if (XE_UNLIKELY(wt_on_)) {
+       wt_last_export_submission_ = GetCurrentSubmission();  // fix 278: for the lazy close
+     }
++    if (XE_UNLIKELY(ep_settings_.ahead)) {
++      // Fix 293: at the period's opening, the ranges its number exported last frame become
++      // pending with this export, their "before" copies in this one copy.
++      if (ep_opens) {
++        const uint32_t ep_period = ep_predictor_.OnPeriodOpen();
++        ep_ahead_ = ep_predictor_.Ahead(ep_period);
++        if (!ep_ahead_.empty()) {
++          ep_all_.assign(ranges.begin(), ranges.end());
++          for (const auto& r : ep_ahead_) {
++            ep_all_.push_back({r.start, r.length});
++          }
++          if (mb_batch_.WouldExceed(ep_all_.data(), ep_all_.size(), mb_half_,
++                                    MbMaxExports()) ||
++              !shared_memory_->ReserveBatchSnapshots(ep_all_.data(), ep_all_.size())) {
++            ++ep_counters_.ahead_refused;
++          } else {
++            ++ep_counters_.ahead_periods;
++            const size_t ep_from = ranges.size();
++            for (size_t i = ep_from; i < ep_all_.size(); ++i) {
++              shared_memory_->RequestRange(ep_all_[i].start, ep_all_[i].length);
++            }
++            mb_batch_.Add(ep_all_.data() + ep_from, ep_all_.size() - ep_from,
++                          xbox360ps5::frame_cost::NowNs(), &mb_fresh_, false);
++            for (size_t i = ep_from; i < ep_all_.size(); ++i) {
++              shared_memory_->SetBatchPending(ep_all_[i].start, ep_all_[i].length);
++              ++ep_counters_.ahead_ranges;
++              ep_counters_.ahead_bytes += ep_all_[i].length;
++            }
++          }
++        }
++      }
++      ep_predictor_.OnExport(ranges.data(), ranges.size());
++    }
++    const size_t ep_fresh_before = mb_fresh_.size();  // fix 293
+     mb_batch_.Add(ranges.data(), ranges.size(), xbox360ps5::frame_cost::NowNs(),
+                   &mb_fresh_);
++    if (XE_UNLIKELY(ep_lines_)) {  // fix 293: an export, and whether it copies "before"
++      ++ep_counters_.export_draws;
++      ep_counters_.before_copies += mb_fresh_.size() > ep_fresh_before ? 1 : 0;
++    }
+     for (const mb::Range& range : ranges) {
+       shared_memory_->SetBatchPending(range.start, range.length);
+     }
+@@ -6744,6 +6801,41 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+   // TODO(Triang3l): Find some PM4 command that can be used for indication of
+   // when memexports should be awaited instead of inserting the barrier in Use
+   // every time if memory export was done in the previous draw?
++#if XE_PLATFORM_PS5
++  // Fix 293: with `barriers merge`, the draw's barrier only where a hazard is.
++  if (XE_UNLIKELY(shared_memory_->draw_merge() != ep_settings_.merge)) {
++    shared_memory_->SetDrawMerge(ep_settings_.merge);
++  }
++  if (XE_UNLIKELY(ep_settings_.merge)) {
++    ep_writes_.clear();
++    for (const draw_util::MemExportRange& range : memexport_ranges_) {
++      ep_writes_.push_back({range.base_address_dwords << 2, range.size_bytes});
++    }
++    if (primitive_processing_result.index_buffer_type ==
++        PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA) {
++      ep_reads_.push_back(
++          {primitive_processing_result.guest_index_base,
++           primitive_processing_result.host_draw_vertex_count *
++               (primitive_processing_result.host_index_format == xenos::IndexFormat::kInt32
++                    ? 4u
++                    : 2u)});
++    }
++    // A pixel shader's vertex fetches are not in the list: such a draw keeps its barrier.
++    bool ep_unknown = false;
++    if (pixel_shader) {
++      for (uint32_t bits : pixel_shader->constant_register_map().vertex_fetch_bitmap) {
++        ep_unknown = ep_unknown || bits != 0;
++      }
++    }
++    const xbox360ps5::export_passes::Refusal ep_refusal = shared_memory_->UseForDraw(
++        ep_writes_.data(), ep_writes_.size(), ep_reads_.data(), ep_reads_.size(), ep_unknown,
++        std::make_pair(memexport_extent_start, memexport_extent_end));
++    if (XE_UNLIKELY(ep_lines_)) {
++      ++ep_counters_.barrier_draws;
++      ++ep_counters_.refused[ep_refusal];
++    }
++  } else
++#endif
+   if (memexport_extent_start < memexport_extent_end) {
+     shared_memory_->Use(
+         VulkanSharedMemory::Usage::kGuestDrawReadWrite,
+@@ -9820,6 +9912,40 @@ void VulkanCommandProcessor::MemexportWaitTouchRefresh() {
+ }
+ 
+ // The ring into the tracker; the selftest's verdict when it is known.
++// Fix 293 (xbox360ps5/export_passes.hpp): export-passes.txt at most once a second (logged at
++// each change; the counters start again), the lines every period while counting.
++void VulkanCommandProcessor::ExportPassesRefresh() {
++  namespace ep = xbox360ps5::export_passes;
++  const auto now = std::chrono::steady_clock::now();
++  if (ep_logged_ && now - ep_checked_ < std::chrono::seconds(1)) {
++    return;
++  }
++  ep_checked_ = now;
++  std::string from;
++  const ep::Settings next = ep::LoadSwitch(XBOX360PS5_DATA_ROOT "/export-passes.txt", &from);
++  if (!ep_logged_ || next != ep_settings_) {
++    XELOGW("{}", ep::SwitchLine(next, from));
++    if (!next.ahead) {
++      ep_predictor_.Clear();
++    }
++    ep_settings_ = next;
++    ep_lines_ = next.lines();
++    ep_counters_ = ep::Counters();
++    ep_summary_ = now;
++    ep_logged_ = true;
++    return;
++  }
++  if (!ep_lines_ || now - ep_summary_ < std::chrono::seconds(ep_settings_.period_s)) {
++    return;
++  }
++  const double seconds = std::chrono::duration<double>(now - ep_summary_).count();
++  for (const std::string& line : ep::Lines(ep_counters_, seconds, ep_settings_)) {
++    XELOGW("{}", line);
++  }
++  ep_counters_ = ep::Counters();
++  ep_summary_ = now;
++}
++
+ // Fix 290 (xbox360ps5/gpu_time.hpp): the GPU time probe. At a submission's start (its stream is
+ // empty, no render pass is open): its slot's queries are reset in the stream and the first mark
+ // written. Every mark is a BOTTOM_OF_PIPE timestamp in the stream (the worker replays it too).
+@@ -11371,6 +11497,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+   DrawMemoRefresh();  // fix 268: the switch and the line
+   GpuSplitRefresh();  // fix 286
+   GpuTimeRefresh();  // fix 290
++  ExportPassesRefresh();  // fix 293
+   if (submission_open_) {
+     mb_exports_in_submission_ = 0;
+     mb_submission_end_ns_ = xbox360ps5::frame_cost::NowNs();
+@@ -11721,6 +11848,12 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+     if (XE_UNLIKELY(gt_on_)) {
+       gt_aggregate_.OnSwap();  // fix 290: a frame
+     }
++    if (XE_UNLIKELY(ep_lines_)) {
++      ++ep_counters_.frames;  // fix 293
++    }
++    if (XE_UNLIKELY(ep_settings_.ahead)) {
++      ep_predictor_.OnSwap();  // fix 293: the periods count from the swap
++    }
+     // Fix 117f: at 2x under memory pressure, the render target cache is
+     // trimmed at most every 10 s, once the GPU is idle at the end of a frame.
+     // Fix 117g: only the targets that own no EDRAM data, are not bound and

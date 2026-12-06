@@ -315,6 +315,7 @@ on:
       - 'tools/check-async-room-gate.cpp'
       - 'tools/check-export-readback-touch.cpp'
       - 'tools/check-gpu-time.cpp'
+      - 'tools/check-export-passes.cpp'
       - 'tools/check-power-guard.cpp'
       - 'tools/check-memexport-batch.cpp'
       - 'tools/check-memexport-kick-idle.cpp'
