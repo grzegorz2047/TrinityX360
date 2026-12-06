@@ -481,6 +481,7 @@ also listed here.
 | 292c (`292c-guide-log-choice`) | The log line written when a setting is changed in the guide names the choice as the interface shows it in English ("Off", not "Off\|\|plural") | host-checked (`tools/check-guide-log-choice.cpp`) |
 | 290 (`290-gpu-time-probe`) | Off unless `gpu-time.txt` in the title folder says `on`: measures on the graphics chip how long each part of a frame takes (render passes, copies, the swap) and logs the costliest ones (a measurement only; any title, dormant unless `gpu-time.txt`) | host-checked (`tools/check-gpu-time.cpp`) |
 | 295 (`295-gpu-gaps-probe`) | Off unless `gpu-time.txt` in the title folder says `on` with `gaps on` or `draws on`: measures how long the graphics chip sits idle between batches of work and why, and which shader pairs take its time in a sampled frame; logs the graphics queues once at the start (a measurement only; any title, dormant unless `gpu-time.txt`) | host-checked (`tools/check-gpu-time.cpp`) |
+| 296 (`296-shader-dump`) | Test images only. Off unless `shader-dump.txt` in the title folder lists a shader's hash: writes that shader's code and the state of its next draws to the log folder, or leaves its draws out (`skip`), or draws them without pixels (`noraster`), to measure what one shader costs (a measurement only; the picture is wrong while skip or noraster is on; any title) | host-checked (`tools/check-shader-dump.cpp`) |
 
 ## Comparison with the official executable
 
