@@ -302,6 +302,7 @@ on:
       - 'tools/check-noop-draw.cpp'
       - 'tools/check-thread-reclaim.cpp'
       - 'tools/check-memexport-touch-probe.cpp'
+      - 'tools/check-content-inboxes.cpp'
       - 'tools/check-power-guard.cpp'
       - 'tools/check-memexport-batch.cpp'
       - 'tools/check-memexport-kick-idle.cpp'

@@ -1,0 +1,183 @@
+diff --git a/include/xbox360ps5/content_inboxes.hpp b/include/xbox360ps5/content_inboxes.hpp
+new file mode 100644
+index 0000000..c63f21f
+--- /dev/null
++++ b/include/xbox360ps5/content_inboxes.hpp
+@@ -0,0 +1,93 @@
++// SPDX-License-Identifier: MIT
++// Fix 283 (tools/source-1.0.2/fixes/283-content-inbox-data-root.patch): where the launcher looks
++// for the title updates and DLC packages a player copied to the console.
++//
++// Until now the launcher's own inboxes were /app0/assets/updates and /app0/assets/dlc (each with
++// a folder per game), /app0/updates and /app0/dlc. /app0 is the installed package: with
++// ShadowMountPlus the mounted image, made anew by every reinstall and not the data folder a
++// player reaches over FTP. The Updates and DLC pages tell the player "PPSA83600/assets/updates"
++// and "PPSA83600/assets/dlc" (and "This game's folder: PPSA83600/assets/updates/<game>"), which
++// reads as /data/homebrew/PPSA83600/assets/..., a folder nothing looked at: a Black Ops III title
++// update copied there was never found (the game then stops at "Update required").
++//
++// Now the data folder's assets (XBOX360PS5_DATA_ROOT "/assets", as game_patches.cpp already does
++// for assets/patches) comes first, then the package's /app0/assets as before. The folders beside
++// the game and each library root's updates/ and dlc/ are unchanged. The per-game folders are
++// made in the data folder too, so the player sees where each game's files go.
++#pragma once
++#include <filesystem>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "xbox360ps5/app_identity.hpp"
++
++namespace xbox360ps5::content_inboxes {
++namespace fs = std::filesystem;
++
++// The assets folders searched, the player's first.
++inline std::vector<fs::path> AssetRoots() {
++  return {fs::path(XBOX360PS5_DATA_ROOT "/assets"), fs::path("/app0/assets")};
++}
++// Where the Updates and DLC pages make the "copy it here" folders: the data folder's.
++inline fs::path PlayerAssets() { return fs::path(XBOX360PS5_DATA_ROOT "/assets"); }
++
++// A folder searched for updates, and whether packages of other kinds or games found there are
++// counted as "ignored" (tu::Inbox's two first members, in that order).
++using UpdateInbox = std::pair<fs::path, bool>;
++
++// The title update inboxes of a game at `game` whose own folder name is `folder`
++// (launcher.cpp's GameFolderName), with the library roots `roots`. Updates are looked for in the
++// dlc folders too, since that is where people put them.
++template <class Roots>
++std::vector<UpdateInbox> UpdateInboxes(const fs::path& game, const Roots& roots, const std::string& folder,
++                                       const std::vector<fs::path>& assets = AssetRoots()) {
++  std::vector<UpdateInbox> inboxes;
++  for (const auto& a : assets) inboxes.push_back({a / "updates" / folder, true});
++  for (const auto& a : assets) inboxes.push_back({a / "dlc" / folder, false});
++  for (const auto& a : assets) inboxes.push_back({a / "updates", false});
++  inboxes.push_back({"/app0/updates", false});
++  inboxes.push_back({game.parent_path() / "updates", true});
++  for (const auto& a : assets) inboxes.push_back({a / "dlc", false});
++  inboxes.push_back({"/app0/dlc", false});
++  inboxes.push_back({game.parent_path() / "dlc", false});
++  for (const auto& root : roots) {
++    inboxes.push_back({fs::path(root) / "updates", true});
++    inboxes.push_back({fs::path(root) / "dlc", false});
++  }
++  return inboxes;
++}
++
++// The game's own DLC folders (where "ignored" packages are counted).
++inline std::vector<fs::path> OwnDlcFolders(const std::string& folder,
++                                           const std::vector<fs::path>& assets = AssetRoots()) {
++  std::vector<fs::path> own;
++  for (const auto& a : assets) own.push_back(a / "dlc" / folder);
++  return own;
++}
++
++// The DLC inboxes of a game at `game` whose own folder name is `folder`, with the library roots.
++template <class Roots>
++std::vector<fs::path> DlcInboxes(const fs::path& game, const Roots& roots, const std::string& folder,
++                                 const std::vector<fs::path>& assets = AssetRoots()) {
++  std::vector<fs::path> inboxes = OwnDlcFolders(folder, assets);
++  for (const auto& a : assets) inboxes.push_back(a / "dlc");
++  inboxes.push_back("/app0/dlc");
++  inboxes.push_back(game.parent_path() / "dlc");
++  for (const auto& root : roots) inboxes.push_back(fs::path(root) / "dlc");
++  return inboxes;
++}
++
++// The per-game folders made for each game of the library: in every assets folder, so the data
++// folder shows the player where each game's updates and DLC go. A folder that cannot be made
++// (a read-only package) is skipped as before.
++inline std::vector<fs::path> GameFolders(const std::string& folder,
++                                         const std::vector<fs::path>& assets = AssetRoots()) {
++  std::vector<fs::path> made;
++  for (const auto& a : assets) {
++    made.push_back(a / "dlc" / folder);
++    made.push_back(a / "updates" / folder);
++  }
++  return made;
++}
++}  // namespace xbox360ps5::content_inboxes
+diff --git a/src/launcher.cpp b/src/launcher.cpp
+index 9be9f4c..721d1dd 100644
+--- a/src/launcher.cpp
++++ b/src/launcher.cpp
+@@ -48,6 +48,7 @@
+ #include "xbox360ps5/user_storage.hpp"  // fix 165
+ #include "xbox360ps5/recent_list.hpp"  // fix 181
+ #include "xbox360ps5/play_stats.hpp"  // fix 206
++#include "xbox360ps5/content_inboxes.hpp"  // fix 283
+ #include <thread>  // fix 148i
+ #include <chrono>
+ #include <functional>
+@@ -1899,8 +1900,8 @@ void Launcher::Scan() {
+     if (game.folder == (kStorage / "disc").string()) continue;  // a disc's game: its own name comes with the first launch
+     std::error_code made;
+     const std::string folder = GameFolderName(game.name);
+-    fs::create_directories(fs::path("/app0/assets/dlc") / folder, made);
+-    fs::create_directories(fs::path("/app0/assets/updates") / folder, made);
++    // fix 283: in the data folder (reachable over FTP) as well as the package's /app0/assets
++    for (const auto& own : xbox360ps5::content_inboxes::GameFolders(folder)) fs::create_directories(own, made);
+   }
+ }
+ 
+@@ -2270,15 +2271,11 @@ UpdateSheet& Updates() {
+ template <class Roots>
+ std::vector<tu::Inbox> UpdateInboxes(const std::filesystem::path& game, const Roots& roots,
+                                      const std::string& name = {}) {
+-  std::vector<tu::Inbox> inboxes = {{fs::path("/app0/assets/updates") / GameFolderName(name), true},
+-                                    {fs::path("/app0/assets/dlc") / GameFolderName(name), false},
+-                                    {"/app0/assets/updates", false}, {"/app0/updates", false},
+-                                    {game.parent_path() / "updates", true}, {"/app0/assets/dlc", false},
+-                                    {"/app0/dlc", false}, {game.parent_path() / "dlc", false}};
+-  for (const auto& root : roots) {
+-    inboxes.push_back({std::filesystem::path(root) / "updates", true});
+-    inboxes.push_back({std::filesystem::path(root) / "dlc", false});
+-  }
++  // fix 283: the data folder's assets first, then /app0/assets (content_inboxes.hpp)
++  std::vector<tu::Inbox> inboxes;
++  for (const auto& [folder, count_ignored] :
++       xbox360ps5::content_inboxes::UpdateInboxes(game, roots, GameFolderName(name)))
++    inboxes.push_back({folder, count_ignored});
+   return inboxes;
+ }
+ void RefreshUpdates() {
+@@ -2293,7 +2290,7 @@ void OpenUpdates(const std::filesystem::path* game, uint32_t title, const std::f
+   auto& sheet = Updates();
+   if (tu::copier().Busy()) return;
+   std::error_code error;
+-  std::filesystem::create_directories("/app0/assets/updates", error);  // where a new update is copied to
++  std::filesystem::create_directories(xbox360ps5::content_inboxes::PlayerAssets() / "updates", error);  // where a new update is copied to (fix 283: the data folder)
+   sheet.result.clear();
+   sheet.title = game && !root.empty() ? title : 0;
+   sheet.root = root;
+@@ -2348,8 +2345,8 @@ bool Launcher::TakeLaunch(GameEntry& game) {
+     found = 0;
+     title = uint32_t(std::strtoul(launch_.title_id.c_str(), nullptr, 16));
+     if (launch_.title_id.size() == 8 && title && !save_root_.empty()) {
+-      std::vector<std::filesystem::path> inboxes = {fs::path("/app0/assets/dlc") / GameFolderName(launch_.name), "/app0/assets/dlc", "/app0/dlc", launch_.path.parent_path() / "dlc"};
+-      for (const auto& root : settings_.game_paths) inboxes.emplace_back(std::filesystem::path(root) / "dlc");
++      const std::vector<std::filesystem::path> inboxes =  // fix 283: the data folder's assets/dlc too
++          xbox360ps5::content_inboxes::DlcInboxes(launch_.path, settings_.game_paths, GameFolderName(launch_.name));
+       for (const auto& item : dlc2::FindAll(title, DlcRoots(save_root_), inboxes).items)  // fix 109
+         if (item.state == dlc2::State::available) waiting.push_back(item);
+       found = waiting.size();
+@@ -4959,14 +4956,14 @@ void Launcher::RefreshDlcs() {
+   const uint32_t title = SelectedTitleId();
+   if (game && title) {
+     std::error_code made;
+-    std::filesystem::create_directories("/app0/assets/dlc", made);  // where new DLC is copied to
+-    const fs::path own = fs::path("/app0/assets/dlc") / GameFolderName(game->name);
+-    std::vector<std::filesystem::path> inboxes = {own, "/app0/assets/dlc", "/app0/dlc", game->path.parent_path() / "dlc"};
+-    for (const auto& root : settings_.game_paths) inboxes.emplace_back(std::filesystem::path(root) / "dlc");
++    std::filesystem::create_directories(xbox360ps5::content_inboxes::PlayerAssets() / "dlc", made);  // where new DLC is copied to (fix 283: the data folder)
++    const std::vector<fs::path> own = xbox360ps5::content_inboxes::OwnDlcFolders(GameFolderName(game->name));
++    const std::vector<std::filesystem::path> inboxes =  // fix 283: the data folder's assets/dlc too
++        xbox360ps5::content_inboxes::DlcInboxes(game->path, settings_.game_paths, GameFolderName(game->name));
+     DlcPage() = dlc2::FindAll(title, DlcRoots(save_root_), inboxes);  // fix 109: every save device
+     // What is "ignored" is counted in the game's own folder only: the folders above hold the
+     // other games' packages too.
+-    const dlc2::Found mine = dlc2::Find(title, {}, {own});
++    const dlc2::Found mine = dlc2::Find(title, {}, own);
+     DlcPage().other_game = mine.other_game;
+     DlcPage().not_dlc = mine.not_dlc;
+     DlcPage().not_package = mine.not_package;

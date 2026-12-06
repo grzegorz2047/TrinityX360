@@ -464,6 +464,7 @@ also listed here.
 | 276 (`276-hal-return-to-firmware`) | a game that turns the console off, restarts it or returns to the dashboard through the kernel's HalReturnToFirmware now goes back to the TrinityX360 library, saving the shader cache on the way, as a normal exit to the dashboard does; before, the app ended abruptly with a crash report. If the return to the library is refused, the app closes cleanly. |
 | 272 (`272-thread-reclaim`) | issue #112: games that start many short background tasks while they load (Deca Sports Freedom) no longer run out of room for new ones and stop on a loading screen for good. |
 | 277 (`277-memexport-touch-probe`) | a measure-only probe for games whose memory exports fix 235 batches (Halo: Reach): after each batch is delivered, does the game's CPU touch that memory before the next one, how soon, and from where in its code. Off unless `memexport-touch.txt` says `on`; changes nothing the game sees | host-checked (`tools/check-memexport-touch-probe.cpp`) |
+| 283 (`283-content-inbox-data-root`) | title updates and DLC copied to `/data/homebrew/PPSA83600/assets/updates` or `assets/dlc` (the folders the game's Updates and DLC pages name) are now found and installed when you press Play. Before, only folders inside the installed app were looked at, so a game that needs its update (Call of Duty: Black Ops III, "Update required") could not get it from there. The folders beside the game keep working. |
 
 ## Comparison with the official executable
 

@@ -308,6 +308,7 @@ checks=(
   check-noop-draw.cpp              # fix 271
   check-thread-reclaim.cpp         # fix 272
   check-memexport-touch-probe.cpp  # fix 277
+  check-content-inboxes.cpp        # fix 283
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -600,6 +601,7 @@ declare -A fix_of=(
   [check-noop-draw.cpp]=271
   [check-thread-reclaim.cpp]=272
   [check-memexport-touch-probe.cpp]=277
+  [check-content-inboxes.cpp]=283
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
 # line in build/fix-checks/<check>.includes for compile-one.sh.
