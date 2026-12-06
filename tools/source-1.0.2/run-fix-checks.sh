@@ -320,7 +320,7 @@ checks=(
   check-present-gate.cpp           # fix 287
   check-async-room-gate.cpp        # fix 288
   check-export-readback-touch.cpp  # fix 289
-  check-gpu-time.cpp               # fix 290
+  check-gpu-time.cpp               # fixes 290, 295
   check-export-passes.cpp          # fix 293
   check-export-in-pass.cpp         # fix 294
 )
@@ -627,7 +627,7 @@ declare -A fix_of=(
   [check-present-gate.cpp]=287
   [check-async-room-gate.cpp]=288
   [check-export-readback-touch.cpp]=289
-  [check-gpu-time.cpp]=290
+  [check-gpu-time.cpp]="290 295"
   [check-export-passes.cpp]=293
   [check-export-in-pass.cpp]=294
 )

@@ -483,6 +483,7 @@ also listed here.
 | 290 (`290-gpu-time-probe`) | Off unless `gpu-time.txt` in the title folder says `on`: measures on the graphics chip how long each part of a frame takes (render passes, copies, the swap) and logs the costliest ones (a measurement only) | host-checked (`tools/check-gpu-time.cpp`) |
 | 293 (`293-export-pass-merge`) | Off unless `export-passes.txt` in the title folder says `on` (or `barriers merge` / `before ahead`): fewer render pass breaks around games' memory exports, by leaving out barriers between draws that cannot see each other's data and taking the next frame's "before" copies at once (a test switch) | host-checked (`tools/check-export-passes.cpp`) |
 | 294 (`294-export-in-pass-barrier`) | Off unless `export-passes.txt` in the title folder exists when the game starts and says `barriers in-pass`: a memory export read back by the next draw's vertex fetch gets a barrier inside the render pass instead of ending it (a test switch); `count on` tells how the exports are read | host-checked (`tools/check-export-in-pass.cpp`) |
+| 295 (`295-gpu-gaps-probe`) | Off unless `gpu-time.txt` in the title folder says `on` with `gaps on` or `draws on`: measures how long the graphics chip sits idle between batches of work and why, and which shader pairs take its time in a sampled frame; logs the graphics queues once at the start (a measurement only, test images only) | host-checked (`tools/check-gpu-time.cpp`) |
 
 ## Comparison with the official executable
 

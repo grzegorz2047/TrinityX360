@@ -1,0 +1,959 @@
+diff --git a/include/xbox360ps5/gpu_time.hpp b/include/xbox360ps5/gpu_time.hpp
+--- a/include/xbox360ps5/gpu_time.hpp
++++ b/include/xbox360ps5/gpu_time.hpp
+@@ -16,9 +16,30 @@
+ // submit worker's replay (fix 134) carries them; each submission has a slot of kMarks queries in
+ // one timestamp pool, reset at the stream's start (outside any render pass), read without a
+ // wait once the submission completed. A slot whose earlier submission is not read yet is
+-// skipped (counted), marks past kMarks are dropped (counted). Off: one bool test per mark place.
++// skipped (counted), marks past kBaseMarks are dropped (counted; fix 295: the last place is the
++// end mark's). Fix 295's draw-group marks have their own kGroupMarks places (refused past them,
++// counted apart), so they never take fix 290's. Off: one bool test per mark place.
+ //
+ // No Xenia headers, so host checks build it (tools/check-gpu-time.cpp).
++//
++// Fix 295 (295-gpu-gaps-probe.patch, test images only): the same switch, two more words.
++// After fix 294, Halo: Reach's heavy spot is about 39 ms of GPU work and about 11 ms of GPU idle a
++// frame (20 fps), and the GPU command thread waits about 25 ms a frame for the submit worker and
++// the GPU (in its hand-off or at its readback drains, by the chunk size). `gaps on`: the GPU's
++// idle time between two consecutive timed submissions (the next one's start mark minus the
++// earlier one's end mark, both BOTTOM_OF_PIPE on the one queue; the presenter's own submissions
++// in between count as idle), summed by what ended the earlier submission: a wait of the GPU
++// thread for it (a memexport read back at once, fix 235's period close, a resolve readback, a
++// query, the frame throttle, another wait), else its end (a chunk, a kick, the swap, other); and
++// at each wait of the GPU thread for a submission not yet complete, the time the submit worker
++// still had (the drain), the GPU still had, and the recording from the wait's end to the next
++// submission's end. `draws on`: one frame in every `sample N` (default 60) gets a mark at each
++// draw whose vertex and pixel shader pair (or export) differs from the draw before it in the
++// render pass, and one where the pass ends; the time between marks is summed by shader pair (with
++// the pass), the pass ends and the work between passes apart, groups past a full slot apart, and
++// the exporting draws' share. Both need `on`. Also, once at the start (not switched): the queue
++// families. Only a wait for the last ended submission names the gap after it (a wait for an
++// older one, such as the frame throttle's, finds later submissions queued behind it).
+ #pragma once
+ 
+ #include <algorithm>
+@@ -29,6 +50,7 @@
+ #include <vector>
+ 
+ #define XBOX360PS5_FIX290_GPU_TIME 1
++#define XBOX360PS5_FIX295_GPU_GAPS 1
+ 
+ namespace xbox360ps5::gpu_time {
+ 
+@@ -37,15 +59,21 @@ namespace xbox360ps5::gpu_time {
+ //   top N                the costliest segments listed (1-32, default 10)
+ //   period S             the lines' window (5-600 s, default 30)
+ //   for S                off by itself after S seconds (0-86400, default 600; 0 = never)
++//   gaps on | off        fix 295: the GPU's idle gaps by cause, the GPU thread's waits (default off)
++//   draws on | off       fix 295: GPU time by shader pair in sampled frames (default off)
++//   sample N             fix 295: one frame of every N sampled (1-3600, default 60)
+ // '#' starts a comment; words are split by blanks, tabs, CR and LF; any case.
+ struct Settings {
+   bool on = false;
+   uint32_t top = 10;
+   uint32_t period_s = 30;
+   uint32_t for_s = 600;
++  bool gaps = false, draws = false;  // fix 295
++  uint32_t sample = 60;              // fix 295
+   uint32_t not_understood = 0;
+   bool operator==(const Settings& o) const {
+     return on == o.on && top == o.top && period_s == o.period_s && for_s == o.for_s &&
++           gaps == o.gaps && draws == o.draws && sample == o.sample &&
+            not_understood == o.not_understood;
+   }
+   bool operator!=(const Settings& o) const { return !(*this == o); }
+@@ -62,6 +90,19 @@ inline bool ParseNumber(const std::string& word, uint32_t lo, uint32_t hi, uint3
+   return true;
+ }
+ 
++// Fix 295: "on|off|1|0" as the word after "gaps" or "draws".
++inline bool ParseOnOff(const std::string& word, bool& out) {
++  if (word == "on" || word == "1") {
++    out = true;
++    return true;
++  }
++  if (word == "off" || word == "0") {
++    out = false;
++    return true;
++  }
++  return false;
++}
++
+ inline Settings Parse(const char* text, size_t length) {
+   Settings s;
+   std::vector<std::string> words;
+@@ -92,6 +133,12 @@ inline Settings Parse(const char* text, size_t length) {
+       ++i;
+     } else if (w == "for" && ParseNumber(next, 0, 86400, s.for_s)) {
+       ++i;
++    } else if (w == "gaps" && ParseOnOff(next, s.gaps)) {  // fix 295
++      ++i;
++    } else if (w == "draws" && ParseOnOff(next, s.draws)) {
++      ++i;
++    } else if (w == "sample" && ParseNumber(next, 1, 3600, s.sample)) {
++      ++i;
+     } else {
+       ++s.not_understood;
+     }
+@@ -125,6 +172,46 @@ inline std::string SwitchLine(const Settings& s, const std::string& from, bool a
+   return text;
+ }
+ 
++// Fix 295: its words' line, logged with fix 290's.
++inline std::string GapsSwitchLine(const Settings& s) {
++  char text[384];
++  std::snprintf(text, sizeof(text),
++                "GPU time probe (fix 295): gaps %s (the GPU's idle time between submissions by what "
++                "ended the earlier one, and the GPU thread's waits), draws %s (GPU time by shader "
++                "pair in one frame of every %u)%s",
++                s.gaps ? "on" : "off", s.draws ? "on" : "off", s.sample,
++                (s.gaps || s.draws) && !s.on ? "; both need on" : "");
++  return text;
++}
++
++// Fix 295: the queue families, once at the start (flags as VkQueueFlags: graphics 1, compute 2,
++// transfer 4, sparse binding 8, protected 16).
++struct QueueFamily {
++  uint32_t flags = 0, count = 0, timestamp_bits = 0;
++};
++inline std::string QueueFamiliesLine(const std::vector<QueueFamily>& families, uint32_t used,
++                                     uint32_t sparse) {
++  std::string text = "GPU queues (fix 295): " + std::to_string(families.size()) + " families";
++  for (size_t n = 0; n < families.size(); ++n) {
++    const QueueFamily& f = families[n];
++    std::string flags;
++    static const char* const names[] = {"graphics", "compute", "transfer", "sparse binding",
++                                        "protected"};
++    for (uint32_t bit = 0; bit < 5; ++bit) {
++      if (f.flags & (1u << bit)) flags += std::string(flags.empty() ? "" : " ") + names[bit];
++    }
++    char item[192];
++    std::snprintf(item, sizeof(item), "%s %zu: %s, %u queue%s, %u timestamp bits", n ? ";" : ":", n,
++                  flags.empty() ? "no flags" : flags.c_str(), f.count, f.count == 1 ? "" : "s",
++                  f.timestamp_bits);
++    text += item;
++  }
++  char tail[128];
++  std::snprintf(tail, sizeof(tail), "; used: family %u (graphics and compute), sparse binds on family %u",
++                used, sparse);
++  return text + tail;
++}
++
+ // ---- Marks ------------------------------------------------------------------------------------
+ // What the segment a mark starts is.
+ enum Kind : uint8_t {
+@@ -144,14 +231,27 @@ inline const char* KindName(uint32_t k) {
+                                             "swaps",             "ends"};
+   return k < kKinds ? names[k] : "?";
+ }
++// Fix 295: a draw group's tag is its pass's (kind kPass, key, a, b) with `group` set, the shader
++// pair and the vertices drawn; its time is the pass's too, but it is not a new pass. kGroupTail:
++// from the pass's end to the next mark (its stores, the work between passes). `cut`: a pass or
++// group segment of a submission whose group marks ran out, so its draws are not split by pair.
++inline constexpr uint8_t kGroupDraws = 1, kGroupExport = 2, kGroupTail = 4;
+ struct Tag {
+   uint8_t kind = kStart;
+   uint32_t key = 0, a = 0, b = 0;
+   uint32_t draws = 0;  // draws recorded in the segment
++  uint8_t group = 0;            // fix 295: kGroupDraws, with kGroupExport for exporting draws
++  uint32_t vs = 0, ps = 0;      // fix 295: the shader pair (folded hashes; ps 0: none)
++  uint32_t vertices = 0;        // fix 295: vertices drawn in the segment
++  uint8_t cut = 0;              // fix 295: its draws are not split by pair (group marks ran out)
+ };
++// Fix 295: a 64-bit shader hash folded for the tag.
++inline uint32_t FoldHash(uint64_t hash) { return uint32_t(hash ^ (hash >> 32)); }
+ 
+ inline constexpr uint32_t kSlots = 64;   // submissions in flight at most (by number)
+-inline constexpr uint32_t kMarks = 512;  // marks per submission at most
++inline constexpr uint32_t kBaseMarks = 512;   // fix 290's marks per submission at most, the end's included
++inline constexpr uint32_t kGroupMarks = 512;  // fix 295: draw-group marks per submission at most, apart
++inline constexpr uint32_t kMarks = kBaseMarks + kGroupMarks;  // a slot's queries
+ 
+ // The slots (GPU thread only). A submission's marks are query slot * kMarks + n.
+ class Slots {
+@@ -167,23 +267,52 @@ class Slots {
+     }
+     s.submission = submission;
+     s.used = 0;
++    s.base_used = 0;
++    s.groups_used = 0;
++    s.groups_cut = false;
+     s.tags.resize(kMarks);
+     *slot_out = slot;
+     return true;
+   }
+   // A mark: its query index, or -1 when the slot is full (dropped). The draws since the last
+-  // mark go to the segment that mark started.
++  // mark go to the segment that mark started. Fix 295: the last of fix 290's places is the end
++  // mark's; group marks have their own places and, once one is refused, the rest of the
++  // submission's draws are `cut` (not split by pair): the segment then open, every later pass and
++  // any segment a later refused mark's draws go to.
+   int64_t Mark(uint32_t slot, const Tag& tag, uint32_t draws_since) {
+     Slot& s = slots_[slot];
+-    if (s.used >= kMarks) {
+-      ++dropped_;
+-      if (s.used) s.tags[s.used - 1].draws += draws_since;
++    const bool full = tag.group ? s.groups_used >= kGroupMarks
++                                : s.base_used >= (tag.kind == kEnd ? kBaseMarks : kBaseMarks - 1);
++    if (full) {
++      if (tag.group) {
++        ++groups_refused_;
++        s.groups_cut = true;
++      } else {
++        ++dropped_;
++      }
++      if (s.used) {
++        s.tags[s.used - 1].draws += draws_since;
++        if (s.groups_cut) s.tags[s.used - 1].cut = 1;  // fix 295
++      }
+       return -1;
+     }
+     if (s.used) s.tags[s.used - 1].draws += draws_since;
+     s.tags[s.used] = tag;
++    if (tag.group) {
++      ++s.groups_used;
++    } else {
++      ++s.base_used;
++    }
++    if (s.groups_cut && tag.kind == kPass) s.tags[s.used].cut = 1;  // fix 295
+     return int64_t(slot) * kMarks + s.used++;
+   }
++  // Fix 295: vertices drawn, on the last tag.
++  void AddVertices(uint32_t slot, uint32_t vertices) {
++    Slot& s = slots_[slot];
++    if (s.used) s.tags[s.used - 1].vertices += vertices;
++  }
++  // Fix 295: the submission a slot holds (0: none), for the read's callback.
++  uint64_t submission(uint32_t slot) const { return slots_[slot].submission; }
+   // A resolve's destination, known once it is recorded: on the last tag, if it is that resolve's.
+   void SetLastResolve(uint32_t slot, uint32_t key, uint32_t a) {
+     Slot& s = slots_[slot];
+@@ -213,16 +342,19 @@ class Slots {
+   }
+   uint64_t TakeSkipped() { return std::exchange(skipped_, 0); }
+   uint64_t TakeDropped() { return std::exchange(dropped_, 0); }
++  uint64_t TakeGroupsRefused() { return std::exchange(groups_refused_, 0); }  // fix 295
+   uint32_t used(uint32_t slot) const { return slots_[slot].used; }
+ 
+  private:
+   struct Slot {
+     uint64_t submission = 0;
+     uint32_t used = 0;
++    uint32_t base_used = 0, groups_used = 0;  // fix 295: fix 290's marks and the group marks
++    bool groups_cut = false;                   // fix 295: a group mark was refused
+     std::vector<Tag> tags;
+   };
+   std::vector<Slot> slots_;
+-  uint64_t skipped_ = 0, dropped_ = 0;
++  uint64_t skipped_ = 0, dropped_ = 0, groups_refused_ = 0;
+ };
+ 
+ // ---- The aggregate ----------------------------------------------------------------------------
+@@ -236,10 +368,13 @@ class Aggregate {
+   void AddSubmission(const Tag* tags, const uint64_t* ticks, uint32_t count) {
+     ++submissions_;
+     marks_ += count;
++    Entry* open = nullptr;  // fix 295: the pass whose groups follow, and its time so far
++    double open_ns = 0;
+     for (uint32_t n = 0; n + 1 < count; ++n) {
+       const uint64_t t0 = ticks[n] & mask_, t1 = ticks[n + 1] & mask_;
+       if (t1 < t0) {
+         ++wrapped_;
++        open = nullptr;
+         continue;
+       }
+       const double ns = double(t1 - t0) * ns_per_tick_;
+@@ -249,14 +384,32 @@ class Aggregate {
+       total_ns_ += ns;
+       Entry& e = Find(tag);
+       e.ns += ns;
++      e.draws += tag.draws;
++      if (tag.cut) {  // fix 295: not split by pair
++        cut_ns_ += ns;
++        ++cut_segments_;
++        cut_draws_ += tag.draws;
++      }
++      if (tag.group) {  // fix 295: a part of its pass, by shader pair
++        if (open == &e) {
++          open_ns += ns;
++          e.max_ns = std::max(e.max_ns, open_ns);
++        }
++        AddPair(tag, ns);
++        continue;
++      }
++      open = &e;
++      open_ns = ns;
+       e.max_ns = std::max(e.max_ns, ns);
+       ++e.count;
+-      e.draws += tag.draws;
+     }
+   }
+   void OnSwap() { ++frames_; }
++  void OnSampledFrame() { ++sampled_frames_; }  // fix 295
++  uint64_t frames() const { return frames_; }   // fix 295
+   void AddSkipped(uint64_t n) { skipped_ += n; }
+   void AddDropped(uint64_t n) { dropped_ += n; }
++  void AddGroupsRefused(uint64_t n) { groups_refused_ += n; }  // fix 295
+ 
+   std::vector<std::string> Lines(double seconds, uint32_t top) {
+     std::vector<std::string> lines;
+@@ -295,10 +448,82 @@ class Aggregate {
+       list += item;
+     }
+     lines.push_back("GPU time probe (fix 290), costliest, by GPU time a frame: " + (list.empty() ? "none" : list));
++    if (sampled_frames_ || !pairs_.empty() || groups_ || tails_ || cut_segments_ || groups_refused_) {
++      PairLines(seconds, lines);  // fix 295
++    }
+     *this = Aggregate(ns_per_tick_, mask_);
+     return lines;
+   }
+ 
++  // Fix 295: the draw groups of the sampled frames, by shader pair.
++  static constexpr size_t kMaxPairs = 512;
++  static constexpr uint32_t kTopPairs = 15;
++  void PairLines(double seconds, std::vector<std::string>& lines) const {
++    const double f = sampled_frames_ ? double(sampled_frames_) : 1.0;
++    const double ms_f = 1e-6 / f;
++    // The pass with the most exporting time.
++    std::vector<std::pair<uint32_t, double>> by_pass;
++    for (const PairEntry& p : pairs_) {
++      if (!p.exports) continue;
++      auto it = std::find_if(by_pass.begin(), by_pass.end(),
++                             [&](const std::pair<uint32_t, double>& x) { return x.first == p.pass; });
++      if (it == by_pass.end()) {
++        by_pass.push_back({p.pass, p.ns});
++      } else {
++        it->second += p.ns;
++      }
++    }
++    std::pair<uint32_t, double> top_pass{0, 0.0};
++    for (const auto& x : by_pass)
++      if (x.second > top_pass.second) top_pass = x;
++    char text[1024];
++    std::snprintf(text, sizeof(text),
++                  "GPU time probe (fix 295, draws), last %.0f s: %llu frames sampled; draw groups "
++                  "%.2f ms a frame in %.1f groups a frame (%.0f draws, %.0f vertices a frame); "
++                  "exporting draws %.0f a frame, %.2f ms a frame (%.0f%% of the groups' time), most "
++                  "in pass %08X (%.2f ms a frame); pass ends and the work between passes %.2f ms a "
++                  "frame (%.1f a frame); not split (a submission's group marks ran out) %.2f ms a "
++                  "frame in %.1f segments (%.0f draws), %llu group marks refused",
++                  seconds, U(sampled_frames_), group_ns_ * ms_f, double(groups_) / f,
++                  double(group_draws_) / f, double(group_vertices_) / f, double(export_draws_) / f,
++                  export_ns_ * ms_f, group_ns_ > 0 ? 100.0 * export_ns_ / group_ns_ : 0.0,
++                  top_pass.first, top_pass.second * ms_f, tail_ns_ * ms_f, double(tails_) / f,
++                  cut_ns_ * ms_f, double(cut_segments_) / f, double(cut_draws_) / f,
++                  U(groups_refused_));
++    lines.push_back(text);
++    std::vector<const PairEntry*> order;
++    for (const PairEntry& p : pairs_) order.push_back(&p);
++    std::stable_sort(order.begin(), order.end(),
++                     [](const PairEntry* a, const PairEntry* b) { return a->ns > b->ns; });
++    if (order.size() > kTopPairs) order.resize(kTopPairs);
++    std::string list;
++    uint32_t rank = 0;
++    for (const PairEntry* p : order) {
++      char item[256];
++      char ps[16];
++      if (p->ps) {
++        std::snprintf(ps, sizeof(ps), "%08X", p->ps);
++      } else {
++        std::snprintf(ps, sizeof(ps), "none");
++      }
++      std::snprintf(item, sizeof(item),
++                    "%s%u) VS %08X PS %s%s in pass %08X: %.2f ms a frame in %.1f groups, %.0f draws, "
++                    "%.0f vertices",
++                    list.empty() ? "" : "; ", ++rank, p->vs, ps, p->exports ? " exporting" : "",
++                    p->pass, p->ns * ms_f, double(p->groups) / f, double(p->draws) / f,
++                    double(p->vertices) / f);
++      list += item;
++    }
++    if (pair_others_.groups) {
++      char item[160];
++      std::snprintf(item, sizeof(item), "; others (over %zu pairs) %.2f ms a frame in %.1f groups",
++                    kMaxPairs, pair_others_.ns * ms_f, double(pair_others_.groups) / f);
++      list += item;
++    }
++    lines.push_back("GPU time probe (fix 295, draws), costliest shader pairs a sampled frame: " +
++                    (list.empty() ? "none" : list));
++  }
++
+   static std::string Name(const Tag& tag) {
+     char text[96];
+     switch (tag.kind) {
+@@ -325,6 +550,49 @@ class Aggregate {
+  private:
+   Aggregate(double ns_per_tick, uint64_t mask) : ns_per_tick_(ns_per_tick), mask_(mask) {}
+   static unsigned long long U(uint64_t v) { return static_cast<unsigned long long>(v); }
++  // Fix 295: a shader pair in a render pass.
++  struct PairEntry {
++    uint32_t vs = 0, ps = 0, pass = 0;
++    bool exports = false;
++    double ns = 0;
++    uint64_t draws = 0, vertices = 0, groups = 0;
++  };
++  void AddPair(const Tag& tag, double ns) {
++    if (tag.cut) return;  // counted as not split
++    if (tag.group & kGroupTail) {
++      tail_ns_ += ns;
++      ++tails_;
++      return;
++    }
++    const bool exports = (tag.group & kGroupExport) != 0;
++    group_ns_ += ns;
++    ++groups_;
++    group_draws_ += tag.draws;
++    group_vertices_ += tag.vertices;
++    if (exports) {
++      export_ns_ += ns;
++      export_draws_ += tag.draws;
++    }
++    PairEntry* entry = &pair_others_;
++    for (PairEntry& p : pairs_) {
++      if (p.vs == tag.vs && p.ps == tag.ps && p.pass == tag.key && p.exports == exports) {
++        entry = &p;
++        break;
++      }
++    }
++    if (entry == &pair_others_ && pairs_.size() < kMaxPairs) {
++      pairs_.emplace_back();
++      entry = &pairs_.back();
++      entry->vs = tag.vs;
++      entry->ps = tag.ps;
++      entry->pass = tag.key;
++      entry->exports = exports;
++    }
++    entry->ns += ns;
++    entry->draws += tag.draws;
++    entry->vertices += tag.vertices;
++    ++entry->groups;
++  }
+   struct Entry {
+     Tag tag;
+     double ns = 0, max_ns = 0;
+@@ -349,6 +617,196 @@ class Aggregate {
+   double by_kind_ns_[kKinds] = {};
+   double total_ns_ = 0;
+   uint64_t submissions_ = 0, marks_ = 0, wrapped_ = 0, frames_ = 0, skipped_ = 0, dropped_ = 0;
++  // Fix 295.
++  std::vector<PairEntry> pairs_;
++  PairEntry pair_others_;
++  double group_ns_ = 0, export_ns_ = 0, tail_ns_ = 0, cut_ns_ = 0;
++  uint64_t groups_ = 0, group_draws_ = 0, group_vertices_ = 0, export_draws_ = 0, sampled_frames_ = 0;
++  uint64_t tails_ = 0, cut_segments_ = 0, cut_draws_ = 0, groups_refused_ = 0;
++};
++
++// ---- Fix 295: the gaps ------------------------------------------------------------------------
++// What ended a submission, for the GPU's idle gap after it: a wait of the GPU thread for it (the
++// first six), else how it ended.
++enum GapCause : uint8_t {
++  kGapSmallExport = 0,  // a memexport read back at once (fix 30's copy and wait)
++  kGapPeriodClose,      // fix 235's period close
++  kGapResolve,          // a resolve readback
++  kGapQuery,            // an occlusion query
++  kGapThrottle,         // the frame throttle (frames in flight)
++  kGapOtherWait,        // another wait
++  kGapChunk,            // ended at the chunk size (fix 134)
++  kGapKick,             // fix 235's kick
++  kGapSwap,             // the swap
++  kGapOtherEnd,         // another end
++  kGapCauses
++};
++inline constexpr uint32_t kGapWaits = kGapChunk;  // the causes below this are waits
++inline const char* GapCauseName(uint32_t c) {
++  static const char* const names[kGapCauses] = {
++      "small export readbacks", "period closes (fix 235)", "resolve readbacks", "query waits",
++      "the frame throttle",     "other waits",             "chunk ends",        "kicks",
++      "swaps",                  "other ends"};
++  return c < kGapCauses ? names[c] : "?";
++}
++// A wait's cause from fix 49's (frame_cost::Cause: other 0, throttle 1, memexport 2, resolve 3,
++// query 4, pipeline 5) and whether fix 235's period close is waiting.
++inline uint8_t GapWaitCause(uint32_t frame_cost_cause, bool period_close) {
++  switch (frame_cost_cause) {
++    case 1: return kGapThrottle;
++    case 2: return period_close ? kGapPeriodClose : kGapSmallExport;
++    case 3: return kGapResolve;
++    case 4: return kGapQuery;
++    default: return period_close ? kGapPeriodClose : kGapOtherWait;
++  }
++}
++
++class Gaps {
++ public:
++  static constexpr uint32_t kRing = 256;
++  void SetClock(double ns_per_tick, uint32_t valid_bits) {
++    ns_per_tick_ = ns_per_tick;
++    mask_ = valid_bits >= 64 ? ~uint64_t(0) : (uint64_t(1) << valid_bits) - 1;
++  }
++  // GPU thread: a submission ended (`cause`: kGapChunk and up). The recording since the last
++  // wait's end counts for that wait.
++  void SubmissionEnded(uint64_t submission, uint8_t cause, uint64_t now_ns) {
++    Cause& c = causes_[submission % kRing];
++    c.submission = submission;
++    c.cause = cause < kGapCauses && cause >= kGapWaits ? cause : uint8_t(kGapOtherEnd);
++    if (recording_since_ns_) {
++      WaitStat& w = waits_[recording_cause_];
++      ++w.recorded;
++      w.recorded_ns += now_ns >= recording_since_ns_ ? now_ns - recording_since_ns_ : 0;
++      recording_since_ns_ = 0;
++    }
++  }
++  // GPU thread: it waited for `submission` (not complete when the wait began): the drain's time
++  // and the GPU's after it. The gap after that submission is the wait's only if it was the last
++  // one ended (`last`); a later one queued behind it was the GPU's work. An open recording ends
++  // where this wait began.
++  void Waited(uint64_t submission, bool last, uint8_t cause, uint64_t worker_ns, uint64_t gpu_ns,
++              uint64_t now_ns) {
++    if (cause >= kGapWaits) cause = kGapOtherWait;
++    if (last) {
++      Cause& c = causes_[submission % kRing];
++      c.submission = submission;
++      c.cause = cause;
++    }
++    if (recording_since_ns_) {
++      const uint64_t began = now_ns >= worker_ns + gpu_ns ? now_ns - worker_ns - gpu_ns : 0;
++      WaitStat& before = waits_[recording_cause_];
++      ++before.recorded;
++      before.recorded_ns += began >= recording_since_ns_ ? began - recording_since_ns_ : 0;
++    }
++    WaitStat& w = waits_[cause];
++    ++w.count;
++    w.worker_ns += worker_ns;
++    w.gpu_ns += gpu_ns;
++    recording_cause_ = cause;
++    recording_since_ns_ = now_ns ? now_ns : 1;
++  }
++  // A completed submission's marks (fix 290's slot): its start and end, when the end mark is there.
++  void Timed(uint64_t submission, const Tag* tags, const uint64_t* ticks, uint32_t count) {
++    if (!submission || count < 2 || tags[count - 1].kind != kEnd) {
++      ++untimed_;
++      return;
++    }
++    Time& t = times_[submission % kRing];
++    t.submission = submission;
++    t.start = ticks[0] & mask_;
++    t.end = ticks[count - 1] & mask_;
++    const Time& before = times_[(submission - 1) % kRing];
++    if (before.submission && before.submission == submission - 1) Pair(before, t);  // 0: never
++    const Time& after = times_[(submission + 1) % kRing];
++    if (after.submission == submission + 1) Pair(t, after);
++  }
++  std::vector<std::string> Lines(double seconds, uint64_t frames) {
++    const double f = frames ? double(frames) : 1.0;
++    std::vector<std::string> lines;
++    double total = 0;
++    uint64_t gaps = 0;
++    for (uint32_t c = 0; c < kGapCauses; ++c) {
++      total += gap_ns_[c];
++      gaps += gap_count_[c];
++    }
++    char text[1536];
++    int n = std::snprintf(text, sizeof(text),
++                          "GPU time probe (fix 295, gaps), last %.0f s: the GPU idle between "
++                          "submissions %.2f ms a frame in %.1f gaps a frame (%llu pairs timed, "
++                          "%llu overlapping, %llu submissions without an end mark); "
++                          "after, ms a frame (gaps a frame):",
++                          seconds, total * 1e-6 / f, double(gaps) / f, U(pairs_), U(overlapping_),
++                          U(untimed_));
++    for (uint32_t c = 0; c < kGapCauses && n > 0 && size_t(n) < sizeof(text); ++c) {
++      n += std::snprintf(text + n, sizeof(text) - size_t(n), "%s %s %.2f (%.1f)", c ? "," : "",
++                         GapCauseName(c), gap_ns_[c] * 1e-6 / f, double(gap_count_[c]) / f);
++    }
++    lines.push_back(text);
++    std::string list;
++    for (uint32_t c = 0; c < kGapWaits; ++c) {
++      const WaitStat& w = waits_[c];
++      if (!w.count) continue;
++      char item[256];
++      std::snprintf(item, sizeof(item),
++                    "%s%s %.1f: the worker %.2f ms, the GPU %.2f ms, then recording %.2f ms to the "
++                    "next submission's end or wait",
++                    list.empty() ? "" : "; ", GapCauseName(c), double(w.count) / f,
++                    double(w.worker_ns) * 1e-6 / f, double(w.gpu_ns) * 1e-6 / f,
++                    double(w.recorded_ns) * 1e-6 / f);
++      list += item;
++    }
++    lines.push_back("GPU time probe (fix 295, gaps): the GPU thread's waits for the GPU a frame: " +
++                    (list.empty() ? std::string("none") : list));
++    // The window starts again; the rings stay (submissions span windows).
++    for (uint32_t c = 0; c < kGapCauses; ++c) {
++      gap_ns_[c] = 0;
++      gap_count_[c] = 0;
++      waits_[c] = WaitStat();
++    }
++    pairs_ = overlapping_ = untimed_ = 0;
++    return lines;
++  }
++  // Off: forget everything.
++  void Clear() { *this = Gaps(ns_per_tick_, mask_); }
++  Gaps() = default;
++
++ private:
++  Gaps(double ns_per_tick, uint64_t mask) : ns_per_tick_(ns_per_tick), mask_(mask) {}
++  static unsigned long long U(uint64_t v) { return static_cast<unsigned long long>(v); }
++  struct Cause {
++    uint64_t submission = 0;
++    uint8_t cause = kGapOtherEnd;
++  };
++  struct Time {
++    uint64_t submission = 0, start = 0, end = 0;
++  };
++  struct WaitStat {
++    uint64_t count = 0, worker_ns = 0, gpu_ns = 0, recorded = 0, recorded_ns = 0;
++  };
++  // The gap from a's end to b's start (b = a + 1), the cause a ended with.
++  void Pair(const Time& a, const Time& b) {
++    ++pairs_;
++    const uint64_t delta = (b.start - a.end) & mask_;
++    if (delta > (mask_ >> 1)) {  // b's start mark before a's end mark (masked: a wrap is fine)
++      ++overlapping_;
++      return;
++    }
++    const Cause& c = causes_[a.submission % kRing];
++    const uint8_t cause = c.submission == a.submission ? c.cause : uint8_t(kGapOtherEnd);
++    gap_ns_[cause] += double(delta) * ns_per_tick_;
++    ++gap_count_[cause];
++  }
++  double ns_per_tick_ = 1.0;
++  uint64_t mask_ = ~uint64_t(0);
++  Cause causes_[kRing];
++  Time times_[kRing];
++  WaitStat waits_[kGapCauses];
++  double gap_ns_[kGapCauses] = {};
++  uint64_t gap_count_[kGapCauses] = {};
++  uint64_t pairs_ = 0, overlapping_ = 0, untimed_ = 0;
++  uint8_t recording_cause_ = kGapOtherWait;
++  uint64_t recording_since_ns_ = 0;
+ };
+ 
+ }  // namespace xbox360ps5::gpu_time
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+@@ -635,6 +635,9 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   void GpuTimeMark(uint8_t kind, uint32_t key, uint32_t a, uint32_t b);
+   void GpuTimeEnd();
+   void GpuTimeReadCompleted();
++  // Fix 295: a draw in a sampled frame (a mark where the shader pair or exporting changes).
++  void GpuTimeDraw(uint64_t vs_hash, uint64_t ps_hash, bool exports, uint32_t vertices);
++  void GpuTimePassEnd();  // fix 295: a group open at the pass's end
+   // Fix 293 (xbox360ps5/export_passes.hpp): export-passes.txt, the counters' lines.
+   void ExportPassesRefresh();
+   // Fix 294: the in-pass export barrier UseForDraw asked for, at the draw's pass entry: inside
+@@ -1380,6 +1383,20 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   xbox360ps5::gpu_time::Slots gt_slots_;
+   xbox360ps5::gpu_time::Aggregate gt_aggregate_;
+   std::chrono::steady_clock::time_point gt_checked_, gt_summary_, gt_since_;
++  // Fix 295 (GPU thread): `gaps on` and `draws on` in gpu-time.txt. gt_end_cause_: how the
++  // submission being ended ends (a chunk end or a kick says so first); gt_period_close_: fix
++  // 235's period close is waiting; gt_draw_frame_: this frame's draws are marked by shader pair.
++  uint8_t gt_end_cause_ = xbox360ps5::gpu_time::kGapOtherEnd;
++  bool gt_gaps_on_ = false;
++  bool gt_period_close_ = false;
++  bool gt_draw_frame_ = false;
++  bool gt_pair_open_ = false;
++  uint8_t gt_last_export_ = 0;
++  uint32_t gt_last_vs_ = 0, gt_last_ps_ = 0;
++  uint32_t gt_frames_since_sample_ = 0;
++  uint64_t gt_sample_last_ = 0;  // the last sampled frame's last submission
++  xbox360ps5::gpu_time::Tag gt_pass_tag_;
++  xbox360ps5::gpu_time::Gaps gt_gaps_;
+   // Fix 289 (GPU thread): the export readback probe and `small batch`.
+   bool rp_on_ = false;
+   bool rp_logged_ = false;
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -1957,6 +1957,17 @@ bool VulkanCommandProcessor::SetupContext() {
+            "{} ns a tick)",
+            frame_cost_query_pool_ != VK_NULL_HANDLE ? "on" : "off", family,
+            valid_bits, period);
++    // Fix 295: the queue families (whether a second queue is there at all).
++    std::vector<xbox360ps5::gpu_time::QueueFamily> listed;
++    for (const VkQueueFamilyProperties& properties : families) {
++      xbox360ps5::gpu_time::QueueFamily listed_family;
++      listed_family.flags = uint32_t(properties.queueFlags);
++      listed_family.count = properties.queueCount;
++      listed_family.timestamp_bits = properties.timestampValidBits;
++      listed.push_back(listed_family);
++    }
++    XELOGW("{}", xbox360ps5::gpu_time::QueueFamiliesLine(
++                     listed, family, vulkan_device->queue_family_sparse_binding()));
+   }
+ #endif
+ 
+@@ -2395,6 +2406,12 @@ void VulkanCommandProcessor::DrainAsyncSubmit(uint32_t reason) {
+ // needs nothing from the worker.
+ bool VulkanCommandProcessor::AwaitSubmissionDrained(uint64_t submission) {
+   const uint32_t cause = xbox360ps5::frame_cost::cause;
++#if XE_PLATFORM_PS5
++  // Fix 295: a wait for a submission not complete yet: the worker's part, then the GPU's.
++  const bool gaps_timed = XE_UNLIKELY(gt_gaps_on_) && submission &&
++                          submission > completion_timeline_.UpdateAndGetCompletedSubmission();
++  const uint64_t gaps_start = gaps_timed ? xbox360ps5::frame_cost::NowNs() : 0;
++#endif
+   if (async_worker_ &&
+       async_submit::NeedsDrain(submission, async_submitted_.load(std::memory_order_acquire),
+                                async_handed_off_,
+@@ -2407,7 +2424,19 @@ bool VulkanCommandProcessor::AwaitSubmissionDrained(uint64_t submission) {
+   if (device_lost_) {
+     return false;
+   }
+-  return completion_timeline_.AwaitSubmissionAndUpdateCompleted(submission);
++#if XE_PLATFORM_PS5
++  const uint64_t drained = gaps_timed ? xbox360ps5::frame_cost::NowNs() : 0;
++#endif
++  const bool completed = completion_timeline_.AwaitSubmissionAndUpdateCompleted(submission);
++#if XE_PLATFORM_PS5
++  if (XE_UNLIKELY(gaps_timed)) {
++    const uint64_t now = xbox360ps5::frame_cost::NowNs();
++    gt_gaps_.Waited(submission, submission + 1 == GetCurrentSubmission(),
++                    xbox360ps5::gpu_time::GapWaitCause(cause, gt_period_close_),
++                    drained - gaps_start, now - drained, now);
++  }
++#endif
++  return completed;
+ }
+ 
+ void VulkanCommandProcessor::StopAsyncSubmit() {
+@@ -2450,6 +2479,8 @@ void VulkanCommandProcessor::ShutdownContext() {
+     gt_on_ = false;
+     gt_active_ = false;
+     gt_slots_.Clear();
++    gt_gaps_on_ = false;  // fix 295
++    gt_draw_frame_ = false;
+   }
+ #endif
+ 
+@@ -5105,6 +5136,11 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
+   if (XE_UNLIKELY(gt_active_)) {  // fix 290: the pass's segment starts
+     GpuTimeMark(xbox360ps5::gpu_time::kPass, framebuffer->render_pass_key.key,
+                 framebuffer->host_extent.width, framebuffer->host_extent.height);
++    gt_pass_tag_ = xbox360ps5::gpu_time::Tag();  // fix 295: the draw groups' pass
++    gt_pass_tag_.kind = xbox360ps5::gpu_time::kPass;
++    gt_pass_tag_.key = framebuffer->render_pass_key.key;
++    gt_pass_tag_.a = framebuffer->host_extent.width;
++    gt_pass_tag_.b = framebuffer->host_extent.height;
+   }
+   if (XE_UNLIKELY(ep_lines_)) {  // fix 293: a pass begun
+     ++ep_counters_.passes;
+@@ -5155,6 +5191,11 @@ void VulkanCommandProcessor::EndRenderPass() {
+   deferred_command_buffer_.CmdVkEndRenderPass();
+   current_render_pass_ = VK_NULL_HANDLE;
+   current_framebuffer_ = nullptr;
++#if XE_PLATFORM_PS5
++  if (XE_UNLIKELY(gt_pair_open_) && gt_active_) {
++    GpuTimePassEnd();  // fix 295: the pass's end is not its last pair's
++  }
++#endif
+ 
+   RecordVIZPredicateCopies();
+ }
+@@ -5519,9 +5560,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
+                                 std::memory_order_relaxed))) {
+     MemexportWaitTouchServe(false);  // fix 278: a waiting thread's close, or the switch-off
+   }
+-  if (XE_UNLIKELY(gt_active_)) {
+-    ++gt_draws_;  // fix 290: the draws in the segment
+-  }
++  // Fix 295: fix 290's draw count moved to where the draw is recorded (after any mark it makes).
+   // Fix 134: once the recorded commands reach the chunk size, the submission ends before this
+   // draw (handed to the worker in mode 1, submitted here in mode 2).
+   // Fix 288: with "room" in async-submit.txt, in mode 1 only while the worker has room
+@@ -5538,7 +5577,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
+     } else if (async_gate_last_ == async_submit::kGateCap) {
+       xbox360ps5::frame_cost::async_chunks_cap.fetch_add(1, std::memory_order_relaxed);
+     }
++    gt_end_cause_ = xbox360ps5::gpu_time::kGapChunk;  // fix 295
+     EndSubmission(false);
++    gt_end_cause_ = xbox360ps5::gpu_time::kGapOtherEnd;
+   }
+   MemexportBatchBeforeDraw(index_buffer_info);  // fix 235: the kick
+ #endif
+@@ -6905,6 +6946,14 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+   // Draw.
+   ++draws_since_resolve_.reached_the_gpu;
+ #if XE_PLATFORM_PS5
++  if (XE_UNLIKELY(gt_active_)) {
++    if (gt_draw_frame_) {  // fix 295: the draw groups by shader pair
++      GpuTimeDraw(vertex_shader->ucode_data_hash(),
++                  pixel_shader ? pixel_shader->ucode_data_hash() : 0, !memexport_ranges_.empty(),
++                  primitive_processing_result.host_draw_vertex_count);
++    }
++    ++gt_draws_;  // fix 290: the draws in the segment (fix 295: here, after the draw's marks)
++  }
+   // Fix 47: the draws of the submissions in flight, for a hang report.
+   xbox360ps5::hang_watch::RecordDraw(
+       GetCurrentSubmission(), vertex_shader->ucode_data_hash(),
+@@ -8931,7 +8980,9 @@ void VulkanCommandProcessor::FlushMemexportBatch(uint32_t cause) {
+     fc::CauseScope frame_cost_cause(fc::kMemexport);
+     readback_memexport_batches_.Note(ReadbackSyncPoint());  // fix 133
+     const uint64_t wait_start = xbox360ps5::frame_cost::NowNs();
++    gt_period_close_ = true;  // fix 295: this wait is the period close's
+     ok = AwaitAllQueueOperationsCompletion();
++    gt_period_close_ = false;
+     const uint64_t mb_waited = xbox360ps5::frame_cost::NowNs() - wait_start;
+     mb_stats_.wait_ns += mb_waited;
+     wt_last_wait_ns_ = mb_waited;  // fix 278e: this close's own wait
+@@ -9172,7 +9223,9 @@ void VulkanCommandProcessor::MemexportBatchBeforeDraw(
+       break;
+   }
+   ++mb_stats_.kicks;
++  gt_end_cause_ = xbox360ps5::gpu_time::kGapKick;  // fix 295
+   EndSubmission(false);
++  gt_end_cause_ = xbox360ps5::gpu_time::kGapOtherEnd;
+ }
+ 
+ // Fix 268: draw-memo.txt in the title folder at most once a second (logged at each change; a
+@@ -10036,6 +10089,53 @@ void VulkanCommandProcessor::GpuTimeMark(uint8_t kind, uint32_t key, uint32_t a,
+   tag.b = b;
+   const int64_t query = gt_slots_.Mark(gt_slot_, tag, gt_draws_);
+   gt_draws_ = 0;
++  gt_pair_open_ = false;  // fix 295: the next draw in a sampled frame starts a group
++  if (query >= 0) {
++    deferred_command_buffer_.CmdVkWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gt_pool_,
++                                                 uint32_t(query));
++  }
++}
++
++// Fix 295: in a sampled frame, a mark at every draw where the shader pair or exporting changes;
++// the group's tag is its pass's with the pair, and counts the draws and vertices until the next
++// mark. This draw is counted after it (fix 290's count), so it is the new group's.
++void VulkanCommandProcessor::GpuTimeDraw(uint64_t vs_hash, uint64_t ps_hash, bool exports,
++                                         uint32_t vertices) {
++  namespace gt = xbox360ps5::gpu_time;
++  const uint32_t vs = gt::FoldHash(vs_hash);
++  const uint32_t ps = ps_hash ? gt::FoldHash(ps_hash) : 0;
++  const uint8_t group = uint8_t(gt::kGroupDraws | (exports ? gt::kGroupExport : 0));
++  if (!gt_pair_open_ || vs != gt_last_vs_ || ps != gt_last_ps_ || group != gt_last_export_) {
++    gt::Tag tag = gt_pass_tag_;
++    tag.draws = 0;
++    tag.vertices = 0;
++    tag.group = group;
++    tag.vs = vs;
++    tag.ps = ps;
++    const int64_t query = gt_slots_.Mark(gt_slot_, tag, gt_draws_);
++    gt_draws_ = 0;
++    if (query >= 0) {
++      deferred_command_buffer_.CmdVkWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gt_pool_,
++                                                   uint32_t(query));
++    }
++    gt_pair_open_ = true;
++    gt_last_vs_ = vs;
++    gt_last_ps_ = ps;
++    gt_last_export_ = group;
++  }
++  gt_slots_.AddVertices(gt_slot_, vertices);
++}
++
++// Fix 295: the pass ended with a group open: its stores and what follows until the next mark are
++// not the last pair's.
++void VulkanCommandProcessor::GpuTimePassEnd() {
++  xbox360ps5::gpu_time::Tag tag = gt_pass_tag_;
++  tag.draws = 0;
++  tag.vertices = 0;
++  tag.group = xbox360ps5::gpu_time::kGroupTail;
++  const int64_t query = gt_slots_.Mark(gt_slot_, tag, gt_draws_);
++  gt_draws_ = 0;
++  gt_pair_open_ = false;
+   if (query >= 0) {
+     deferred_command_buffer_.CmdVkWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gt_pool_,
+                                                  uint32_t(query));
+@@ -10063,6 +10163,10 @@ void VulkanCommandProcessor::GpuTimeReadCompleted() {
+                                   sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+     if (result == VK_SUCCESS) {
+       gt_aggregate_.AddSubmission(tags, ticks, count);
++      if (gt_gaps_on_) {  // fix 295: the submission's start and end
++        gt_gaps_.Timed(gt_slots_.submission(first / xbox360ps5::gpu_time::kMarks), tags, ticks,
++                       count);
++      }
+       return true;
+     }
+     return result != VK_NOT_READY;  // an error: given up
+@@ -10097,12 +10201,22 @@ void VulkanCommandProcessor::GpuTimeRefresh() {
+       }
+     }
+     XELOGW("{}", gt::SwitchLine(gt_settings_, from, gt_pool_ != VK_NULL_HANDLE || !gt_settings_.on));
++    XELOGW("{}", gt::GapsSwitchLine(gt_settings_));  // fix 295
+     if (gt_settings_.on && !was_on) {
+       gt_since_ = now;
+-      gt_summary_ = now;
+       gt_slots_.Clear();
++    }
++    if (gt_settings_.on) {  // fix 295: every change starts a new window (290: only switching on)
++      gt_summary_ = now;
+       gt_aggregate_ = gt::Aggregate();
+       gt_aggregate_.SetClock(gt_ns_per_tick_, gt_valid_bits_);
++      gt_gaps_.Clear();
++      gt_gaps_.SetClock(gt_ns_per_tick_, gt_valid_bits_);
++      gt_frames_since_sample_ = 0;
++      gt_draw_frame_ = false;
++      gt_slots_.TakeSkipped();  // fix 295: the earlier window's counts are not this one's
++      gt_slots_.TakeDropped();
++      gt_slots_.TakeGroupsRefused();
+     }
+     gt_logged_ = true;
+   }
+@@ -10115,6 +10229,10 @@ void VulkanCommandProcessor::GpuTimeRefresh() {
+            gt_settings_.for_s);
+   }
+   gt_on_ = gt_settings_.on && gt_pool_ != VK_NULL_HANDLE;
++  gt_gaps_on_ = gt_on_ && gt_settings_.gaps;  // fix 295
++  if (!gt_on_ || !gt_settings_.draws) {
++    gt_draw_frame_ = false;
++  }
+   if (!gt_on_) {
+     return;
+   }
+@@ -10123,11 +10241,22 @@ void VulkanCommandProcessor::GpuTimeRefresh() {
+   if (window < double(gt_settings_.period_s)) {
+     return;
+   }
++  if ((gt_draw_frame_ || gt_sample_last_ > GetCompletedSubmission()) &&
++      window < double(gt_settings_.period_s) + 2.0) {
++    return;  // fix 295: the window ends once a sampled frame's groups are read (2 s at most)
++  }
+   gt_aggregate_.AddSkipped(gt_slots_.TakeSkipped());
+   gt_aggregate_.AddDropped(gt_slots_.TakeDropped());
++  gt_aggregate_.AddGroupsRefused(gt_slots_.TakeGroupsRefused());  // fix 295
++  const uint64_t frames = gt_aggregate_.frames();  // fix 295: before the window restarts
+   for (const std::string& line : gt_aggregate_.Lines(window, gt_settings_.top)) {
+     XELOGW("{}", line);
+   }
++  if (gt_gaps_on_) {
++    for (const std::string& line : gt_gaps_.Lines(window, frames)) {
++      XELOGW("{}", line);
++    }
++  }
+   gt_summary_ = now;
+ }
+ 
+@@ -11654,6 +11783,11 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+     if (XE_UNLIKELY(gt_active_)) {
+       GpuTimeEnd();  // fix 290: the last mark, after the render pass ended
+     }
++    if (XE_UNLIKELY(gt_gaps_on_)) {  // fix 295: how this submission ended
++      gt_gaps_.SubmissionEnded(GetCurrentSubmission(),
++                               is_swap ? xbox360ps5::gpu_time::kGapSwap : gt_end_cause_,
++                               xbox360ps5::frame_cost::NowNs());
++    }
+     frame_cost_submit.Mark(xbox360ps5::frame_cost::kSubmitPrepare);  // fix 130
+ #endif
+     // Submit sparse binds earlier, before executing the deferred command
+@@ -11910,6 +12044,15 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+     }
+     if (XE_UNLIKELY(gt_on_)) {
+       gt_aggregate_.OnSwap();  // fix 290: a frame
++      if (gt_draw_frame_) {  // fix 295: the sampled frame ended
++        gt_draw_frame_ = false;
++        gt_aggregate_.OnSampledFrame();
++        gt_sample_last_ = GetCurrentSubmission() - 1;  // its last submission
++      }
++      if (gt_settings_.draws && ++gt_frames_since_sample_ >= gt_settings_.sample) {
++        gt_frames_since_sample_ = 0;
++        gt_draw_frame_ = true;  // the next frame's draws are marked
++      }
+     }
+     if (XE_UNLIKELY(ep_lines_)) {
+       ++ep_counters_.frames;  // fix 293
