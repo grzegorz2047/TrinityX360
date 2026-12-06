@@ -1,0 +1,38 @@
+diff --git a/include/xbox360ps5/draw_memo.hpp b/include/xbox360ps5/draw_memo.hpp
+--- a/include/xbox360ps5/draw_memo.hpp
++++ b/include/xbox360ps5/draw_memo.hpp
+@@ -21,7 +21,7 @@
+ //
+ // The switch: draw-memo.txt in the title folder, read at most once a second; absent = all off.
+ // Words: "state" (this fix), "textures" (fix 269), "targets" (fix 270), "noop" (fix 271),
+-// "all"/"on"/"1" (every piece this build has), "off"/"0".
++// "all"/"on"/"1" (every piece this build has, textures too), "off"/"0".
+ // Every 30 s, while a piece is on, a line counts hits, misses and generation moves.
+ // No Xenia headers: tools/check-draw-memo.cpp drives it.
+ #pragma once
+@@ -121,12 +121,24 @@ inline Settings Parse(const char* text, size_t size) {
+ // off. The file, when present, decides alone ("0" in it switches the memo off for Halo too).
+ #define XBOX360PS5_FIX284_DRAW_MEMO_PRESET 1
+ inline constexpr uint32_t kHaloReachTitle = 0x4D53085B;
++// Fix 291: Grand Theft Auto IV (545407F2) too, with state, targets and noop. On the console
++// (1.0.10-work-fix268-272, standing at 2x): memo off 40.2-41.8 fps, "all" 41.8-42.8, driving
++// 46.5-48.9, no artefacts. Not textures: fix 269's lookup runs before fix 105's in-sync fast path,
++// so in GTA IV it adds about 0.2-0.3 us a draw (textures part 0.42 -> 0.6-0.74 us, about
++// +95-100 ms/s); the other three save more without it. The pieces are one constant, so a later
++// console A/B can change them in one place. "0" in draw-memo.txt still switches it off.
++#define XBOX360PS5_FIX291_GTA4_MEMO_PRESET 1
++inline constexpr uint32_t kGtaIvTitle = 0x545407F2;
++inline constexpr uint32_t kGtaIvPieces = kState | kTargets | kNoop;
+ inline const char* PresetName(uint32_t title_id) {
+-  return title_id == kHaloReachTitle ? "the preset for title 4D53085B (fix 284)" : nullptr;
++  return title_id == kHaloReachTitle ? "the preset for title 4D53085B (fix 284)"
++         : title_id == kGtaIvTitle   ? "the preset for title 545407F2 (fix 291)"
++                                     : nullptr;
+ }
+ inline Settings PresetFor(uint32_t title_id) {
+   Settings s;
+   if (title_id == kHaloReachTitle) s.pieces = kState | kTargets | kNoop;
++  if (title_id == kGtaIvTitle) s.pieces = kGtaIvPieces;  // fix 291
+   return s;
+ }
+ 

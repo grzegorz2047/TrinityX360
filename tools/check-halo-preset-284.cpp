@@ -106,6 +106,9 @@ void CheckPresets() {
     Expect(SameRules(rk::PresetFor(t), rk::Rules()) && rk::PresetFor(t).occasional_own &&
                !rk::PresetName(t),
            "(a) another title (or 0): the readback defaults, no preset");
+#if defined(XBOX360PS5_FIX291_GTA4_MEMO_PRESET)
+    if (t == dm::kGtaIvTitle) continue;  // fix 291 gives GTA IV a memo preset (check-gta4-memo-preset)
+#endif
     Expect(dm::PresetFor(t) == dm::Settings() && dm::PresetFor(t).pieces == 0 && !dm::PresetName(t),
            "(a) another title (or 0): the draw memo off, no preset");
   }
