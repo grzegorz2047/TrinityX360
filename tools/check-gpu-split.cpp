@@ -14,14 +14,29 @@
 //      call sits in `if (gs_on)`, `gs_on ? ... : 0` or after `if (...gpu_split::On())`), in the
 //      hand-off, the worker, the draw prologue, EndSubmission and the presenter; the switch is
 //      stored in one place (the refresh, at a submission's end); fix 134's counters unchanged.
+// Fix 286b (the same probe, test images only): rdtsc times, the queue lock by place. Checked:
+//  (h) the clock: calibrated against steady_clock, Now() then reads rdtsc and agrees with it;
+//  (i) the places: SiteScope sets and restores this thread's place only while on;
+//  (j) the lock: LockMark (as VulkanDevice::Queue::Acquisition uses it) notes the wait, the
+//      holder when the wait began (another place, the same thread's outer hold, or nobody) and
+//      the hold, from real threads on a real recursive mutex; a moved mark notes once;
+//  (k) AcquireFenceAndSubmit's split by place; the worker's previous job at its submit: done,
+//      running, none, and a fence already given back counts as done whatever its status says;
+//      only the tracked timeline's given-back fences count, and only forward;
+//  (l) the three lines for a known window;
+//  (m) the tree: the lock's wait and hold around lock() in Acquisition, the mark after the lock;
+//      the timeline's split and given-back fences behind the switch; the worker reads its
+//      previous job's fence after the lock and before vkQueueSubmit; each place has its
+//      SiteScope; the refresh calibrates before the switch is stored and writes the lines.
 // Runs from the assembled 1.0.2 tree's root (run-fix-checks.sh). Skipped on a tree without fix
-// 286, but fails when SOURCES.json lists it.
+// 286, but fails when SOURCES.json lists it (286b likewise).
 #undef NDEBUG
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -36,6 +51,11 @@
 #define HAVE_FIX286 1
 #else
 #define HAVE_FIX286 0
+#endif
+#if defined(XBOX360PS5_FIX286B_GPU_SPLIT_LOCKS)
+#define HAVE_FIX286B 1
+#else
+#define HAVE_FIX286B 0
 #endif
 
 namespace {
@@ -243,6 +263,7 @@ int Guarded(const std::string& body, const std::string& where) {
     if (comment != std::string::npos) code.resize(comment);
     const bool opens_guard =
         (code.find("if (gs_on)") != std::string::npos ||
+         code.find("if (gs_on && ") != std::string::npos ||
          code.find("if (xbox360ps5::gpu_split::On())") != std::string::npos) &&
         code.find('{') != std::string::npos;
     const bool uses = code.find("gpu_split::") != std::string::npos ||
@@ -253,6 +274,8 @@ int Guarded(const std::string& body, const std::string& where) {
                       code.find("= gs::On();") != std::string::npos ||
                       code.find("= xbox360ps5::gpu_split::On();") != std::string::npos ||
                       code.find("namespace gs = xbox360ps5::gpu_split;") != std::string::npos ||
+                      code.find("gpu_split::SiteScope gs_site(") != std::string::npos ||  // 286b
+                      code.find("gpu_split::AtSubmit gs_at_submit =") != std::string::npos ||
                       (code.find("gs::") == std::string::npos &&
                        code.find("gpu_split::k") != std::string::npos);  // a constant
       Expect(ok, "(g) " + where + ": a probe call outside the switch: " + line);
@@ -326,6 +349,279 @@ void CheckTree() {
            "gs_present_start", "dfn.vkQueuePresentKHR", "gpu_split::NotePresent("},
           "the presenter: its submit, its queue lock and the present");
 }
+
+#if HAVE_FIX286B
+// ---- Fix 286b ----
+
+void Busy(uint64_t ns) {
+  const uint64_t until = gs::ClockNs() + ns;
+  while (gs::ClockNs() < until) {
+  }
+}
+
+void CheckClock() {
+  const double f = gs::Calibrate();
+  Expect(f > 0.01 && f < 10.0, "(h) calibrated: " + std::to_string(f) + " ns per tick");
+  Expect(gs::g_ns_per_tick.load() == f, "(h) Now() reads rdtsc from here on");
+  const uint64_t c0 = gs::ClockNs(), n0 = gs::Now();
+  Busy(20000000);
+  const uint64_t c1 = gs::ClockNs(), n1 = gs::Now();
+  const double ratio = double(n1 - n0) / double(c1 - c0);
+  Expect(ratio > 0.95 && ratio < 1.05, "(h) rdtsc's ns agree with steady_clock's: " + std::to_string(ratio));
+  Expect(gs::CalibrationLine(0.25) ==
+             "GPU-thread split (fix 286b): its times from rdtsc at 4.0000 GHz (calibrated over 2 ms "
+             "against steady_clock)",
+         "(h) the calibration line");
+}
+
+void CheckSites() {
+  gs::g_on.store(false);
+  {
+    gs::SiteScope off(gs::kSitePaint);
+    Expect(gs::t_site == gs::kSiteOther, "(i) off: the place is not set");
+  }
+  gs::g_on.store(true);
+  {
+    gs::SiteScope outer(gs::kSiteSwap);
+    Expect(gs::t_site == gs::kSiteSwap, "(i) on: the place set");
+    {
+      gs::SiteScope inner(gs::kSiteRefresher);
+      Expect(gs::t_site == gs::kSiteRefresher, "(i) an inner place");
+    }
+    Expect(gs::t_site == gs::kSiteSwap, "(i) the outer place restored");
+  }
+  Expect(gs::t_site == gs::kSiteOther, "(i) none after the scopes");
+  Expect(std::string(gs::SiteName(gs::kSiteUiFence)) == "UI fence" &&
+             std::string(gs::SiteName(gs::kHolderFree)) == "free" &&
+             std::string(gs::SiteName(gs::kSiteSync)) == "synchronous",
+         "(i) the places' names");
+}
+
+// As VulkanDevice::Queue::Acquisition does it.
+struct FakeAcquisition {
+  explicit FakeAcquisition(std::recursive_mutex& m) : lock_(m, std::defer_lock) {
+    if (gs::On()) {
+      mark_.Begin();
+      lock_.lock();
+      mark_.Locked();
+      return;
+    }
+    lock_.lock();
+  }
+  std::unique_lock<std::recursive_mutex> lock_;
+  gs::LockMark mark_;
+};
+
+void CheckLock() {
+  gs::g_on.store(true);
+  gs::TakeB();
+  std::recursive_mutex queue;
+  std::atomic<int> stage{0};
+  std::thread painter([&] {
+    gs::SiteScope site(gs::kSitePaint);
+    FakeAcquisition hold(queue);
+    stage.store(1);
+    Busy(30000000);  // holds it 30 ms
+  });
+  while (stage.load() != 1) {
+  }
+  Busy(2000000);
+  {
+    gs::SiteScope site(gs::kSiteWorker);
+    FakeAcquisition wait(queue);  // waits ~28 ms for the painter
+    {
+      FakeAcquisition again(queue);  // recursive: the holder is this thread's own place
+    }
+    Busy(1000000);
+  }
+  painter.join();
+  Expect(gs::g_holder.load() == gs::kHolderFree, "(j) nobody holds it afterwards");
+  const gs::SnapshotB d = gs::TakeB();
+  const double waited = double(d.wait_by_holder_ns[gs::kSiteWorker][gs::kSitePaint]) / 1e6;
+  Expect(waited > 20 && waited < 40, "(j) the worker waited for the paint: " + std::to_string(waited) + " ms");
+  Expect(d.wait_by_holder_ns[gs::kSitePaint][gs::kHolderFree] == d.wait_ns[gs::kSitePaint],
+         "(j) the paint found it free");
+  Expect(d.acquisitions[gs::kSiteWorker] == 2 && d.acquisitions[gs::kSitePaint] == 1,
+         "(j) acquisitions by place (the recursive one too)");
+  Expect(d.wait_by_holder_ns[gs::kSiteWorker][gs::kSiteWorker] < 1000000,
+         "(j) the recursive acquisition: its own place held it, no wait");
+  const double held_paint = double(d.hold_ns[gs::kSitePaint]) / 1e6;
+  const double held_worker = double(d.hold_max_ns[gs::kSiteWorker]) / 1e6;
+  Expect(held_paint > 25 && held_paint < 45, "(j) the paint held it 30 ms: " + std::to_string(held_paint));
+  Expect(held_worker > 0.5 && held_worker < 10, "(j) the worker held it ~1 ms: " + std::to_string(held_worker));
+  // Off: nothing noted.
+  gs::g_on.store(false);
+  {
+    FakeAcquisition quiet(queue);
+  }
+  const gs::SnapshotB none = gs::TakeB();
+  uint64_t total = 0;
+  for (uint32_t i = 0; i < gs::kSites; ++i) total += none.acquisitions[i] + none.hold_ns[i];
+  Expect(total == 0, "(j) off: nothing noted");
+  // A moved mark notes once.
+  gs::g_on.store(true);
+  {
+    gs::LockMark a;
+    a.Begin();
+    a.Locked();
+    gs::LockMark b(std::move(a));
+  }
+  const gs::SnapshotB moved = gs::TakeB();
+  uint64_t holds = 0;
+  for (uint32_t i = 0; i < gs::kSites; ++i) holds += moved.acquisitions[i];
+  Expect(holds == 1 && gs::g_holder.load() == gs::kHolderFree, "(j) a moved mark: one acquisition, released once");
+  gs::g_on.store(false);
+}
+
+void CheckSubmitSplit() {
+  gs::g_on.store(true);
+  gs::TakeB();
+  {
+    gs::SiteScope site(gs::kSiteUiFence);
+    gs::NoteSubmitSplit(1000, 2000000, 300000);
+    gs::NoteSubmitSplit(1000, 0, 500000);
+  }
+  gs::NoteSubmitSplit(5, 6, 7);  // no place: other
+  // The worker's previous job.
+  Expect(gs::ClassifyAtSubmit(0, 0, false, 0) == gs::kAtSubmitFirst, "(k) no previous job");
+  Expect(gs::ClassifyAtSubmit(10, 5, true, 5) == gs::kAtSubmitDone, "(k) its fence signalled: done");
+  Expect(gs::ClassifyAtSubmit(10, 5, false, 5) == gs::kAtSubmitRunning, "(k) not signalled: running");
+  Expect(gs::ClassifyAtSubmit(10, 10, false, 10) == gs::kAtSubmitDone,
+         "(k) given back before the read (maybe reset since): done");
+  Expect(gs::ClassifyAtSubmit(10, 9, false, 11) == gs::kAtSubmitDone,
+         "(k) given back during the read: done");
+  int tracked = 0;
+  gs::g_tracked_timeline.store(&tracked);
+  gs::g_freed_upto.store(0);
+  int other = 0;
+  gs::NoteFreed(&other, 50);
+  Expect(gs::g_freed_upto.load() == 0, "(k) another timeline's fences do not count");
+  gs::NoteFreed(&tracked, 12);
+  gs::NoteFreed(&tracked, 9);
+  Expect(gs::g_freed_upto.load() == 12, "(k) only forward");
+  gs::NoteWorkerAtSubmit(gs::kAtSubmitDone, 40000);
+  gs::NoteWorkerAtSubmit(gs::kAtSubmitRunning, 3000000);
+  gs::NoteWorkerAtSubmit(gs::kAtSubmitRunning, 4000000);
+  const gs::SnapshotB d = gs::TakeB();
+  Expect(d.afs[gs::kSiteUiFence] == 2 && d.afs_lock_ns[gs::kSiteUiFence] == 2000000 &&
+             d.afs_submit_max_ns[gs::kSiteUiFence] == 500000 && d.afs[gs::kSiteOther] == 1,
+         "(k) the split by place");
+  Expect(d.at_submit[gs::kAtSubmitRunning] == 2 && d.at_submit_ns[gs::kAtSubmitRunning] == 7000000 &&
+             d.at_submit_max_ns[gs::kAtSubmitRunning] == 4000000 && d.at_submit[gs::kAtSubmitDone] == 1,
+         "(k) the worker's submits by its previous job");
+  gs::g_tracked_timeline.store(nullptr);
+  gs::g_on.store(false);
+}
+
+void CheckLinesB() {
+  gs::SnapshotB d{};
+  d.acquisitions[gs::kSiteWorker] = 300;
+  d.hold_ns[gs::kSiteWorker] = 30000000;      // 1 ms/s over 30 s
+  d.hold_max_ns[gs::kSiteWorker] = 2500000;
+  d.wait_ns[gs::kSiteWorker] = 6000000000;    // 200 ms/s
+  d.wait_max_ns[gs::kSiteWorker] = 23000000;
+  d.wait_by_holder_ns[gs::kSiteWorker][gs::kSitePaint] = 4500000000;  // 150 ms/s
+  d.wait_by_holder_ns[gs::kSiteWorker][gs::kSiteUiFence] = 1500000000;  // 50 ms/s
+  d.acquisitions[gs::kSitePaint] = 600;
+  d.hold_ns[gs::kSitePaint] = 3000000000;     // 100 ms/s
+  d.hold_max_ns[gs::kSitePaint] = 20000000;
+  d.afs[gs::kSitePaint] = 600;
+  d.afs_fence_ns[gs::kSitePaint] = 3000000;
+  d.afs_lock_ns[gs::kSitePaint] = 60000000;
+  d.afs_submit_ns[gs::kSitePaint] = 3000000000;
+  d.afs_submit_max_ns[gs::kSitePaint] = 20000000;
+  d.at_submit[gs::kAtSubmitDone] = 5430;
+  d.at_submit_ns[gs::kAtSubmitDone] = 211770000;
+  d.at_submit_max_ns[gs::kAtSubmitDone] = 200000;
+  d.at_submit[gs::kAtSubmitRunning] = 3090;
+  d.at_submit_ns[gs::kAtSubmitRunning] = 9888000000;
+  d.at_submit_max_ns[gs::kAtSubmitRunning] = 9000000;
+  const auto lines = gs::SummaryLinesB(d, 30.0);
+  for (const std::string& line : lines) std::printf("%s\n", line.c_str());
+  Expect(lines[0] ==
+             "GPU-thread split (fix 286b), queue lock by place, ms/s: worker 10.0/s: held 1.00 "
+             "(max 2.50), waited 200.00 (max 23.00); paint 20.0/s: held 100.00 (max 20.00), waited "
+             "0.00 (max 0.00)",
+         "(l) the lock by place");
+  Expect(lines[1] ==
+             "GPU-thread split (fix 286b), who held the queue lock while a place waited, ms/s: "
+             "worker waited for paint 150.00, UI fence 50.00",
+         "(l) who held it");
+  Expect(lines[2] ==
+             "GPU-thread split (fix 286b), AcquireFenceAndSubmit by place (fence / lock wait / "
+             "vkQueueSubmit ms/s, vkQueueSubmit max ms): paint 20.0/s 0.10/2.00/100.00 (max "
+             "20.00); the worker's vkQueueSubmit with its previous job completed 181.0/s, 0.039 ms "
+             "each (max 0.20), still running 103.0/s, 3.200 ms each (max 9.00), no previous job "
+             "0.0/s",
+         "(l) the split and the worker's submits");
+  const auto empty = gs::SummaryLinesB(gs::SnapshotB{}, 30.0);
+  Expect(empty[0].find(" none") != std::string::npos && empty[1].find(" none") != std::string::npos,
+         "(l) an empty window");
+}
+
+void CheckTreeB() {
+  const std::string dev = ReadText(".deps/xenia-canary/src/xenia/ui/vulkan/vulkan_device.h");
+  const std::string tl = ReadText(".deps/xenia-canary/src/xenia/ui/vulkan/vulkan_gpu_completion_timeline.cc");
+  const std::string vk = ReadText(".deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc");
+  const std::string pr = ReadText(".deps/xenia-canary/src/xenia/ui/vulkan/vulkan_presenter.cc");
+  InOrder(Body(dev, "class Acquisition {"),
+          {": lock_(queue.mutex, std::defer_lock), queue_(queue.queue) {",
+           "#if defined(XBOX360PS5_FIX286_GPU_SPLIT)", "if (xbox360ps5::gpu_split::On()) {",
+           "mark_.Begin();", "lock_.lock();", "mark_.Locked();", "return;", "lock_.lock();",
+           "std::unique_lock<std::recursive_mutex> lock_;", "VkQueue queue_;",
+           "xbox360ps5::gpu_split::LockMark mark_;"},
+          "(m) Acquisition: the wait and the hold around lock(), the mark after the lock");
+  InOrder(Body(tl, "VkResult VulkanGPUCompletionTimeline::AcquireFenceAndSubmit("),
+          {"const bool gs_on = xbox360ps5::gpu_split::On();", "AcquireFenceForSubmission(",
+           "if (gs_on) gs_t1 = xbox360ps5::gpu_split::Now();", "AcquireQueue(queue_family_index",
+           "if (gs_on) gs_t2 = xbox360ps5::gpu_split::Now();", "SubmitAndUpdateLost(",
+           "if (gs_on) {", "NoteSubmitSplit(gs_t1 - gs_t0, gs_t2 - gs_t1,"},
+          "(m) AcquireFenceAndSubmit: the fence, the lock wait, the submit");
+  InOrder(Body(tl, "void VulkanGPUCompletionTimeline::UpdateCompletedSubmission() {"),
+          {"SetCompletedSubmission(pending_submission_fences_.front().first);",
+           "if (xbox360ps5::gpu_split::On()) {", "NoteFreed(this, pending_submission_fences_.front().first);",
+           "free_fences_.push_back(pending_submission_fences_.front().second);"},
+          "(m) a fence given back after it signalled (polled)");
+  InOrder(Body(tl, "void VulkanGPUCompletionTimeline::AwaitSubmissionImpl("),
+          {"if (xbox360ps5::gpu_split::On()) {", "NoteFreed(this, std::prev(submission_end_iterator)->first);",
+           "free_fences_.push_back(free_fence_iterator->second);"},
+          "(m) fences given back after a wait");
+  InOrder(Body(vk, "bool VulkanCommandProcessor::HandOffSubmission() {"),
+          {"gs::NoteHandOff(", "gs::g_tracked_timeline.store(&completion_timeline_,"},
+          "(m) the hand-off names the timeline the worker submits for");
+  InOrder(Body(vk, "void VulkanCommandProcessor::RunAsyncSubmitJob("),
+          {"gpu_split::SiteScope gs_site(xbox360ps5::gpu_split::kSiteWorker);", "AcquireQueue(",
+           "if (gs_on && gs_previous_fence != VK_NULL_HANDLE) {",
+           "gs::g_freed_upto.load(std::memory_order_acquire);",
+           "dfn.vkGetFenceStatus(device, gs_previous_fence) == VK_SUCCESS;",
+           "gs::g_freed_upto.load(std::memory_order_acquire);", "gs::ClassifyAtSubmit(",
+           "dfn.vkQueueSubmit(", "NoteWorkerAtSubmit(gs_at_submit, gs_submit_ns);",
+           "gs_previous_submission = job.submission;",
+           "gs_previous_fence = ok ? job.fence : VK_NULL_HANDLE;"},
+          "(m) the worker: its previous job's fence read after the lock, before the submit");
+  InOrder(Body(vk, "bool VulkanCommandProcessor::EndSubmission(bool is_swap) {"),
+          {"gs_submit_start = gs_on ?", "gpu_split::SiteScope gs_site(",
+           "is_swap ? xbox360ps5::gpu_split::kSiteSwap : xbox360ps5::gpu_split::kSiteSync);",
+           "completion_timeline_.AcquireFenceAndSubmit("},
+          "(m) the kept submits' place");
+  InOrder(Body(vk, "void GpuSplitRefresh() {"),
+          {"if (next.on && !settings.on) {", "gs::g_ns_per_tick.load(std::memory_order_relaxed) <= 0",
+           "gs::CalibrationLine(gs::Calibrate())", "gs::Take();", "gs::TakeB();",
+           "gs::g_on.store(settings.on", "gs::SummaryLines(gs::Take(), window)",
+           "gs::SummaryLinesB(gs::TakeB(), window)"},
+          "(m) the refresh: calibrated before the switch is stored; the lines");
+  InOrder(pr,
+          {"gpu_split::SiteScope gs_site(xbox360ps5::gpu_split::kSiteRefresher);",
+           "guest_output_image_refresher_completion_timeline_.AcquireFenceAndSubmit(",
+           "gpu_split::SiteScope gs_site(xbox360ps5::gpu_split::kSitePaint);",
+           "paint_context_.completion_timeline.AcquireFenceAndSubmit(",
+           "gpu_split::SiteScope gs_site(xbox360ps5::gpu_split::kSiteUiFence);",
+           "ui_completion_timeline_.AcquireFenceAndSubmit(",
+           "gpu_split::SiteScope gs_site(xbox360ps5::gpu_split::kSitePresent);",
+           "AcquireQueue(paint_context_.present_queue_family, 0);", "dfn.vkQueuePresentKHR"},
+          "(m) the presenter's places");
+}
+#endif
 #endif
 
 }  // namespace
@@ -339,11 +635,24 @@ int main() {
   CheckThreads();
   CheckSelfTest();
   CheckTree();
+#if HAVE_FIX286B
+  CheckClock();
+  CheckSites();
+  CheckLock();
+  CheckSubmitSplit();
+  CheckLinesB();
+  CheckTreeB();
+#else
+  if (ReadText("SOURCES.json").find("286b-gpu-split-locks") != std::string::npos) {
+    std::printf("FAIL: SOURCES.json lists fix 286b but its probe is missing\n");
+    return 1;
+  }
+#endif
   if (failures) {
     std::printf("check-gpu-split: %d failures\n", failures);
     return 1;
   }
-  std::printf("ok: gpu-thread split probe (fix 286)\n");
+  std::printf("ok: gpu-thread split probe (fix 286%s)\n", HAVE_FIX286B ? ", 286b" : "");
   return 0;
 #else
   const std::string sources = ReadText("SOURCES.json");

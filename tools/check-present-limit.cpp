@@ -675,8 +675,24 @@ void CheckTree() {
 
 }  // namespace
 
+// Fix 287: the getters present on demand reads (xbox360ps5/present_gate.hpp): the display
+// mode, how many new pictures arrived and when the newest did.
+void CheckGateGetters() {
+#if __has_include("xbox360ps5/present_gate.hpp")
+  pl::Gate gate;
+  Expect(gate.refreshes() == 0 && gate.last_arrival() == 0 && gate.output_hz() == 0,
+         "fix 287: the getters start at 0");
+  gate.SetOutputHz(119.88);
+  gate.NoteRefresh(1000);
+  gate.NoteRefresh(5000);
+  Expect(gate.refreshes() == 2 && gate.last_arrival() == 5000 && gate.output_hz() == 119.88,
+         "fix 287: the pictures counted, the newest's time, the display mode");
+#endif
+}
+
 int main() {
   CheckPlans();
+  CheckGateGetters();
   CheckGtaCap40();
   CheckSlowerThanCap();
   CheckDragonAge();

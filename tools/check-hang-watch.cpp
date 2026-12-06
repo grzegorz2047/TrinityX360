@@ -414,7 +414,12 @@ void CheckTree() {
   Expect(main_text.find("ui_loop.Mark(xbox360ps5::hang_watch::kUiPaint);\r\n          context.Tick(); window.Paint();") !=
                  std::string::npos ||
              main_text.find("ui_loop.Mark(xbox360ps5::hang_watch::kUiPaint);\n          context.Tick(); window.Paint();") !=
-                 std::string::npos,
+                 std::string::npos ||
+             // Fix 287: the paint behind present on demand's switch (off: as before; on: the gate).
+             main_text.find("ui_loop.Mark(xbox360ps5::hang_watch::kUiPaint);\r\n          if (pg::Gate& gate = "
+                            "pg::Instance(); !gate.on()) {") != std::string::npos ||
+             main_text.find("ui_loop.Mark(xbox360ps5::hang_watch::kUiPaint);\n          if (pg::Gate& gate = "
+                            "pg::Instance(); !gate.on()) {") != std::string::npos,
          "the UI loop marks its Paint");
   Expect(main_text.find("ui_loop.Mark(xbox360ps5::hang_watch::kUiMeasure);") != std::string::npos, "a measurement is marked");
   // Candidate 4.

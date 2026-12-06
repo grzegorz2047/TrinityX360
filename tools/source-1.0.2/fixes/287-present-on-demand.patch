@@ -1,0 +1,637 @@
+diff --git a/include/xbox360ps5/present_gate.hpp b/include/xbox360ps5/present_gate.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/present_gate.hpp
+@@ -0,0 +1,397 @@
++// SPDX-License-Identifier: MIT
++// Fix 287: present on demand. While a game runs, the UI thread painted, submitted and presented
++// on every display refresh, also when the game had made no new picture since the last paint (the
++// emulator's overlays are always registered, so every pass had UI to draw). At Halo: Reach's
++// heavy spot (1.0.10-work-fix286) the game made 20 pictures a second and the UI thread 60
++// presents: 40 repeats a second, each a 4K paint submit, an empty UI-fence submit and a present
++// on the one Vulkan queue, whose lock the submit worker also needs (fix 286: the worker waited
++// 190-245 ms/s for that lock, the GPU thread 24 ms a frame for room in the worker's queue).
++//
++// With the switch on, the game loop's paint is skipped when all of these hold (Decide):
++//   - the game made no new picture since the last paint (fix 146's refresh count);
++//   - but it did make one within the last `active` ms (default 100): a game that stopped making
++//     pictures (loading, pause, a stall) gets a paint on every refresh again;
++//   - the UI is quiet: no guide, library, keyboard, panel, dialog, notification or stall notice,
++//     more than 15 s after the game loop started and more than 2 s after any of them;
++//   - frame generation is off, and the presentation limit (fix 146) is Automatic or No limit;
++//   - the surface is connected and paintable, and the paint is not forced.
++// Everything else paints exactly as before. A skipped pass keeps the loop's pace with a timed wait
++// (one refresh from the pass's start, NextWakeNs) that a new picture ends at once.
++//
++// present-on-demand.txt in the title folder, read at most once a second (by the GPU thread, with
++// the picture that arrives; no file I/O on the UI thread):
++//   on (or 1)       on
++//   off (or 0)      off (the default, also without a file, in this test image)
++//   active <ms>     a new picture within this many ms keeps the gate on (34-500, default 100)
++//   # ...           a comment to the end of its line
++// Words it does not know are named in its line.
++//
++// Pure: no Xenia headers. The presenter (PaintFromUIThread) asks ShouldSkip for the game loop's
++// paint only (Arm); the loop waits (TickUntil, NextWakeNs) and writes the 30 s line (Report).
++#pragma once
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++#include <vector>
++
++namespace xbox360ps5::present_gate {
++
++#define XBOX360PS5_FIX287_PRESENT_GATE 1
++
++inline constexpr int kActiveDefaultMs = 100;
++inline constexpr int kActiveMinMs = 34;
++inline constexpr int kActiveMaxMs = 500;
++// Fix 146's choices the gate works under (present_limit::kAutomatic, kNoLimit).
++inline constexpr int kLimitAutomatic = 0;
++inline constexpr int kLimitNone = 1;
++inline constexpr int64_t kQuietAfterStartNs = 15000000000;  // the game loop's first 15 s
++inline constexpr int64_t kQuietAfterUiNs = 2000000000;      // 2 s after any UI
++inline constexpr int64_t kReportNs = 30000000000;           // the line, every 30 s
++inline constexpr double kFallbackHz = 59.94;
++
++inline int64_t NowNs() {
++  return std::chrono::duration_cast<std::chrono::nanoseconds>(
++             std::chrono::steady_clock::now().time_since_epoch())
++      .count();
++}
++
++struct Settings {
++  bool on = false;
++  int active_ms = kActiveDefaultMs;
++  std::string not_understood;  // the words it did not know, blank-separated
++  bool operator==(const Settings& o) const {
++    return on == o.on && active_ms == o.active_ms && not_understood == o.not_understood;
++  }
++  bool operator!=(const Settings& o) const { return !(*this == o); }
++};
++
++// Words separated by blanks (CRLF too); "#" starts a comment to the end of its line; the last of
++// on/1/off/0 wins; "active" takes the next word as milliseconds, clamped to 34-500.
++inline Settings Parse(const char* text, size_t size) {
++  Settings s;
++  std::vector<std::string> words;
++  std::string word;
++  bool comment = false;
++  for (size_t i = 0; i <= size; ++i) {
++    const char c = i < size ? text[i] : '\n';
++    if (c == '\n') comment = false;
++    if (c == '#') comment = true;
++    if (comment || c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\0') {
++      if (!word.empty()) words.push_back(word);
++      word.clear();
++    } else {
++      word += c;
++    }
++  }
++  auto unknown = [&s](const std::string& w) {
++    if (!s.not_understood.empty()) s.not_understood += ' ';
++    s.not_understood += w;
++  };
++  for (size_t n = 0; n < words.size(); ++n) {
++    const std::string& w = words[n];
++    if (w == "on" || w == "1") {
++      s.on = true;
++    } else if (w == "off" || w == "0") {
++      s.on = false;
++    } else if (w == "active") {
++      const std::string* value = n + 1 < words.size() ? &words[n + 1] : nullptr;
++      char* end = nullptr;
++      const long ms = value ? std::strtol(value->c_str(), &end, 10) : 0;
++      if (value && !value->empty() && end && *end == '\0') {
++        s.active_ms = int(std::clamp<long>(ms, kActiveMinMs, kActiveMaxMs));
++        ++n;
++      } else {
++        unknown(w);  // "active" without a number
++      }
++    } else {
++      unknown(w);
++    }
++  }
++  return s;
++}
++
++inline Settings LoadSwitch(const char* path, bool* found) {
++  Settings s;
++  if (found) *found = false;
++  if (FILE* file = std::fopen(path, "rb")) {
++    char text[512] = {};
++    const size_t got = std::fread(text, 1, sizeof(text) - 1, file);
++    std::fclose(file);
++    s = Parse(text, got);
++    if (found) *found = true;
++  }
++  return s;
++}
++
++inline std::string SwitchLine(const Settings& s, bool found) {
++  char text[512];
++  if (s.on)
++    std::snprintf(text, sizeof(text),
++                  "Present on demand (fix 287): on, from present-on-demand.txt (repeats not "
++                  "presented while the game makes pictures: a new one within %d ms; UI quiet, "
++                  "frame generation off, limit Automatic or No limit)",
++                  s.active_ms);
++  else
++    std::snprintf(text, sizeof(text), "Present on demand (fix 287): off, %s",
++                  found ? "from present-on-demand.txt" : "no present-on-demand.txt (the default)");
++  std::string line = text;
++  if (!s.not_understood.empty()) line += "; words not understood: " + s.not_understood;
++  return line;
++}
++
++// Why a pass painted (or that it did not).
++enum Reason : int {
++  kSkipRepeat = 0,    // no new picture, the game active, the UI quiet: not painted
++  kPaintNewPicture,   // a new picture since the last paint
++  kPaintUiBusy,       // the UI is not quiet
++  kPaintLimitFramegen,// a presentation limit of 30/40/60, or frame generation
++  kPaintGameIdle,     // no new picture for more than `active` ms
++  kPaintReconnect,    // the surface is not paintable (or outdated), or the paint is forced
++  kPaintOff,          // the switch is off, or not the game loop's paint
++  kReasons
++};
++
++struct Input {
++  bool on = false;          // the switch
++  bool armed = false;       // the game loop's paint
++  bool ui_quiet = false;
++  bool framegen = false;
++  int limit_choice = kLimitAutomatic;
++  bool reconnect = false;   // not paintable, outdated, or not the UI thread's to paint
++  bool force = false;
++  bool new_picture = false; // the refresh count moved since the last paint
++  int64_t now_ns = 0;
++  int64_t last_picture_ns = 0;  // the newest picture's arrival (0: none yet)
++  int64_t active_ns = int64_t(kActiveDefaultMs) * 1000000;
++};
++
++inline Reason Decide(const Input& in) {
++  if (!in.on || !in.armed) return kPaintOff;
++  if (in.reconnect || in.force) return kPaintReconnect;
++  if (in.new_picture) return kPaintNewPicture;
++  if (!in.ui_quiet) return kPaintUiBusy;
++  if (in.framegen || (in.limit_choice != kLimitAutomatic && in.limit_choice != kLimitNone))
++    return kPaintLimitFramegen;
++  if (in.last_picture_ns <= 0 || in.now_ns - in.last_picture_ns > in.active_ns)
++    return kPaintGameIdle;
++  return kSkipRepeat;
++}
++
++// One display refresh (the presenter's display mode; 59.94 Hz when it is not known).
++inline int64_t PeriodNs(double hz) {
++  const double rate = hz >= 30.0 && hz <= 240.0 ? hz : kFallbackHz;
++  return int64_t(1e9 / rate + 0.5);
++}
++
++// The timed wait's end after a skipped paint: one refresh after the pass started, never in the
++// past and never more than one refresh away.
++inline int64_t NextWakeNs(int64_t pass_start_ns, int64_t now_ns, int64_t period_ns) {
++  const int64_t deadline = pass_start_ns + period_ns;
++  return std::clamp(deadline, now_ns, now_ns + period_ns);
++}
++
++// The timed wait after a skipped paint (NativeContext::TickUntil): the pending UI functions run,
++// then a wait of at most 2 ms that a paint request ends (wait_until returns whether the picture
++// came), until the deadline or a new picture. Whether a picture ended it.
++inline constexpr int64_t kSliceNs = 2000000;
++template <typename Pending, typename Picture, typename Clock, typename WaitUntil>
++inline bool WaitForPicture(int64_t deadline_ns, Pending&& pending, Picture&& picture, Clock&& now,
++                           WaitUntil&& wait_until) {
++  for (;;) {
++    pending();
++    if (picture()) return true;
++    const int64_t t = now();
++    if (t >= deadline_ns) return false;
++    if (wait_until(std::min(deadline_ns, t + kSliceNs))) return true;
++  }
++}
++
++// Whether the UI is quiet now (the game loop's own state; the 15 s and 2 s rules).
++inline bool UiQuiet(bool ui_busy_now, int64_t now_ns, int64_t loop_start_ns, int64_t last_busy_ns) {
++  if (ui_busy_now) return false;
++  if (now_ns - loop_start_ns <= kQuietAfterStartNs) return false;
++  return last_busy_ns <= 0 || now_ns - last_busy_ns > kQuietAfterUiNs;
++}
++
++// The gate's state and counters. UI thread only, but for the switch (set by the GPU thread).
++class Gate {
++ public:
++  static constexpr size_t kMaxWakeSamples = 8192;
++
++  // The switch (any thread).
++  void SetSettings(const Settings& s) {
++    active_ns_.store(int64_t(s.active_ms) * 1000000, std::memory_order_relaxed);
++    on_.store(s.on, std::memory_order_relaxed);
++  }
++  bool on() const { return on_.load(std::memory_order_relaxed); }
++  int64_t active_ns() const { return active_ns_.load(std::memory_order_relaxed); }
++
++  // The game loop, around its one paint call.
++  void Arm(bool ui_quiet) {
++    armed_ = true;
++    ui_quiet_ = ui_quiet;
++    skipped_ = false;
++  }
++  bool armed() const { return armed_; }
++  // Ends the armed paint: whether it was skipped.
++  bool Disarm() {
++    armed_ = false;
++    const bool skipped = skipped_;
++    skipped_ = false;
++    return skipped;
++  }
++
++  // The presenter, at PaintFromUIThread: whether the armed paint is skipped. Counts the reason
++  // while the switch is on.
++  bool ShouldSkip(uint64_t refreshes, int64_t last_picture_ns, int limit_choice, bool framegen,
++                  bool reconnect, bool force, int64_t now_ns) {
++    Input in;
++    in.on = on();
++    in.armed = armed_;
++    in.ui_quiet = ui_quiet_;
++    in.framegen = framegen;
++    in.limit_choice = limit_choice;
++    in.reconnect = reconnect;
++    in.force = force;
++    in.new_picture = refreshes != painted_refreshes_.load(std::memory_order_relaxed);
++    in.now_ns = now_ns;
++    in.last_picture_ns = last_picture_ns;
++    in.active_ns = active_ns();
++    const Reason reason = Decide(in);
++    if (reason != kPaintOff) ++reasons_[reason];
++    skipped_ = reason == kSkipRepeat;
++    return skipped_;
++  }
++  // The presenter, at every real paint (on or off): the refresh count it shows.
++  void Painted(uint64_t refreshes, int64_t now_ns) {
++    painted_refreshes_.store(refreshes, std::memory_order_relaxed);
++    if (wake_at_ns_) {
++      if (wake_samples_.size() < kMaxWakeSamples && now_ns >= wake_at_ns_)
++        wake_samples_.push_back(now_ns - wake_at_ns_);
++      wake_at_ns_ = 0;
++    }
++  }
++  // The loop's wait: a new picture since the last paint.
++  bool NewPicture(uint64_t refreshes) const {
++    return refreshes != painted_refreshes_.load(std::memory_order_relaxed);
++  }
++  uint64_t painted_refreshes() const { return painted_refreshes_.load(std::memory_order_relaxed); }
++
++  // The game loop: one pass (its start), and after a skipped paint, the timed wait's end.
++  void NotePass(int64_t now_ns) {
++    if (!on()) {
++      window_start_ns_ = 0;
++      last_pass_ns_ = 0;
++      return;
++    }
++    if (!window_start_ns_) StartWindow(now_ns);
++    if (last_pass_ns_ && now_ns > last_pass_ns_)
++      longest_gap_ns_ = std::max(longest_gap_ns_, now_ns - last_pass_ns_);
++    last_pass_ns_ = now_ns;
++    ++passes_;
++  }
++  void NoteTimedWait(bool woken_by_picture, int64_t now_ns) {
++    ++timed_waits_;
++    if (woken_by_picture) {
++      ++woken_;
++      wake_at_ns_ = now_ns;
++    }
++  }
++
++  // The 30 s line while on (empty otherwise).
++  std::string Report(int64_t now_ns) {
++    if (!on() || !window_start_ns_ || now_ns - window_start_ns_ < kReportNs) return std::string();
++    const double s = double(now_ns - window_start_ns_) / 1e9;
++    const std::string line = Line(s);
++    StartWindow(now_ns);
++    return line;
++  }
++  std::string Line(double seconds) {
++    const double s = seconds > 0 ? seconds : 1.0;
++    uint64_t paints = 0;
++    for (int r = kPaintNewPicture; r <= kPaintReconnect; ++r) paints += reasons_[r];
++    double median_ms = 0;
++    if (!wake_samples_.empty()) {
++      std::vector<int64_t> sorted = wake_samples_;
++      std::nth_element(sorted.begin(), sorted.begin() + sorted.size() / 2, sorted.end());
++      median_ms = double(sorted[sorted.size() / 2]) / 1e6;
++    }
++    char text[640];
++    std::snprintf(text, sizeof(text),
++                  "Present on demand (fix 287): %.0f s: loop %.1f/s, paints %.1f/s (new picture "
++                  "%.1f, UI busy %.1f, limit/framegen %.1f, game idle %.1f, reconnect %.1f), "
++                  "repeats skipped %.1f/s, timed waits %.1f/s (longest loop gap %.1f ms), woken "
++                  "by a picture %.1f/s, wake to paint median %.2f ms",
++                  seconds, double(passes_) / s, double(paints) / s,
++                  double(reasons_[kPaintNewPicture]) / s, double(reasons_[kPaintUiBusy]) / s,
++                  double(reasons_[kPaintLimitFramegen]) / s, double(reasons_[kPaintGameIdle]) / s,
++                  double(reasons_[kPaintReconnect]) / s, double(reasons_[kSkipRepeat]) / s,
++                  double(timed_waits_) / s, double(longest_gap_ns_) / 1e6, double(woken_) / s,
++                  median_ms);
++    return text;
++  }
++
++  // For the host check.
++  uint64_t reason_count(Reason r) const { return reasons_[r]; }
++  uint64_t passes() const { return passes_; }
++  uint64_t timed_waits() const { return timed_waits_; }
++  uint64_t woken() const { return woken_; }
++
++ private:
++  void StartWindow(int64_t now_ns) {
++    window_start_ns_ = now_ns;
++    for (uint64_t& r : reasons_) r = 0;
++    passes_ = timed_waits_ = woken_ = 0;
++    longest_gap_ns_ = 0;
++    wake_samples_.clear();
++  }
++
++  std::atomic<bool> on_{false};
++  std::atomic<int64_t> active_ns_{int64_t(kActiveDefaultMs) * 1000000};
++  std::atomic<uint64_t> painted_refreshes_{0};
++  bool armed_ = false, ui_quiet_ = false, skipped_ = false;
++  int64_t window_start_ns_ = 0, last_pass_ns_ = 0, longest_gap_ns_ = 0, wake_at_ns_ = 0;
++  uint64_t reasons_[kReasons] = {};
++  uint64_t passes_ = 0, timed_waits_ = 0, woken_ = 0;
++  std::vector<int64_t> wake_samples_;
++};
++
++// The one the presenter and the game loop share.
++inline Gate& Instance() {
++  static Gate gate;
++  return gate;
++}
++
++// The switch's reload (the GPU thread, with each new picture): at most once a second. Returns the
++// line to log when the switch changed (and once when the file is found the first time), else "".
++class SwitchReload {
++ public:
++  std::string Refresh(const char* path, int64_t now_ns, Gate& gate) {
++    if (checked_ns_ && now_ns - checked_ns_ < 1000000000) return std::string();
++    checked_ns_ = now_ns;
++    bool found = false;
++    const Settings next = LoadSwitch(path, &found);
++    const bool changed = next != settings_ || (found != found_ && (found || settings_.on));
++    const bool first = !logged_ && found;
++    found_ = found;
++    if (!changed && !first) return std::string();
++    settings_ = next;
++    gate.SetSettings(next);
++    if (!logged_ && !found) return std::string();  // no file from the start: nothing to say
++    logged_ = true;
++    return SwitchLine(next, found);
++  }
++
++ private:
++  int64_t checked_ns_ = 0;
++  Settings settings_;
++  bool found_ = false, logged_ = false;
++};
++
++}  // namespace xbox360ps5::present_gate
+diff --git a/include/xbox360ps5/present_limit.hpp b/include/xbox360ps5/present_limit.hpp
+--- a/include/xbox360ps5/present_limit.hpp
++++ b/include/xbox360ps5/present_limit.hpp
+@@ -206,6 +206,11 @@ class Gate {
+   int choice() const { return choice_.load(std::memory_order_relaxed); }
+   // The display mode the presenter got (at the surface's creation).
+   void SetOutputHz(double hz) { output_hz_.store(hz, std::memory_order_relaxed); }
++  // Fix 287 (present_gate.hpp): the display mode's refresh, how many new pictures arrived and
++  // when the newest did, for the game loop's present on demand (any thread).
++  double output_hz() const { return output_hz_.load(std::memory_order_relaxed); }
++  uint64_t refreshes() const { return refreshes_.load(std::memory_order_relaxed); }
++  int64_t last_arrival() const { return last_arrival_.load(std::memory_order_relaxed); }
+ 
+   // The producer (Presenter::RefreshGuestOutput): a new picture of the game is ready.
+   void NoteRefresh(int64_t now) {
+diff --git a/.deps/xenia-canary/src/xenia/ui/imgui_drawer.h b/.deps/xenia-canary/src/xenia/ui/imgui_drawer.h
+--- a/.deps/xenia-canary/src/xenia/ui/imgui_drawer.h
++++ b/.deps/xenia-canary/src/xenia/ui/imgui_drawer.h
+@@ -96,6 +96,9 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
+   void SetGuideButtonAction(std::function<void(uint8_t)> func);
+ 
+   bool IsAnyDialogOpen() const { return !dialogs_.empty(); };
++  // Fix 287: the game loop's present on demand counts the dialogs and notifications up.
++  size_t dialog_count() const { return dialogs_.size(); }
++  size_t notification_count() const { return notifications_.size(); }
+ 
+  protected:
+   void OnKeyDown(KeyEvent& e) override;
+diff --git a/.deps/xenia-canary/src/xenia/ui/presenter.cc b/.deps/xenia-canary/src/xenia/ui/presenter.cc
+--- a/.deps/xenia-canary/src/xenia/ui/presenter.cc
++++ b/.deps/xenia-canary/src/xenia/ui/presenter.cc
+@@ -22,6 +22,12 @@
+ #include "xbox360ps5/present_limit.hpp"  // fix 146
+ #define XBOX360PS5_PRESENT_LIMIT 1
+ #endif
++#if __has_include("xbox360ps5/present_gate.hpp") && XBOX360PS5_PRESENT_LIMIT
++#include "xbox360ps5/app_identity.hpp"  // fix 287: the title's folder
++#include "xbox360ps5/present_gate.hpp"  // fix 287
++#define XBOX360PS5_PRESENT_GATE 1
++DECLARE_bool(ps5_frame_interpolation);
++#endif
+ #if __has_include("xbox360ps5/picture_features.hpp")
+ #include "xbox360ps5/picture_features.hpp"  // fix 213
+ #define XBOX360PS5_PICTURE_FEATURES 1
+@@ -258,10 +264,39 @@ void Presenter::PaintFromUIThread(bool force_paint) {
+   if (ui_thread_paint_requested_.exchange(false, std::memory_order_relaxed)) {
+     do_paint = true;
+   }
++#if XBOX360PS5_PRESENT_GATE
++  // Fix 287 (xbox360ps5/present_gate.hpp): the game loop's paint (armed by the loop for this call
++  // only) is skipped while the switch is on, the game made no new picture since the last paint
++  // but one within `active` ms, and the UI is quiet. The request flag above is cleared either
++  // way. A surface to recover, a forced paint, or painting the UI thread does not own (the guest
++  // output thread's mode) always paints.
++  {
++    namespace pg = xbox360ps5::present_gate;
++    pg::Gate& present_gate = pg::Instance();
++    if (present_gate.armed()) {
++      const auto& limit = xbox360ps5::present_limit::Instance();
++      const bool reconnect =
++          paint_mode_ != PaintMode::kUIThreadOnRequest ||
++          surface_paint_connection_state_ !=
++              SurfacePaintConnectionState::kConnectedPaintable;
++      if (present_gate.ShouldSkip(limit.refreshes(), limit.last_arrival(),
++                                  limit.choice(), cvars::ps5_frame_interpolation,
++                                  reconnect, force_paint, pg::NowNs())) {
++        do_paint = false;
++      }
++    }
++  }
++#endif
+   PaintResult paint_result = PaintResult::kNotPresented;
+   bool request_repaint_at_tick = false;
+   bool request_repaint_immediately = false;
+   if (do_paint) {
++#if XBOX360PS5_PRESENT_GATE
++    // Fix 287: the pictures this paint shows (also with the gate off, so it starts right).
++    xbox360ps5::present_gate::Instance().Painted(
++        xbox360ps5::present_limit::Instance().refreshes(),
++        xbox360ps5::present_gate::NowNs());
++#endif
+     // Take ownership of painting if it's currently owned by the guest output
+     // thread (downgrade from kGuestOutputThreadImmediately to
+     // kUIThreadOnRequest - not to kNone so if during this paint a new guest
+@@ -414,6 +449,19 @@ bool Presenter::RefreshGuestOutput(
+   // game's rate for the limit's summary). The producer never asks the limit: it never waits.
+   xbox360ps5::present_limit::Instance().NoteRefresh(
+       xbox360ps5::present_limit::NowNs());
++#endif
++#if XBOX360PS5_PRESENT_GATE
++  {
++    // Fix 287: present-on-demand.txt, at most once a second, here with the new picture (no file
++    // I/O on the UI thread); its line when the switch changes.
++    static xbox360ps5::present_gate::SwitchReload present_gate_switch;
++    const std::string present_gate_line = present_gate_switch.Refresh(
++        XBOX360PS5_DATA_ROOT "/present-on-demand.txt",
++        xbox360ps5::present_gate::NowNs(), xbox360ps5::present_gate::Instance());
++    if (!present_gate_line.empty()) {
++      XELOGW("{}", present_gate_line);
++    }
++  }
+ #endif
+   // Now, it's known that `ready == writable` on the host presentation side.
+   // Take the next `writable` with this assumption about its current value in
+diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
+--- a/src/canary_game_main.cpp
++++ b/src/canary_game_main.cpp
+@@ -178,6 +178,8 @@ int PictureState();  // 1: a picture with content was shown; -1: only black for
+ #include "xbox360ps5/qr_code.hpp"         // fix 63: the camera QR code in the motion panel
+ #include "xbox360ps5/phone_qr_panel.hpp"  // fix 63
+ #include "xbox360ps5/harmonix_keys.hpp"  // fix 147c
++#include "xbox360ps5/present_gate.hpp"  // fix 287
++#include "xbox360ps5/present_limit.hpp"  // fix 287: the new pictures' count
+ #include "xbox360ps5/motion_emergency.hpp"  // fix 107
+ #include "xbox360ps5/kinect_hand_view.hpp"  // fix 63: the title's hand reach in the panel
+ #include "xbox360ps5/play_space_map.hpp"  // fix 194: the play space as the game sees it
+@@ -2515,11 +2517,35 @@ void SaveProfile(uint64_t xuid) {
+ }
+ class NativeContext final : public xe::ui::WindowedAppContext {
+  public:
+-  void Tick() {
++  void Tick(bool wait = true) {
+     ExecutePendingFunctionsFromUIThread();
++    if (!wait) return;  // fix 287: a new picture waits for its paint
+     std::unique_lock lock(mutex_);
+     wake_.wait_for(lock, std::chrono::milliseconds(2));
+   }
++  // Fix 287 (present_gate.hpp): after a skipped paint, the game loop's pace. The pending
++  // functions run as in Tick, between waits of at most 2 ms, until `deadline_ns` or until
++  // `picture` says a new picture came (Wake ends a wait at once). Whether a picture ended it.
++  template <typename Picture>
++  bool TickUntil(int64_t deadline_ns, Picture picture) {
++    return xbox360ps5::present_gate::WaitForPicture(
++        deadline_ns, [this] { ExecutePendingFunctionsFromUIThread(); }, picture,
++        [] { return xbox360ps5::present_gate::NowNs(); },
++        [this, &picture](int64_t until_ns) {
++          std::unique_lock lock(mutex_);
++          return wake_.wait_until(lock,
++                                  std::chrono::steady_clock::time_point(
++                                      std::chrono::duration_cast<std::chrono::steady_clock::duration>(
++                                          std::chrono::nanoseconds(until_ns))),
++                                  picture);
++        });
++  }
++  // Fix 287: a paint request (any thread) ends TickUntil's wait. The lock orders the notify
++  // after the wait's own check of the picture count, so none is lost.
++  void Wake() {
++    { std::lock_guard lock(mutex_); }
++    wake_.notify_all();
++  }
+  protected:
+   void NotifyUILoopOfPendingFunctions() override { wake_.notify_all(); }
+   void PlatformQuitFromUIThread() override { wake_.notify_all(); }
+@@ -2529,7 +2555,8 @@ class NativeContext final : public xe::ui::WindowedAppContext {
+ };
+ class NativeWindow final : public xe::ui::Window {
+  public:
+-  explicit NativeWindow(NativeContext& context) : Window(context, XBOX360PS5_PRODUCT_NAME, 1920, 1080) {}
++  explicit NativeWindow(NativeContext& context)
++      : Window(context, XBOX360PS5_PRODUCT_NAME, 1920, 1080), context_(context) {}
+   ~NativeWindow() override { EnterDestructor(); }
+   void Paint() { OnPaint(); }
+   std::vector<uint8_t> TakeIcon() { return std::move(icon_); }
+@@ -2567,12 +2594,17 @@ class NativeWindow final : public xe::ui::Window {
+     if (!(allowed & xe::ui::Surface::kTypeFlag_KhrDisplay)) return nullptr;
+     return std::make_unique<xbox360ps5::DisplaySurface>(1920, 1080);
+   }
+-  void RequestPaintImpl() override {}  // The native event loop calls Paint.
++  // The native event loop calls Paint. Fix 287: while present on demand is on, a request (a new
++  // picture of the game, from the GPU thread) ends the game loop's timed wait at once.
++  void RequestPaintImpl() override {
++    if (xbox360ps5::present_gate::Instance().on()) context_.Wake();
++  }
+   void LoadAndApplyIcon(const void* buffer, size_t size, bool) override {
+     const auto* bytes = static_cast<const uint8_t*>(buffer);
+     icon_.assign(bytes, bytes + (buffer ? size : 0));
+   }
+  private:
++  NativeContext& context_;  // fix 287
+   uint32_t ui_buttons_ = 0;
+   std::vector<uint8_t> icon_;
+ };
+@@ -4517,6 +4549,13 @@ int main(int argc, char** argv) {
+         auto hang_watch_thread = std::make_unique<HangWatchThread>(
+             log_root, emulator.graphics_system()->command_processor(), emulator.memory(), emulator.title_id());
+         hang_watch_thread->quit_requested_ = [&context] { return context.HasQuitFromUIThread(); };
++        // Fix 287 (present_gate.hpp): present on demand in this loop only: when it started, the
++        // dialogs it starts with (the overlays and the guide), when any UI was last up.
++        namespace pg = xbox360ps5::present_gate;
++        const int64_t gate_loop_start = pg::NowNs();
++        const size_t gate_base_dialogs = drawer.dialog_count();
++        int64_t gate_ui_busy_at = 0;
++        bool gate_woken = false;
+         while (!context.HasQuitFromUIThread()) {
+           xbox360ps5::hang_watch::ui_loop.Mark(xbox360ps5::hang_watch::kUiInput);
+ #if 0  // The old OpenGL renderer's "refused operation" latch; the layer has no such state.
+@@ -4878,7 +4917,37 @@ int main(int argc, char** argv) {
+           input->Submit(sample);
+           window.SubmitUiPad(sample);
+           xbox360ps5::hang_watch::ui_loop.Mark(xbox360ps5::hang_watch::kUiPaint);
+-          context.Tick(); window.Paint();
++          if (pg::Gate& gate = pg::Instance(); !gate.on()) {
++            gate.NotePass(0);  // fix 287 off: as before
++            gate_woken = false;
++            context.Tick(); window.Paint();
++          } else {
++            // Fix 287: this paint is skipped when it would repeat the picture on the screen while
++            // the game makes pictures and the UI is quiet; the pass then waits for the next
++            // refresh or the game's next picture, whichever comes first.
++            const int64_t pass_start = pg::NowNs();
++            const bool ui_busy = guide.open || library_open || swallow || keyboard_suppressed ||
++                                 xe::ui::controller_keyboard::Active() || stalled_notice ||
++                                 xbox360ps5::motion::enabled.load() ||
++                                 xbox360ps5::harmonix_keys::needed.load() ||
++                                 drawer.dialog_count() > gate_base_dialogs ||
++                                 drawer.notification_count() != 0;
++            if (ui_busy) gate_ui_busy_at = pass_start;
++            context.Tick(!gate_woken);
++            gate.NotePass(pass_start);
++            gate.Arm(pg::UiQuiet(ui_busy, pass_start, gate_loop_start, gate_ui_busy_at));
++            window.Paint();
++            gate_woken = false;
++            if (gate.Disarm()) {
++              auto& limit = xbox360ps5::present_limit::Instance();
++              const int64_t now = pg::NowNs();
++              gate_woken = context.TickUntil(
++                  pg::NextWakeNs(pass_start, now, pg::PeriodNs(limit.output_hz())),
++                  [&gate, &limit] { return gate.NewPicture(limit.refreshes()); });
++              gate.NoteTimedWait(gate_woken, pg::NowNs());
++            }
++            if (const std::string line = gate.Report(pg::NowNs()); !line.empty()) XELOGW("{}", line);
++          }
+           xbox360ps5::hang_watch::ui_loop.Mark(xbox360ps5::hang_watch::kUiSample);
+           // A measurement asked for in the guide starts once the game is back in play.
+           if (std::chrono::steady_clock::now() >= measure_at) {
