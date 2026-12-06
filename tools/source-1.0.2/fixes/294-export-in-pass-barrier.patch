@@ -1,0 +1,738 @@
+diff --git a/include/xbox360ps5/export_passes.hpp b/include/xbox360ps5/export_passes.hpp
+--- a/include/xbox360ps5/export_passes.hpp
++++ b/include/xbox360ps5/export_passes.hpp
+@@ -29,6 +29,24 @@
+ //
+ // `on` sets both, `off` clears both; `count on` gives the lines without either. No Xenia headers
+ // (tools/check-export-passes.cpp drives it).
++//
++// Fix 294 (294-export-in-pass-barrier.patch): 293 on the console (Halo: Reach, 1.0.10-work-fix293)
++// changed nothing: of about 4060 draws a frame the merge left out 3760 barriers, but the 300
++// kept were the ones ending pass 00000018: 247 a frame were "read after write", one per batched
++// export (each export is read by a later draw before the next export comes), and "before" copies
++// were already gone (fix 281). A barrier inside a render pass is allowed when the pass declares a
++// dependency of its subpass on itself covering it. The render target cache's passes declare one
++// (vertex shader writes to vertex shader reads and writes) when export-passes.txt exists at the
++// game's start (VulkanRenderTargetCache::Initialize; without the file nothing changes). With
++// `barriers in-pass` (the merge, and more), a read after write whose written bytes all came from
++// vertex shader exports and that the draw reads only by vertex fetch (the shared memory read in
++// the vertex shader, not as an index buffer) gets a memory barrier inside the open pass
++// (vertex shader to vertex shader) instead of the pass's end; any other hazard ends it as before.
++// After such a barrier the vertex shader exports before it are "published": a vertex fetch or
++// a vertex shader export may touch them; an index read or a pixel shader export there, or any
++// other use of the buffer, still needs the whole barrier. The lines (also with `count on` alone,
++// where the merge's and in-pass decisions are only counted) tell which shader exported the bytes a
++// read after write met, how the reader read them, how many bytes overlap, and what in-pass did.
+ #pragma once
+ 
+ #include <algorithm>
+@@ -40,11 +58,14 @@
+ #include <vector>
+ 
+ #define XBOX360PS5_FIX293_EXPORT_PASSES 1
++#define XBOX360PS5_FIX294_EXPORT_IN_PASS 1
+ 
+ namespace xbox360ps5::export_passes {
+ 
+ // ---- The switch: export-passes.txt -----------------------------------------------------------
+ //   barriers merge|each   leave out draw-to-draw barriers where no hazard is (default each)
++//   barriers in-pass      the merge, and vertex-shader exports read by vertex fetch keep the pass
++//                         open (fix 294; needs export-passes.txt present at the game's start)
+ //   before ahead|each     take the "before" copy ahead at a period's start (default each)
+ //   on | off | 1 | 0      both merge and ahead, or both each
+ //   count on|off          the lines while both are off (default off; on while either is on)
+@@ -52,14 +73,15 @@ namespace xbox360ps5::export_passes {
+ // '#' starts a comment; words are split by blanks, tabs, CR and LF; any case.
+ struct Settings {
+   bool merge = false;
++  bool in_pass = false;  // fix 294 (implies merge)
+   bool ahead = false;
+   bool count = false;
+   uint32_t period_s = 30;
+   uint32_t not_understood = 0;
+   bool lines() const { return merge || ahead || count; }
+   bool operator==(const Settings& o) const {
+-    return merge == o.merge && ahead == o.ahead && count == o.count && period_s == o.period_s &&
+-           not_understood == o.not_understood;
++    return merge == o.merge && in_pass == o.in_pass && ahead == o.ahead && count == o.count &&
++           period_s == o.period_s && not_understood == o.not_understood;
+   }
+   bool operator!=(const Settings& o) const { return !(*this == o); }
+ };
+@@ -97,10 +119,12 @@ inline Settings Parse(const char* text, size_t length) {
+     const std::string next = i + 1 < words.size() ? words[i + 1] : std::string();
+     if (w == "on" || w == "1") {
+       s.merge = s.ahead = true;
++      s.in_pass = false;
+     } else if (w == "off" || w == "0") {
+-      s.merge = s.ahead = false;
+-    } else if (w == "barriers" && (next == "merge" || next == "each")) {
+-      s.merge = next == "merge";
++      s.merge = s.ahead = s.in_pass = false;
++    } else if (w == "barriers" && (next == "merge" || next == "each" || next == "in-pass")) {
++      s.merge = next != "each";
++      s.in_pass = next == "in-pass";
+       ++i;
+     } else if (w == "before" && (next == "ahead" || next == "each")) {
+       s.ahead = next == "ahead";
+@@ -138,8 +162,10 @@ inline std::string SwitchLine(const Settings& s, const std::string& from) {
+   std::snprintf(text, sizeof(text),
+                 "Export passes (fix 293): barriers %s, before copies %s%s; %u words not "
+                 "understood; from %s",
+-                s.merge ? "merge (none between draws that cannot see each other's bytes)"
+-                        : "each (as before)",
++                s.in_pass ? "in-pass (the merge, and a read after write of vertex shader exports by "
++                            "vertex fetch keeps the render pass open: fix 294)"
++                : s.merge ? "merge (none between draws that cannot see each other's bytes)"
++                          : "each (as before)",
+                 s.ahead ? "ahead (at a period's start, for the ranges its number exported last frame)"
+                         : "each (as before)",
+                 every.c_str(), s.not_understood, from.c_str());
+@@ -147,10 +173,27 @@ inline std::string SwitchLine(const Settings& s, const std::string& from) {
+ }
+ 
+ // ---- Ranges ----------------------------------------------------------------------------------
++// Fix 294: `kind` of a write: by a vertex shader (0) or a pixel shader (kByPixelShader; also a
++// tessellated draw's vertex shader exports, which run in its evaluation shader, after the vertex
++// shader stage); of a read: a vertex fetch in the vertex shader (0), an index buffer (kAsIndices),
++// or a vertex fetch in a later stage (kInLaterStage: a tessellated draw's evaluation shader). The
++// in-pass barrier covers only kind 0 reads and writes; its first scope holds index reads too (an
++// earlier stage), not later-stage reads, which stay unordered against later writes.
++inline constexpr uint8_t kByPixelShader = 1, kAsIndices = 1, kInLaterStage = 2;
+ struct Range {
+   uint32_t start = 0, length = 0;
++  uint8_t kind = 0;
+ };
+ 
++// Whether the file exists (fix 294: the passes declare the in-pass dependency only then).
++inline bool FilePresent(const char* path) {
++  if (FILE* f = std::fopen(path, "rb")) {
++    std::fclose(f);
++    return true;
++  }
++  return false;
++}
++
+ // Sorted, merged, half-open byte ranges; at most kMax (then full: the caller stops deferring).
+ class RangeSet {
+  public:
+@@ -159,6 +202,18 @@ class RangeSet {
+   size_t size() const { return spans_.size(); }
+   bool full() const { return spans_.size() >= kMax; }
+   void Clear() { spans_.clear(); }
++  // Fix 294: how many bytes of [start, start + length) the set holds.
++  uint64_t OverlapBytes(uint32_t start, uint32_t length) const {
++    if (!length) return 0;
++    const uint64_t end = uint64_t(start) + length;
++    uint64_t bytes = 0;
++    for (auto it = std::upper_bound(spans_.begin(), spans_.end(), uint64_t(start),
++                                    [](uint64_t s, const Span& a) { return s < a.second; });
++         it != spans_.end() && it->first < end; ++it) {
++      bytes += std::min(end, it->second) - std::max(uint64_t(start), it->first);
++    }
++    return bytes;
++  }
+   bool Overlaps(uint32_t start, uint32_t length) const {
+     if (!length) return false;
+     const uint64_t end = uint64_t(start) + length;
+@@ -199,60 +254,149 @@ enum Refusal : uint8_t {
+   kForeignRead,    // a copy or a compute pass read the buffer since the barrier; this draw writes
+   kFull,
+   kMergeOff,       // the merge is off: Use's barrier, as before
++  kInPass,         // fix 294: a read after write whose barrier goes inside the open render pass
+   kRefusals
+ };
+ inline const char* RefusalName(uint32_t r) {
+   static const char* const names[kRefusals] = {
+       "skipped",          "after another use", "unknown reads", "read after write",
+       "write after write", "write after read",  "after a copy's read", "too many ranges",
+-      "merge off"};
++      "merge off",        "inside the pass"};
+   return r < kRefusals ? names[r] : "?";
+ }
+ 
++// Fix 294: what a read after write met, and whether its barrier may go inside the render pass.
++enum InPassVerdict : uint8_t {
++  kInPassPossible = 0,
++  kInPassPixelExport,  // a pixel shader exported bytes the draw reads (its stage is after the reads)
++  kInPassIndexRead,    // the draw reads written bytes as indices (fetched before the vertex
++                       // shader) or in a tessellation evaluation shader (after it)
++  kInPassOwnWrite,     // the draw's own exports meet deferred pixel shader writes or reads in a
++                       // later stage, or it exports from its pixel shader over written bytes
++};
++struct RawInfo {
++  bool read_after_write = false;
++  bool by_vertex = false, by_pixel = false;    // who wrote the bytes the reads meet
++  bool as_fetch = false, as_indices = false;   // how the draw reads them
++  uint64_t overlap_bytes = 0, read_bytes = 0;  // the bytes met, the bytes the draw reads
++  InPassVerdict verdict = kInPassPossible;
++};
++
+ class DrawBarriers {
+  public:
+   // Whether a draw writing `writes` and reading `reads` may go without a barrier after the
+   // draws since the last one. kSkipped records it; otherwise the caller emits the barrier, calls
+-  // AfterBarrier and Record.
++  // AfterBarrier (or, fix 294, InPassBarrier) and Record.
+   Refusal TrySkip(const Range* writes, size_t write_count, const Range* reads, size_t read_count,
+                   bool unknown_reads, bool last_use_was_draw) {
+     if (!last_use_was_draw) return kNotAfterDraw;
+     if (unknown_reads) return kUnknownReads;
+-    if (written_.full() || read_.full()) return kFull;
++    if (full()) return kFull;
+     if (write_count && foreign_read_) return kForeignRead;
+     for (size_t i = 0; i < read_count; ++i)
+-      if (written_.Overlaps(reads[i].start, reads[i].length)) return kReadAfterWrite;
++      if (Unpublished(reads[i]) ||
++          (reads[i].kind != 0 && published_.Overlaps(reads[i].start, reads[i].length)))
++        return kReadAfterWrite;
+     for (size_t i = 0; i < write_count; ++i) {
+-      if (written_.Overlaps(writes[i].start, writes[i].length)) return kWriteAfterWrite;
++      if (Unpublished(writes[i]) || (writes[i].kind == kByPixelShader &&
++                                     published_.Overlaps(writes[i].start, writes[i].length)))
++        return kWriteAfterWrite;
+       if (read_.Overlaps(writes[i].start, writes[i].length)) return kWriteAfterRead;
+     }
+     Record(writes, write_count, reads, read_count, false);
+     return kSkipped;
+   }
++  // Fix 294: for a draw TrySkip refused with kReadAfterWrite, what its reads met and whether a
++  // barrier inside the pass (vertex shader writes to vertex shader reads and writes) covers it.
++  // Earlier reads need no more: the barrier's first scope holds the stages before it.
++  RawInfo ClassifyReadAfterWrite(const Range* writes, size_t write_count, const Range* reads,
++                                 size_t read_count) const {
++    RawInfo info;
++    info.read_after_write = true;
++    for (size_t i = 0; i < read_count; ++i) {
++      const Range& r = reads[i];
++      info.read_bytes += r.length;
++      const uint64_t by_vertex = written_vs_.OverlapBytes(r.start, r.length) +
++                                 (r.kind != 0 ? published_.OverlapBytes(r.start, r.length) : 0);
++      const uint64_t by_pixel = written_px_.OverlapBytes(r.start, r.length);
++      if (!by_vertex && !by_pixel) continue;
++      info.overlap_bytes += by_vertex + by_pixel;
++      info.by_vertex = info.by_vertex || by_vertex;
++      info.by_pixel = info.by_pixel || by_pixel;
++      if (r.kind != 0) {
++        info.as_indices = true;  // or in a later stage
++      } else {
++        info.as_fetch = true;
++      }
++    }
++    if (info.by_pixel) {
++      info.verdict = kInPassPixelExport;
++    } else if (info.as_indices) {
++      info.verdict = kInPassIndexRead;
++    } else {
++      for (size_t i = 0; i < write_count; ++i) {
++        const Range& w = writes[i];
++        if (written_px_.Overlaps(w.start, w.length) || read_late_.Overlaps(w.start, w.length) ||
++            (w.kind == kByPixelShader && (written_vs_.Overlaps(w.start, w.length) ||
++                                          published_.Overlaps(w.start, w.length)))) {
++          info.verdict = kInPassOwnWrite;
++          break;
++        }
++      }
++    }
++    return info;
++  }
++  // Fix 294: a barrier from vertex shader writes to vertex shader reads and writes went inside the
++  // pass: the vertex shader exports before it are published, the reads before it ordered.
++  void InPassBarrier() {
++    for (const auto& span : written_vs_.spans())
++      published_.Add(uint32_t(span.first), uint32_t(span.second - span.first));
++    written_vs_.Clear();
++    read_ = read_late_;  // later-stage reads are not in the barrier's first scope
++  }
+   // A draw ran after its barrier. With reads not listed (`unknown_reads`), a later writing draw
+   // cannot know what it read: that draw keeps its barrier, as after a copy's read.
+   void Record(const Range* writes, size_t write_count, const Range* reads, size_t read_count,
+               bool unknown_reads) {
+-    for (size_t i = 0; i < write_count; ++i) written_.Add(writes[i].start, writes[i].length);
+-    for (size_t i = 0; i < read_count; ++i) read_.Add(reads[i].start, reads[i].length);
++    for (size_t i = 0; i < write_count; ++i)
++      (writes[i].kind == kByPixelShader ? written_px_ : written_vs_)
++          .Add(writes[i].start, writes[i].length);
++    for (size_t i = 0; i < read_count; ++i) {
++      read_.Add(reads[i].start, reads[i].length);
++      if (reads[i].kind == kInLaterStage) read_late_.Add(reads[i].start, reads[i].length);
++    }
+     if (unknown_reads) foreign_read_ = true;
+   }
+   // A barrier over the whole buffer was emitted: nothing is deferred any more.
+   void AfterBarrier() {
+-    written_.Clear();
++    written_vs_.Clear();
++    written_px_.Clear();
++    published_.Clear();
+     read_.Clear();
++    read_late_.Clear();
+     foreign_read_ = false;
+   }
+   // A use that is not a draw read the buffer (its ranges are not known).
+   void NoteForeignRead() { foreign_read_ = true; }
+   // Draws wrote since the last barrier: any other use needs a barrier over the whole buffer.
+-  bool has_writes() const { return !written_.empty(); }
++  bool has_writes() const {
++    return !written_vs_.empty() || !written_px_.empty() || !published_.empty();
++  }
+   bool foreign_read() const { return foreign_read_; }
+-  const RangeSet& written() const { return written_; }
++  bool full() const {
++    return written_vs_.full() || written_px_.full() || published_.full() || read_.full();
++  }
++  const RangeSet& written_by_vertex() const { return written_vs_; }
++  const RangeSet& written_by_pixel() const { return written_px_; }
++  const RangeSet& published() const { return published_; }
+   const RangeSet& read() const { return read_; }
+ 
+  private:
+-  RangeSet written_, read_;
++  bool Unpublished(const Range& r) const {
++    return written_vs_.Overlaps(r.start, r.length) || written_px_.Overlaps(r.start, r.length);
++  }
++  RangeSet written_vs_, written_px_, published_, read_;
++  RangeSet read_late_;  // fix 294: the reads in a later stage (a part of read_)
+   bool foreign_read_ = true;  // at the start nothing is known of earlier reads
+ };
+ 
+@@ -313,8 +457,27 @@ struct Counters {
+   uint64_t refused[kRefusals] = {};                // [kSkipped] = left out
+   uint64_t export_draws = 0, before_copies = 0;    // batched exports, those with a "before" copy
+   uint64_t ahead_periods = 0, ahead_refused = 0, ahead_ranges = 0, ahead_bytes = 0;
++  // Fix 294: reads after writes, by who wrote, how read, the bytes; what in-pass did with them.
++  uint64_t raw = 0, by_vertex = 0, by_pixel = 0, by_both = 0;
++  uint64_t as_fetch = 0, as_indices = 0, as_both = 0, overlap_bytes = 0, read_bytes = 0;
++  uint64_t in_pass_inside = 0, in_pass_outside = 0, in_pass_off = 0, in_pass_no_dependency = 0;
++  uint64_t not_pixel = 0, not_indices = 0, not_own_write = 0;
+ };
+ 
++// Fix 294: count a read after write. A possible in-pass barrier's outcome is the caller's
++// (inside, outside because the pass ended anyway, in-pass off, or no dependency declared).
++inline void CountReadAfterWrite(Counters& c, const RawInfo& i) {
++  if (!i.read_after_write) return;
++  ++c.raw;
++  ++(i.by_vertex && i.by_pixel ? c.by_both : i.by_pixel ? c.by_pixel : c.by_vertex);
++  ++(i.as_fetch && i.as_indices ? c.as_both : i.as_indices ? c.as_indices : c.as_fetch);
++  c.overlap_bytes += i.overlap_bytes;
++  c.read_bytes += i.read_bytes;
++  if (i.verdict == kInPassPixelExport) ++c.not_pixel;
++  if (i.verdict == kInPassIndexRead) ++c.not_indices;
++  if (i.verdict == kInPassOwnWrite) ++c.not_own_write;
++}
++
+ inline unsigned long long U(uint64_t v) { return static_cast<unsigned long long>(v); }
+ 
+ inline std::vector<std::string> Lines(const Counters& c, double seconds, const Settings& s) {
+@@ -325,7 +488,8 @@ inline std::vector<std::string> Lines(const Counters& c, double seconds, const S
+                 "Export passes (fix 293), last %.0f s (barriers %s, before copies %s): %llu frames; "
+                 "render passes begun %.1f a frame, %.1f of them after barriers ended one; batched "
+                 "exports %.1f a frame, %.1f with a \"before\" copy",
+-                seconds, s.merge ? "merge" : "each", s.ahead ? "ahead" : "each", U(c.frames),
++                seconds, s.in_pass ? "in-pass" : s.merge ? "merge" : "each",
++                s.ahead ? "ahead" : "each", U(c.frames),
+                 double(c.passes) / f, double(c.passes_after_barriers) / f,
+                 double(c.export_draws) / f, double(c.before_copies) / f);
+   lines.push_back(text);
+@@ -354,6 +518,21 @@ inline std::vector<std::string> Lines(const Counters& c, double seconds, const S
+                   double(c.ahead_ranges) / f, double(c.ahead_bytes) / 1024.0 / f);
+     lines.push_back(text);
+   }
++  std::snprintf(text, sizeof(text),
++                "Export passes (fix 294): read after write %.1f a frame: written by vertex "
++                "shaders %.1f, pixel shaders %.1f, both %.1f; read by vertex fetch %.1f, as "
++                "indices or tessellated %.1f, both %.1f; %.1f of %.1f KiB read a frame met; barrier in the pass "
++                "%.1f, outside (the pass ended anyway) %.1f, possible with in-pass off %.1f, "
++                "passes without the dependency %.1f; not possible: pixel shader export %.1f, "
++                "read as indices or tessellated %.1f, the reader's own export %.1f",
++                double(c.raw) / f, double(c.by_vertex) / f, double(c.by_pixel) / f,
++                double(c.by_both) / f, double(c.as_fetch) / f, double(c.as_indices) / f,
++                double(c.as_both) / f, double(c.overlap_bytes) / 1024.0 / f,
++                double(c.read_bytes) / 1024.0 / f, double(c.in_pass_inside) / f,
++                double(c.in_pass_outside) / f, double(c.in_pass_off) / f,
++                double(c.in_pass_no_dependency) / f, double(c.not_pixel) / f,
++                double(c.not_indices) / f, double(c.not_own_write) / f);
++  lines.push_back(text);
+   return lines;
+ }
+ 
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.h
+@@ -80,12 +80,24 @@ class VulkanSharedMemory : public SharedMemory {
+   void SetDrawMerge(bool on);
+   bool draw_merge() const { return ep_merge_; }
+   // A draw's use: `writes` its exports, `reads` its vertex fetch and index ranges, `extent` the
+-  // exports' extent (Use's written range). Returns kSkipped when no barrier was needed.
++  // exports' extent (Use's written range). Returns kSkipped when no barrier was needed; fix 294:
++  // kInPass when the caller records the barrier inside the open pass (InPassBarrier's masks).
++  // `raw` gets what a read after write met (fix 294), also while only counting.
+   xbox360ps5::export_passes::Refusal UseForDraw(const xbox360ps5::export_passes::Range* writes,
+                                                 size_t write_count,
+                                                 const xbox360ps5::export_passes::Range* reads,
+                                                 size_t read_count, bool unknown_reads,
+-                                                std::pair<uint32_t, uint32_t> extent);
++                                                std::pair<uint32_t, uint32_t> extent,
++                                                xbox360ps5::export_passes::RawInfo* raw);
++  // Fix 294: `in_pass` lets UseForDraw answer kInPass (the render passes declare the dependency);
++  // `shadow` (merge off, lines on) runs the merge's and in-pass decisions for the counts only.
++  void SetDrawInPass(bool in_pass, bool shadow);
++  // The memory barrier an in-pass read after write gets: vertex shader writes to vertex shader
++  // reads and writes (the render target cache's self-dependency covers exactly this).
++  static constexpr VkPipelineStageFlags kInPassStages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
++  static constexpr VkAccessFlags kInPassSrcAccess = VK_ACCESS_SHADER_WRITE_BIT;
++  static constexpr VkAccessFlags kInPassDstAccess =
++      VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+ 
+  protected:
+ #endif
+@@ -113,6 +125,8 @@ class VulkanSharedMemory : public SharedMemory {
+ #if XE_PLATFORM_PS5
+   std::vector<xbox360ps5::hazard_upload::Span> hazard_inside_, hazard_outside_;  // fix 281
+   bool ep_merge_ = false;                                // fix 293
++  bool ep_in_pass_ = false, ep_shadow_ = false;          // fix 294
++  bool ep_shadow_draw_ = false;  // fix 294: Use called by UseForDraw while only counting
+   xbox360ps5::export_passes::DrawBarriers ep_barriers_;  // fix 293
+   // Fix 293: a barrier over the whole buffer from every draw access to `usage`.
+   void PushDrawMergeBarrier(Usage usage);
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_shared_memory.cc
+@@ -288,6 +288,15 @@ void VulkanSharedMemory::Use(Usage usage,
+   if (ep_merge_ && usage == Usage::kRead) {
+     ep_barriers_.NoteForeignRead();
+   }
++  if (XE_UNLIKELY(ep_shadow_) && !ep_shadow_draw_) {
++    // Fix 294, only counting: another use, as the merge would see it.
++    if (ep_barriers_.has_writes() || last_usage_ != usage || last_written_range_.second) {
++      ep_barriers_.AfterBarrier();
++    }
++    if (usage == Usage::kRead) {
++      ep_barriers_.NoteForeignRead();
++    }
++  }
+ #endif
+   if (last_usage_ != usage || last_written_range_.second) {
+     VkPipelineStageFlags src_stage_mask, dst_stage_mask;
+@@ -330,6 +339,17 @@ void VulkanSharedMemory::SetDrawMerge(bool on) {
+   ep_barriers_.NoteForeignRead();  // reads before the merge are not known
+ }
+ 
++void VulkanSharedMemory::SetDrawInPass(bool in_pass, bool shadow) {
++  ep_in_pass_ = in_pass;
++  if (ep_shadow_ != shadow) {
++    ep_shadow_ = shadow;
++    if (!ep_merge_) {
++      ep_barriers_.AfterBarrier();
++      ep_barriers_.NoteForeignRead();  // reads before the counting are not known
++    }
++  }
++}
++
+ void VulkanSharedMemory::PushDrawMergeBarrier(Usage usage) {
+   VkPipelineStageFlags src_stage_mask, dst_stage_mask, read_stage_mask, write_stage_mask;
+   VkAccessFlags src_access_mask, dst_access_mask, read_access_mask, write_access_mask;
+@@ -347,19 +367,40 @@ void VulkanSharedMemory::PushDrawMergeBarrier(Usage usage) {
+ xbox360ps5::export_passes::Refusal VulkanSharedMemory::UseForDraw(
+     const xbox360ps5::export_passes::Range* writes, size_t write_count,
+     const xbox360ps5::export_passes::Range* reads, size_t read_count, bool unknown_reads,
+-    std::pair<uint32_t, uint32_t> extent) {
++    std::pair<uint32_t, uint32_t> extent, xbox360ps5::export_passes::RawInfo* raw) {
+   namespace ep = xbox360ps5::export_passes;
+   const Usage usage =
+       extent.first < extent.second ? Usage::kGuestDrawReadWrite : Usage::kRead;
+   const std::pair<uint32_t, uint32_t> written =
+       usage == Usage::kRead ? std::pair<uint32_t, uint32_t>()
+                             : std::make_pair(extent.first, extent.second - extent.first);
++  *raw = ep::RawInfo();
++  const bool after_draw =
++      last_usage_ == Usage::kRead || last_usage_ == Usage::kGuestDrawReadWrite;
+   if (!ep_merge_) {
+-    Use(usage, written);
++    if (XE_UNLIKELY(ep_shadow_)) {
++      // Fix 294, only counting: the merge's and in-pass decisions; the barriers stay Use's.
++      const ep::Refusal would =
++          ep_barriers_.TrySkip(writes, write_count, reads, read_count, unknown_reads, after_draw);
++      if (would != ep::kSkipped) {
++        if (would == ep::kReadAfterWrite) {
++          *raw = ep_barriers_.ClassifyReadAfterWrite(writes, write_count, reads, read_count);
++        }
++        if (raw->read_after_write && raw->verdict == ep::kInPassPossible) {
++          ep_barriers_.InPassBarrier();
++        } else {
++          ep_barriers_.AfterBarrier();
++        }
++        ep_barriers_.Record(writes, write_count, reads, read_count, unknown_reads);
++      }
++      ep_shadow_draw_ = true;
++      Use(usage, written);
++      ep_shadow_draw_ = false;
++    } else {
++      Use(usage, written);
++    }
+     return ep::kMergeOff;
+   }
+-  const bool after_draw =
+-      last_usage_ == Usage::kRead || last_usage_ == Usage::kGuestDrawReadWrite;
+   const ep::Refusal refusal =
+       ep_barriers_.TrySkip(writes, write_count, reads, read_count, unknown_reads, after_draw);
+   if (refusal == ep::kSkipped) {
+@@ -368,6 +409,18 @@ xbox360ps5::export_passes::Refusal VulkanSharedMemory::UseForDraw(
+     }
+     return refusal;
+   }
++  if (refusal == ep::kReadAfterWrite) {
++    *raw = ep_barriers_.ClassifyReadAfterWrite(writes, write_count, reads, read_count);
++    if (ep_in_pass_ && raw->verdict == ep::kInPassPossible) {
++      // Fix 294: the caller records the barrier inside the pass (kInPassStages and accesses).
++      ep_barriers_.InPassBarrier();
++      ep_barriers_.Record(writes, write_count, reads, read_count, unknown_reads);
++      if (usage == Usage::kGuestDrawReadWrite) {
++        last_usage_ = usage;
++      }
++      return ep::kInPass;
++    }
++  }
+   // The barrier this draw needs: over the whole buffer if draws were deferred, else Use's own.
+   if (ep_barriers_.has_writes() || !ep_barriers_.read().empty()) {
+     PushDrawMergeBarrier(usage);
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_render_target_cache.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_render_target_cache.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_render_target_cache.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_render_target_cache.h
+@@ -115,6 +115,9 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
+   // destroys the render targets idle for idle_frames frames that own no EDRAM
+   // data and are not bound; returns how many.
+   size_t TrimUnusedRenderTargetsVulkan(uint64_t idle_frames);
++  // Fix 294 (xbox360ps5/export_passes.hpp): the render passes declare the in-pass export
++  // barrier's dependency (export-passes.txt existed when Initialize ran).
++  bool in_pass_dependency() const { return ep_in_pass_dependency_; }
+ #endif
+ 
+   void CompletedSubmissionUpdated();
+@@ -307,6 +310,9 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
+   TraceWriter& trace_writer_;
+ 
+   Path path_ = Path::kHostRenderTargets;
++#if XE_PLATFORM_PS5
++  bool ep_in_pass_dependency_ = false;  // fix 294
++#endif
+ 
+   // Accessible in fragment and compute shaders.
+   VkDescriptorSetLayout descriptor_set_layout_storage_buffer_ = VK_NULL_HANDLE;
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_render_target_cache.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_render_target_cache.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_render_target_cache.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_render_target_cache.cc
+@@ -994,6 +994,19 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
+               sizeof(last_update_framebuffer_attachments_));
+   last_update_framebuffer_ = VK_NULL_HANDLE;
+ 
++#if XE_PLATFORM_PS5
++  // Fix 294: with export-passes.txt present at the start, the render passes declare the in-pass
++  // export barrier's dependency (xbox360ps5/export_passes.hpp); without it nothing changes.
++  ep_in_pass_dependency_ =
++      path_ == Path::kHostRenderTargets &&
++      xbox360ps5::export_passes::FilePresent(XBOX360PS5_DATA_ROOT "/export-passes.txt");
++  if (ep_in_pass_dependency_) {
++    XELOGW(
++        "Export passes (fix 294): the render passes declare the in-pass dependency "
++        "(export-passes.txt present at the start)");
++  }
++#endif
++
+   InitializeCommon();
+   return true;
+ }
+@@ -1966,6 +1979,28 @@ VkRenderPass VulkanRenderTargetCache::GetHostRenderTargetsRenderPass(
+       key.depth_and_color_used ? uint32_t(xe::countof(subpass_dependencies))
+                                : 0;
+   render_pass_create_info.pDependencies = subpass_dependencies;
++#if XE_PLATFORM_PS5
++  VkSubpassDependency ep_dependencies[3];
++  if (ep_in_pass_dependency_) {
++    // Fix 294: the subpass on itself, vertex shader writes to vertex shader reads and writes, so
++    // an export's read after write may be a barrier inside the pass (export_passes.hpp).
++    uint32_t count = 0;
++    if (key.depth_and_color_used) {
++      ep_dependencies[count++] = subpass_dependencies[0];
++      ep_dependencies[count++] = subpass_dependencies[1];
++    }
++    VkSubpassDependency& self = ep_dependencies[count++];
++    self.srcSubpass = 0;
++    self.dstSubpass = 0;
++    self.srcStageMask = VulkanSharedMemory::kInPassStages;
++    self.dstStageMask = VulkanSharedMemory::kInPassStages;
++    self.srcAccessMask = VulkanSharedMemory::kInPassSrcAccess;
++    self.dstAccessMask = VulkanSharedMemory::kInPassDstAccess;
++    self.dependencyFlags = 0;
++    render_pass_create_info.dependencyCount = count;
++    render_pass_create_info.pDependencies = ep_dependencies;
++  }
++#endif
+ 
+   const ui::vulkan::VulkanDevice* const vulkan_device =
+       command_processor_.GetVulkanDevice();
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+@@ -637,6 +637,9 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   void GpuTimeReadCompleted();
+   // Fix 293 (xbox360ps5/export_passes.hpp): export-passes.txt, the counters' lines.
+   void ExportPassesRefresh();
++  // Fix 294: the in-pass export barrier UseForDraw asked for, at the draw's pass entry: inside
++  // the pass when it stays open, else after its end.
++  void ExportInPassBarrier(bool keep_pass);
+   // Fix 278 (xbox360ps5/memexport_wait_touch.hpp): a sync point the guest learns of progress
+   // from does not close the period; its pages are watched and the first touch waits.
+   bool MemexportDefer(uint32_t cause, uint32_t address, uint32_t length);
+@@ -1359,6 +1362,9 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   xbox360ps5::export_passes::Predictor ep_predictor_;
+   std::vector<xbox360ps5::export_passes::Range> ep_reads_, ep_writes_, ep_ahead_;
+   std::vector<xbox360ps5::memexport_batch::Range> ep_all_;
++  bool ep_in_pass_pending_ = false;               // fix 294
++  uint32_t ep_vertex_exports_ = 0;                // fix 294: the vertex shader's export ranges
++  xbox360ps5::export_passes::RawInfo ep_raw_;     // fix 294
+   std::chrono::steady_clock::time_point ep_checked_, ep_summary_;
+   // Fix 290 (GPU thread): the GPU time probe. gt_active_: this submission is being marked.
+   VkQueryPool gt_pool_ = VK_NULL_HANDLE;
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -5082,6 +5082,11 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
+   SubmitBarriers(false);
+ #if XE_PLATFORM_PS5
+   const bool ep_barriers_ended = ep_was_open && current_render_pass_ == VK_NULL_HANDLE;
++  if (XE_UNLIKELY(ep_in_pass_pending_)) {  // fix 294
++    ExportInPassBarrier(current_render_pass_ != VK_NULL_HANDLE &&
++                        current_render_pass_ == render_pass &&
++                        current_framebuffer_ == framebuffer);
++  }
+ #endif
+   if (current_render_pass_ == render_pass &&
+       current_framebuffer_ == framebuffer) {
+@@ -5649,6 +5654,9 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+       return true;
+     }
+   }
++#if XE_PLATFORM_PS5
++  ep_vertex_exports_ = uint32_t(memexport_ranges_.size());  // fix 294: the rest are the pixel's
++#endif
+   if (pixel_shader && pixel_shader->memexport_eM_written() != 0 &&
+       device_properties.fragmentStoresAndAtomics) {
+     draw_util::AddMemExportRanges(regs, *pixel_shader, memexport_ranges_);
+@@ -6396,10 +6404,16 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+     }
+ 
+ #if XE_PLATFORM_PS5
+-    if (XE_UNLIKELY(ep_settings_.merge)) {  // fix 293: what the draw reads
++    if (XE_UNLIKELY(ep_lines_)) {  // fixes 293, 294: what the draw reads
+       ep_reads_.clear();
++      // Fix 294: a tessellated draw fetches in its tessellation evaluation shader, after the
++      // vertex shader the in-pass barrier covers: those reads count as not fetched there.
++      const uint8_t ep_vfetch_kind = primitive_processing_result.IsTessellated()
++                                         ? xbox360ps5::export_passes::kInLaterStage
++                                         : 0;
+       for (uint32_t i = 0; i < vfetch_current_queued; ++i) {
+-        ep_reads_.push_back({vfetch_addresses[i] << 2, vfetch_sizes[i] << 2});
++        ep_reads_.push_back({vfetch_addresses[i] << 2, vfetch_sizes[i] << 2,
++                             ep_vfetch_kind});
+       }
+     }
+ #endif
+@@ -6806,10 +6820,16 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+   if (XE_UNLIKELY(shared_memory_->draw_merge() != ep_settings_.merge)) {
+     shared_memory_->SetDrawMerge(ep_settings_.merge);
+   }
+-  if (XE_UNLIKELY(ep_settings_.merge)) {
++  if (XE_UNLIKELY(ep_lines_)) {  // fix 294: also while only counting (the shadow)
+     ep_writes_.clear();
+-    for (const draw_util::MemExportRange& range : memexport_ranges_) {
+-      ep_writes_.push_back({range.base_address_dwords << 2, range.size_bytes});
++    // A tessellated draw's vertex shader exports run in its evaluation shader: as a later stage.
++    const bool ep_tessellated = primitive_processing_result.IsTessellated();
++    for (size_t i = 0; i < memexport_ranges_.size(); ++i) {
++      const draw_util::MemExportRange& range = memexport_ranges_[i];
++      ep_writes_.push_back({range.base_address_dwords << 2, range.size_bytes,
++                            uint8_t(i < ep_vertex_exports_ && !ep_tessellated
++                                        ? 0
++                                        : xbox360ps5::export_passes::kByPixelShader)});
+     }
+     if (primitive_processing_result.index_buffer_type ==
+         PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA) {
+@@ -6818,7 +6838,8 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+            primitive_processing_result.host_draw_vertex_count *
+                (primitive_processing_result.host_index_format == xenos::IndexFormat::kInt32
+                     ? 4u
+-                    : 2u)});
++                    : 2u),
++           xbox360ps5::export_passes::kAsIndices});
+     }
+     // A pixel shader's vertex fetches are not in the list: such a draw keeps its barrier.
+     bool ep_unknown = false;
+@@ -6829,10 +6850,22 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+     }
+     const xbox360ps5::export_passes::Refusal ep_refusal = shared_memory_->UseForDraw(
+         ep_writes_.data(), ep_writes_.size(), ep_reads_.data(), ep_reads_.size(), ep_unknown,
+-        std::make_pair(memexport_extent_start, memexport_extent_end));
++        std::make_pair(memexport_extent_start, memexport_extent_end), &ep_raw_);
++    if (ep_refusal == xbox360ps5::export_passes::kInPass) {
++      ep_in_pass_pending_ = true;  // fix 294: recorded at the pass entry below
++    }
+     if (XE_UNLIKELY(ep_lines_)) {
+       ++ep_counters_.barrier_draws;
+       ++ep_counters_.refused[ep_refusal];
++      if (ep_raw_.read_after_write) {  // fix 294
++        xbox360ps5::export_passes::CountReadAfterWrite(ep_counters_, ep_raw_);
++        if (ep_raw_.verdict == xbox360ps5::export_passes::kInPassPossible &&
++            ep_refusal != xbox360ps5::export_passes::kInPass) {
++          ++(ep_settings_.in_pass && !render_target_cache_->in_pass_dependency()
++                 ? ep_counters_.in_pass_no_dependency
++                 : ep_counters_.in_pass_off);
++        }
++      }
+     }
+   } else
+ #endif
+@@ -9912,6 +9945,27 @@ void VulkanCommandProcessor::MemexportWaitTouchRefresh() {
+ }
+ 
+ // The ring into the tracker; the selftest's verdict when it is known.
++// Fix 294: the memory barrier of an in-pass read after write (vertex shader exports read by
++// vertex fetch): inside the open pass, which declares the dependency covering it, when the draw
++// stays in that pass; else after the pass's end (it would end anyway: another key or framebuffer).
++void VulkanCommandProcessor::ExportInPassBarrier(bool keep_pass) {
++  ep_in_pass_pending_ = false;
++  if (!keep_pass && current_render_pass_ != VK_NULL_HANDLE) {
++    EndRenderPass();
++  }
++  VkMemoryBarrier barrier;
++  barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
++  barrier.pNext = nullptr;
++  barrier.srcAccessMask = VulkanSharedMemory::kInPassSrcAccess;
++  barrier.dstAccessMask = VulkanSharedMemory::kInPassDstAccess;
++  deferred_command_buffer_.CmdVkPipelineBarrier(VulkanSharedMemory::kInPassStages,
++                                                VulkanSharedMemory::kInPassStages, 0, 1, &barrier,
++                                                0, nullptr, 0, nullptr);
++  if (XE_UNLIKELY(ep_lines_)) {
++    ++(keep_pass ? ep_counters_.in_pass_inside : ep_counters_.in_pass_outside);
++  }
++}
++
+ // Fix 293 (xbox360ps5/export_passes.hpp): export-passes.txt at most once a second (logged at
+ // each change; the counters start again), the lines every period while counting.
+ void VulkanCommandProcessor::ExportPassesRefresh() {
+@@ -9930,6 +9984,15 @@ void VulkanCommandProcessor::ExportPassesRefresh() {
+     }
+     ep_settings_ = next;
+     ep_lines_ = next.lines();
++    // Fix 294: in-pass only where the render passes declare the dependency; counting alone
++    // (lines without the merge) runs the decisions in the shadow.
++    const bool in_pass_ready = render_target_cache_->in_pass_dependency();
++    shared_memory_->SetDrawInPass(next.in_pass && in_pass_ready, ep_lines_ && !next.merge);
++    if (next.in_pass && !in_pass_ready) {
++      XELOGW(
++          "Export passes (fix 294): in-pass refused: the render passes were made without its "
++          "dependency (export-passes.txt must exist when the game starts)");
++    }
+     ep_counters_ = ep::Counters();
+     ep_summary_ = now;
+     ep_logged_ = true;

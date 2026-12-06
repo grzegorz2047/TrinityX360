@@ -33,6 +33,15 @@
 #else
 #define HAVE_FIX293 0
 #endif
+// Fix 294 (check-export-in-pass.cpp) adds a line and changes a few strings in the tree; this check
+// takes either tree.
+#if defined(XBOX360PS5_FIX294_EXPORT_IN_PASS)
+constexpr size_t k294Lines = 1;
+#define WITH_294(with, without) with
+#else
+constexpr size_t k294Lines = 0;
+#define WITH_294(with, without) without
+#endif
 
 namespace {
 
@@ -311,21 +320,21 @@ void CheckLines() {
   c.ahead_ranges = 600 * 240;
   c.ahead_bytes = 600 * 1024 * 512;
   const auto off = ep::Lines(c, 30.0, P("count on"));
-  Expect(off.size() == 1 &&
+  Expect(off.size() == 1 + k294Lines &&
              off[0] ==
                  "Export passes (fix 293), last 30 s (barriers each, before copies each): 600 frames; render "
                  "passes begun 270.0 a frame, 262.0 of them after barriers ended one; batched exports 260.0 a "
                  "frame, 250.0 with a \"before\" copy",
          "(e) the first line: " + (off.empty() ? std::string() : off[0]));
   const auto on = ep::Lines(c, 30.0, P("on"));
-  Expect(on.size() == 3 &&
+  Expect(on.size() == 3 + k294Lines &&
              on[1] == "Export passes (fix 293): draws a frame 355.0, barrier left out 300.0, kept 55.0 (read after "
                       "write 50.0, after a copy's read 5.0)" &&
              on[2] == "Export passes (fix 293): before copies ahead in 4.0 periods a frame (0.0 refused: no room), "
                       "240.0 ranges and 512.0 KiB a frame",
-         "(e) the merge's and the ahead lines: " + (on.size() == 3 ? on[1] + " | " + on[2] : std::string()));
+         "(e) the merge's and the ahead lines: " + (on.size() >= 3 ? on[1] + " | " + on[2] : std::string()));
   const auto none = ep::Lines(ep::Counters(), 30.0, P("barriers merge"));
-  Expect(none.size() == 2 && Has(none[1], "kept 0.0 (none)"), "(e) nothing counted");
+  Expect(none.size() == 2 + k294Lines && Has(none[1], "kept 0.0 (none)"), "(e) nothing counted");
 }
 
 std::string Body(const std::string& text, const std::string& head) {
@@ -388,8 +397,10 @@ void CheckTree() {
   Expect(Has(vh, "#include \"xbox360ps5/export_passes.hpp\"  // fix 293") && Has(vh, "bool ep_lines_ = false;"),
          "(f) the processor's header");
   const std::string draw = Body(vk, "bool VulkanCommandProcessor::IssueDrawInner(");
-  Expect(InOrder(draw, {"if (XE_UNLIKELY(ep_settings_.merge)) {  // fix 293: what the draw reads",
-                        "ep_reads_.push_back({vfetch_addresses[i] << 2, vfetch_sizes[i] << 2});",
+  Expect(InOrder(draw, {WITH_294("if (XE_UNLIKELY(ep_lines_)) {  // fixes 293, 294: what the draw reads",
+                                 "if (XE_UNLIKELY(ep_settings_.merge)) {  // fix 293: what the draw reads"),
+                        WITH_294("ep_reads_.push_back({vfetch_addresses[i] << 2, vfetch_sizes[i] << 2,",
+                                 "ep_reads_.push_back({vfetch_addresses[i] << 2, vfetch_sizes[i] << 2});"),
                         "if (!shared_memory_->RequestRange(vfetch_addresses[i] << 2,",
                         "const bool ep_opens = mb_batch_.empty();", "if (XE_UNLIKELY(ep_settings_.ahead)) {",
                         "if (ep_opens) {", "ep_predictor_.OnPeriodOpen();", "mb_batch_.WouldExceed(ep_all_.data(),",
@@ -401,7 +412,8 @@ void CheckTree() {
                         "mb_batch_.Add(ranges.data(), ranges.size(), xbox360ps5::frame_cost::NowNs(),",
                         "for (const mb::Piece& piece : mb_fresh_) {", "SubmitBarriers(true);",
                         "shared_memory_->SetDrawMerge(ep_settings_.merge);",
-                        "ep_writes_.push_back({range.base_address_dwords << 2, range.size_bytes});",
+                        WITH_294("ep_writes_.push_back({range.base_address_dwords << 2, range.size_bytes,",
+                                 "ep_writes_.push_back({range.base_address_dwords << 2, range.size_bytes});"),
                         "PrimitiveProcessor::ProcessedIndexBufferType::kGuestDMA) {",
                         "primitive_processing_result.guest_index_base,",
                         "pixel_shader->constant_register_map().vertex_fetch_bitmap",
