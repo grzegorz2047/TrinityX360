@@ -1,0 +1,744 @@
+diff --git a/include/xbox360ps5/gpu_time.hpp b/include/xbox360ps5/gpu_time.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/gpu_time.hpp
+@@ -0,0 +1,354 @@
++// SPDX-License-Identifier: MIT
++// Fix 290 (tools/source-1.0.2/fixes/290-gpu-time-probe.patch): where the GPU's time goes in a
++// frame. Dormant, test images: off unless gpu-time.txt in the data root says `on`.
++//
++// Fix 49 measures the GPU's busy time per submission (Halo: Reach's heavy spot: about 780 ms/s
++// at 20 frames a second, about 39 ms of GPU work a frame, which alone caps it near 25), but not
++// what inside a submission costs it. With `on`, each submission's recorded commands get GPU
++// timestamps (BOTTOM_OF_PIPE: the moment everything before it finished) at its start, before
++// every render pass begins, around every resolve and every memexport readback copy, at the
++// swap, and at its end; the time between two marks is the GPU time of the segment the first one
++// starts, named by what it is: a render pass (its render pass key and size, with the draws in
++// it), a resolve (its destination and length), the commands after a resolve, a readback copy, the
++// swap's commands. Per frame: the totals by kind and the costliest segments by name.
++//
++// The marks go into the deferred command stream (a new DeferredCommandBuffer command), so the
++// submit worker's replay (fix 134) carries them; each submission has a slot of kMarks queries in
++// one timestamp pool, reset at the stream's start (outside any render pass), read without a
++// wait once the submission completed. A slot whose earlier submission is not read yet is
++// skipped (counted), marks past kMarks are dropped (counted). Off: one bool test per mark place.
++//
++// No Xenia headers, so host checks build it (tools/check-gpu-time.cpp).
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdio>
++#include <string>
++#include <utility>
++#include <vector>
++
++#define XBOX360PS5_FIX290_GPU_TIME 1
++
++namespace xbox360ps5::gpu_time {
++
++// ---- The switch: gpu-time.txt -----------------------------------------------------------------
++//   on | off | 1 | 0     timestamps (default off)
++//   top N                the costliest segments listed (1-32, default 10)
++//   period S             the lines' window (5-600 s, default 30)
++//   for S                off by itself after S seconds (0-86400, default 600; 0 = never)
++// '#' starts a comment; words are split by blanks, tabs, CR and LF; any case.
++struct Settings {
++  bool on = false;
++  uint32_t top = 10;
++  uint32_t period_s = 30;
++  uint32_t for_s = 600;
++  uint32_t not_understood = 0;
++  bool operator==(const Settings& o) const {
++    return on == o.on && top == o.top && period_s == o.period_s && for_s == o.for_s &&
++           not_understood == o.not_understood;
++  }
++  bool operator!=(const Settings& o) const { return !(*this == o); }
++};
++
++inline bool ParseNumber(const std::string& word, uint32_t lo, uint32_t hi, uint32_t& out) {
++  if (word.empty() || word.size() > 10) return false;
++  uint64_t v = 0;
++  for (char c : word) {
++    if (c < '0' || c > '9') return false;
++    v = v * 10 + uint64_t(c - '0');
++  }
++  out = uint32_t(std::min<uint64_t>(std::max<uint64_t>(v, lo), hi));
++  return true;
++}
++
++inline Settings Parse(const char* text, size_t length) {
++  Settings s;
++  std::vector<std::string> words;
++  std::string word;
++  bool comment = false;
++  for (size_t i = 0; i <= length; ++i) {
++    const char c = i < length ? text[i] : '\n';
++    if (c == '\n' || c == '\r') comment = false;
++    if (comment) continue;
++    if (c == '#') comment = true;
++    if (c == '#' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\0') {
++      if (!word.empty()) words.push_back(word);
++      word.clear();
++      continue;
++    }
++    word += char((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
++  }
++  for (size_t i = 0; i < words.size(); ++i) {
++    const std::string& w = words[i];
++    const std::string next = i + 1 < words.size() ? words[i + 1] : std::string();
++    if (w == "on" || w == "1") {
++      s.on = true;
++    } else if (w == "off" || w == "0") {
++      s.on = false;
++    } else if (w == "top" && ParseNumber(next, 1, 32, s.top)) {
++      ++i;
++    } else if (w == "period" && ParseNumber(next, 5, 600, s.period_s)) {
++      ++i;
++    } else if (w == "for" && ParseNumber(next, 0, 86400, s.for_s)) {
++      ++i;
++    } else {
++      ++s.not_understood;
++    }
++  }
++  return s;
++}
++
++inline Settings LoadSwitch(const char* path, std::string* from) {
++  std::string text;
++  if (FILE* f = std::fopen(path, "rb")) {
++    char buffer[512];
++    size_t got;
++    while ((got = std::fread(buffer, 1, sizeof(buffer), f)) > 0 && text.size() < 65536)
++      text.append(buffer, got);
++    std::fclose(f);
++    if (from) *from = std::string(path);
++    return Parse(text.data(), text.size());
++  }
++  if (from) *from = "no gpu-time.txt (off)";
++  return Settings();
++}
++
++inline std::string SwitchLine(const Settings& s, const std::string& from, bool available) {
++  char text[384];
++  std::snprintf(text, sizeof(text),
++                "GPU time probe (fix 290): %s (GPU timestamps between render passes, resolves and "
++                "readback copies; top %u, lines every %u s, off by itself after %u s); %u words not "
++                "understood; from %s%s",
++                s.on ? "on" : "off", s.top, s.period_s, s.for_s, s.not_understood, from.c_str(),
++                available ? "" : "; no timestamps on this queue, nothing is measured");
++  return text;
++}
++
++// ---- Marks ------------------------------------------------------------------------------------
++// What the segment a mark starts is.
++enum Kind : uint8_t {
++  kStart = 0,     // the submission's first commands, before any of the below
++  kPass,          // a render pass: key = render pass key, a x b = its size
++  kResolve,       // a resolve: key = destination, a = its length
++  kAfterResolve,  // after a resolve: its readback copies and whatever comes before the next mark
++  kExportCopy,    // a memexport readback copy (fix 30's, read back at once)
++  kAfterCopy,     // after it
++  kSwap,          // the swap's commands (its passes and the guest output's)
++  kEnd,           // the submission's end (starts no segment)
++  kKinds
++};
++inline const char* KindName(uint32_t k) {
++  static const char* const names[kKinds] = {"submission starts", "passes",       "resolves",
++                                            "after resolves",    "export copies", "after copies",
++                                            "swaps",             "ends"};
++  return k < kKinds ? names[k] : "?";
++}
++struct Tag {
++  uint8_t kind = kStart;
++  uint32_t key = 0, a = 0, b = 0;
++  uint32_t draws = 0;  // draws recorded in the segment
++};
++
++inline constexpr uint32_t kSlots = 64;   // submissions in flight at most (by number)
++inline constexpr uint32_t kMarks = 512;  // marks per submission at most
++
++// The slots (GPU thread only). A submission's marks are query slot * kMarks + n.
++class Slots {
++ public:
++  Slots() : slots_(kSlots) {}
++  // At the stream's start: true and the slot if it is free (read since its last use).
++  bool Begin(uint64_t submission, uint32_t* slot_out) {
++    const uint32_t slot = uint32_t(submission % kSlots);
++    Slot& s = slots_[slot];
++    if (s.submission) {
++      ++skipped_;
++      return false;
++    }
++    s.submission = submission;
++    s.used = 0;
++    s.tags.resize(kMarks);
++    *slot_out = slot;
++    return true;
++  }
++  // A mark: its query index, or -1 when the slot is full (dropped). The draws since the last
++  // mark go to the segment that mark started.
++  int64_t Mark(uint32_t slot, const Tag& tag, uint32_t draws_since) {
++    Slot& s = slots_[slot];
++    if (s.used >= kMarks) {
++      ++dropped_;
++      if (s.used) s.tags[s.used - 1].draws += draws_since;
++      return -1;
++    }
++    if (s.used) s.tags[s.used - 1].draws += draws_since;
++    s.tags[s.used] = tag;
++    return int64_t(slot) * kMarks + s.used++;
++  }
++  // A resolve's destination, known once it is recorded: on the last tag, if it is that resolve's.
++  void SetLastResolve(uint32_t slot, uint32_t key, uint32_t a) {
++    Slot& s = slots_[slot];
++    if (!s.used || s.tags[s.used - 1].kind != kResolve) return;
++    s.tags[s.used - 1].key = key;
++    s.tags[s.used - 1].a = a;
++  }
++  // Every slot whose submission completed: `read(first_query, count, tags)` returns true once it
++  // got its timestamps (false: not ready, tried again later).
++  template <typename Read>
++  void Completed(uint64_t completed, Read&& read) {
++    for (uint32_t n = 0; n < kSlots; ++n) {
++      Slot& s = slots_[n];
++      if (!s.submission || s.submission > completed) continue;
++      if (s.used < 2 || read(n * kMarks, s.used, s.tags.data())) {
++        s.submission = 0;
++        s.used = 0;
++      }
++    }
++  }
++  // Off: forget what was not read.
++  void Clear() {
++    for (Slot& s : slots_) {
++      s.submission = 0;
++      s.used = 0;
++    }
++  }
++  uint64_t TakeSkipped() { return std::exchange(skipped_, 0); }
++  uint64_t TakeDropped() { return std::exchange(dropped_, 0); }
++  uint32_t used(uint32_t slot) const { return slots_[slot].used; }
++
++ private:
++  struct Slot {
++    uint64_t submission = 0;
++    uint32_t used = 0;
++    std::vector<Tag> tags;
++  };
++  std::vector<Slot> slots_;
++  uint64_t skipped_ = 0, dropped_ = 0;
++};
++
++// ---- The aggregate ----------------------------------------------------------------------------
++class Aggregate {
++ public:
++  void SetClock(double ns_per_tick, uint32_t valid_bits) {
++    ns_per_tick_ = ns_per_tick;
++    mask_ = valid_bits >= 64 ? ~uint64_t(0) : (uint64_t(1) << valid_bits) - 1;
++  }
++  // One submission's marks: segment n runs from mark n to mark n + 1.
++  void AddSubmission(const Tag* tags, const uint64_t* ticks, uint32_t count) {
++    ++submissions_;
++    marks_ += count;
++    for (uint32_t n = 0; n + 1 < count; ++n) {
++      const uint64_t t0 = ticks[n] & mask_, t1 = ticks[n + 1] & mask_;
++      if (t1 < t0) {
++        ++wrapped_;
++        continue;
++      }
++      const double ns = double(t1 - t0) * ns_per_tick_;
++      const Tag& tag = tags[n];
++      const uint32_t kind = tag.kind < kKinds ? tag.kind : kStart;
++      by_kind_ns_[kind] += ns;
++      total_ns_ += ns;
++      Entry& e = Find(tag);
++      e.ns += ns;
++      e.max_ns = std::max(e.max_ns, ns);
++      ++e.count;
++      e.draws += tag.draws;
++    }
++  }
++  void OnSwap() { ++frames_; }
++  void AddSkipped(uint64_t n) { skipped_ += n; }
++  void AddDropped(uint64_t n) { dropped_ += n; }
++
++  std::vector<std::string> Lines(double seconds, uint32_t top) {
++    std::vector<std::string> lines;
++    const double f = frames_ ? double(frames_) : 1.0;
++    const double ms_f = 1e-6 / f;
++    char text[1024];
++    std::snprintf(text, sizeof(text),
++                  "GPU time probe (fix 290), last %.0f s: %llu submissions timed (%llu skipped, %llu "
++                  "marks dropped, %llu segments wrapped), %llu frames, %.1f marks a submission; "
++                  "measured %.2f ms a frame; by kind, ms a frame: passes %.2f, resolves %.2f, after "
++                  "resolves %.2f, export copies %.2f, after copies %.2f, swaps %.2f, submission starts "
++                  "%.2f",
++                  seconds, U(submissions_), U(skipped_), U(dropped_), U(wrapped_), U(frames_),
++                  submissions_ ? double(marks_) / double(submissions_) : 0.0, total_ns_ * ms_f,
++                  by_kind_ns_[kPass] * ms_f, by_kind_ns_[kResolve] * ms_f,
++                  by_kind_ns_[kAfterResolve] * ms_f, by_kind_ns_[kExportCopy] * ms_f,
++                  by_kind_ns_[kAfterCopy] * ms_f, by_kind_ns_[kSwap] * ms_f, by_kind_ns_[kStart] * ms_f);
++    lines.push_back(text);
++    std::vector<const Entry*> order;
++    for (const Entry& e : entries_) order.push_back(&e);
++    std::stable_sort(order.begin(), order.end(), [](const Entry* a, const Entry* b) { return a->ns > b->ns; });
++    if (order.size() > top) order.resize(top);
++    std::string list;
++    uint32_t rank = 0;
++    for (const Entry* e : order) {
++      char item[256];
++      std::snprintf(item, sizeof(item), "%s%u) %s: %.2f ms a frame in %.1f a frame (%.0f draws a frame), longest %.2f ms",
++                    list.empty() ? "" : "; ", ++rank, Name(e->tag).c_str(), e->ns * ms_f, double(e->count) / f,
++                    double(e->draws) / f, e->max_ns * 1e-6);
++      list += item;
++    }
++    if (others_.count) {
++      char item[160];
++      std::snprintf(item, sizeof(item), "; others (over %zu names) %.2f ms a frame in %.1f a frame", kMaxEntries,
++                    others_.ns * ms_f, double(others_.count) / f);
++      list += item;
++    }
++    lines.push_back("GPU time probe (fix 290), costliest, by GPU time a frame: " + (list.empty() ? "none" : list));
++    *this = Aggregate(ns_per_tick_, mask_);
++    return lines;
++  }
++
++  static std::string Name(const Tag& tag) {
++    char text[96];
++    switch (tag.kind) {
++      case kPass:
++        std::snprintf(text, sizeof(text), "pass %08X %ux%u", tag.key, tag.a, tag.b);
++        break;
++      case kResolve:
++        std::snprintf(text, sizeof(text), "resolve to %08X, %u bytes", tag.key, tag.a);
++        break;
++      case kExportCopy:
++        std::snprintf(text, sizeof(text), "export copy of %08X, %u bytes", tag.key, tag.a);
++        break;
++      default:
++        std::snprintf(text, sizeof(text), "%s", KindName(tag.kind));
++        break;
++    }
++    return text;
++  }
++  double total_ns() const { return total_ns_; }
++  static constexpr size_t kMaxEntries = 256;
++
++  Aggregate() = default;
++
++ private:
++  Aggregate(double ns_per_tick, uint64_t mask) : ns_per_tick_(ns_per_tick), mask_(mask) {}
++  static unsigned long long U(uint64_t v) { return static_cast<unsigned long long>(v); }
++  struct Entry {
++    Tag tag;
++    double ns = 0, max_ns = 0;
++    uint64_t count = 0, draws = 0;
++  };
++  // Segments with the same name are one entry (draws are not part of the name).
++  Entry& Find(const Tag& tag) {
++    for (Entry& e : entries_)
++      if (e.tag.kind == tag.kind && e.tag.key == tag.key && e.tag.a == tag.a && e.tag.b == tag.b) return e;
++    if (entries_.size() < kMaxEntries) {
++      entries_.emplace_back();
++      entries_.back().tag = tag;
++      entries_.back().tag.draws = 0;
++      return entries_.back();
++    }
++    return others_;
++  }
++  double ns_per_tick_ = 1.0;
++  uint64_t mask_ = ~uint64_t(0);
++  std::vector<Entry> entries_;
++  Entry others_;
++  double by_kind_ns_[kKinds] = {};
++  double total_ns_ = 0;
++  uint64_t submissions_ = 0, marks_ = 0, wrapped_ = 0, frames_ = 0, skipped_ = 0, dropped_ = 0;
++};
++
++}  // namespace xbox360ps5::gpu_time
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/deferred_command_buffer.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/deferred_command_buffer.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/deferred_command_buffer.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/deferred_command_buffer.h
+@@ -215,6 +215,16 @@ class DeferredCommandBuffer {
+     args.query_count = query_count;
+   }
+ 
++  // Xbox360PS5, fix 290: a GPU timestamp (the GPU time probe's marks).
++  void CmdVkWriteTimestamp(VkPipelineStageFlagBits pipeline_stage,
++                           VkQueryPool query_pool, uint32_t query) {
++    auto& args = *reinterpret_cast<ArgsVkWriteTimestamp*>(
++        WriteCommand(Command::kVkWriteTimestamp, sizeof(ArgsVkWriteTimestamp)));
++    args.pipeline_stage = pipeline_stage;
++    args.query_pool = query_pool;
++    args.query = query;
++  }
++
+   void CmdClearAttachmentsEmplace(uint32_t attachment_count,
+                                   VkClearAttachment*& attachments_out,
+                                   uint32_t rect_count,
+@@ -506,6 +516,7 @@ class DeferredCommandBuffer {
+     kVkEndQuery,
+     kVkCopyQueryPoolResults,
+     kVkResetQueryPool,
++    kVkWriteTimestamp,  // fix 290
+     kVkBeginConditionalRenderingEXT,
+     kVkEndConditionalRenderingEXT,
+     kVkClearAttachments,
+@@ -614,6 +625,12 @@ class DeferredCommandBuffer {
+     uint32_t query_count;
+   };
+ 
++  struct ArgsVkWriteTimestamp {  // fix 290
++    VkPipelineStageFlagBits pipeline_stage;
++    VkQueryPool query_pool;
++    uint32_t query;
++  };
++
+   struct ArgsVkClearAttachments {
+     uint32_t attachment_count;
+     uint32_t rect_count;
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/deferred_command_buffer.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/deferred_command_buffer.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/deferred_command_buffer.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/deferred_command_buffer.cc
+@@ -165,6 +165,11 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
+         dfn.vkCmdResetQueryPool(command_buffer, args.query_pool,
+                                 args.first_query, args.query_count);
+       } break;
++      case Command::kVkWriteTimestamp: {  // fix 290
++        auto& args = *reinterpret_cast<const ArgsVkWriteTimestamp*>(stream);
++        dfn.vkCmdWriteTimestamp(command_buffer, args.pipeline_stage,
++                                args.query_pool, args.query);
++      } break;
+       case Command::kVkBeginConditionalRenderingEXT: {
+         auto& args =
+             *reinterpret_cast<const ArgsVkBeginConditionalRenderingEXT*>(
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+@@ -63,6 +63,7 @@
+ #include "xbox360ps5/memexport_touch_probe.hpp"  // fix 277
+ #include "xbox360ps5/memexport_wait_touch.hpp"  // fix 278
+ #include "xbox360ps5/readback_touch.hpp"  // fix 289
++#include "xbox360ps5/gpu_time.hpp"  // fix 290
+ #endif
+ #include "xbox360ps5/draw_memo.hpp"  // fix 268
+ 
+@@ -626,6 +627,13 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   void ExportReadbackRefresh();
+   void ExportReadbackAfterSync(uint64_t shader, uint8_t reason);
+   void ExportReadbackSelftest(uint32_t address);
++  // Fix 290 (xbox360ps5/gpu_time.hpp): GPU timestamps between the submission's render passes,
++  // resolves and readback copies. Off unless gpu-time.txt says on.
++  void GpuTimeRefresh();
++  void GpuTimeBegin();
++  void GpuTimeMark(uint8_t kind, uint32_t key, uint32_t a, uint32_t b);
++  void GpuTimeEnd();
++  void GpuTimeReadCompleted();
+   // Fix 278 (xbox360ps5/memexport_wait_touch.hpp): a sync point the guest learns of progress
+   // from does not close the period; its pages are watched and the first touch waits.
+   bool MemexportDefer(uint32_t cause, uint32_t address, uint32_t length);
+@@ -1339,6 +1347,20 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   bool mb_no_room_logged_ = false;  // an export that did not fit the snapshot room
+   uint64_t mb_held_back_seen_ = 0;
+   std::string mb_from_;
++  // Fix 290 (GPU thread): the GPU time probe. gt_active_: this submission is being marked.
++  VkQueryPool gt_pool_ = VK_NULL_HANDLE;
++  double gt_ns_per_tick_ = 0;
++  uint32_t gt_valid_bits_ = 0;
++  bool gt_on_ = false;
++  bool gt_logged_ = false;
++  bool gt_expired_ = false;
++  bool gt_active_ = false;
++  uint32_t gt_slot_ = 0;
++  uint32_t gt_draws_ = 0;
++  xbox360ps5::gpu_time::Settings gt_file_settings_, gt_settings_;
++  xbox360ps5::gpu_time::Slots gt_slots_;
++  xbox360ps5::gpu_time::Aggregate gt_aggregate_;
++  std::chrono::steady_clock::time_point gt_checked_, gt_summary_, gt_since_;
+   // Fix 289 (GPU thread): the export readback probe and `small batch`.
+   bool rp_on_ = false;
+   bool rp_logged_ = false;
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -1943,6 +1943,11 @@ bool VulkanCommandProcessor::SetupContext() {
+         frame_cost_query_pool_ = VK_NULL_HANDLE;
+       }
+     }
++    if (valid_bits && period > 0.0f && dfn.vkCmdWriteTimestamp &&
++        dfn.vkGetQueryPoolResults && dfn.vkCreateQueryPool) {
++      gt_ns_per_tick_ = period;  // fix 290: its pool is made when it is switched on
++      gt_valid_bits_ = valid_bits;
++    }
+     if (frame_cost_query_pool_ != VK_NULL_HANDLE) {
+       frame_cost_gpu_busy_.SetPeriod(period, valid_bits);
+       frame_cost_slot_submission_.fill(0);
+@@ -2438,6 +2443,14 @@ void VulkanCommandProcessor::ShutdownContext() {
+     frame_cost_query_pool_ = VK_NULL_HANDLE;
+     xbox360ps5::frame_cost::timestamps = false;
+   }
++  if (gt_pool_ != VK_NULL_HANDLE) {  // fix 290
++    GetVulkanDevice()->functions().vkDestroyQueryPool(GetVulkanDevice()->device(), gt_pool_,
++                                                      nullptr);
++    gt_pool_ = VK_NULL_HANDLE;
++    gt_on_ = false;
++    gt_active_ = false;
++    gt_slots_.Clear();
++  }
+ #endif
+ 
+   ShutdownQueryResources();
+@@ -4464,6 +4477,11 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
+   if (!BeginSubmission(true)) {
+     return;
+   }
++#if XE_PLATFORM_PS5
++  if (XE_UNLIKELY(gt_active_)) {
++    GpuTimeMark(xbox360ps5::gpu_time::kSwap, 0, 0, 0);  // fix 290
++  }
++#endif
+ 
+   // Obtaining the actual front buffer size to pass to RefreshGuestOutput,
+   // resolution-scaled if it's a resolve destination, or not otherwise.
+@@ -5072,6 +5090,12 @@ void VulkanCommandProcessor::SubmitBarriersAndEnterRenderTargetCacheRenderPass(
+   if (host_query_pool_ && host_query_pool_->has_dirty_counters()) {
+     host_query_pool_->FlushCounterClears(deferred_command_buffer_);
+   }
++#if XE_PLATFORM_PS5
++  if (XE_UNLIKELY(gt_active_)) {  // fix 290: the pass's segment starts
++    GpuTimeMark(xbox360ps5::gpu_time::kPass, framebuffer->render_pass_key.key,
++                framebuffer->host_extent.width, framebuffer->host_extent.height);
++  }
++#endif
+   current_render_pass_ = render_pass;
+   current_framebuffer_ = framebuffer;
+   VkRenderPassBeginInfo render_pass_begin_info;
+@@ -5480,6 +5504,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
+                                 std::memory_order_relaxed))) {
+     MemexportWaitTouchServe(false);  // fix 278: a waiting thread's close, or the switch-off
+   }
++  if (XE_UNLIKELY(gt_active_)) {
++    ++gt_draws_;  // fix 290: the draws in the segment
++  }
+   // Fix 134: once the recorded commands reach the chunk size, the submission ends before this
+   // draw (handed to the worker in mode 1, submitted here in mode 2).
+   // Fix 288: with "room" in async-submit.txt, in mode 1 only while the worker has room
+@@ -6913,6 +6940,15 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+         // copy, not only pending (see the resolve readback in IssueCopy).
+         SubmitBarriers(true);
+ 
++#if XE_PLATFORM_PS5
++        if (XE_UNLIKELY(gt_active_)) {  // fix 290: the readback copy's segment
++          GpuTimeMark(xbox360ps5::gpu_time::kExportCopy,
++                      memexport_ranges_.empty()
++                          ? 0
++                          : memexport_ranges_.front().base_address_dwords << 2,
++                      uint32_t(memexport_total_bytes), 0);
++        }
++#endif
+         // Copy each memexport range to the readback buffer.
+         uint32_t readback_buffer_offset = 0;
+         for (const draw_util::MemExportRange& memexport_range :
+@@ -6933,6 +6969,11 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+             VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+             VK_ACCESS_HOST_READ_BIT);
+         SubmitBarriers(true);
++#if XE_PLATFORM_PS5
++        if (XE_UNLIKELY(gt_active_)) {
++          GpuTimeMark(xbox360ps5::gpu_time::kAfterCopy, 0, 0, 0);  // fix 290
++        }
++#endif
+ 
+         // Wait for GPU to finish (SYNCHRONIZATION STALL)
+ #if XE_PLATFORM_PS5
+@@ -7357,6 +7398,11 @@ bool VulkanCommandProcessor::IssueCopy() {
+   reg::RB_COPY_DEST_INFO copy_dest_info;
+   bool is_scaled;
+   DrawMemoForgetTargets();  // fix 270: the resolve changes the render targets' state
++#if XE_PLATFORM_PS5
++  if (XE_UNLIKELY(gt_active_)) {
++    GpuTimeMark(xbox360ps5::gpu_time::kResolve, 0, 0, 0);  // fix 290
++  }
++#endif
+   if (!render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_,
+                                      written_address, written_length,
+                                      &copy_dest_info, &is_scaled)) {
+@@ -7368,6 +7414,10 @@ bool VulkanCommandProcessor::IssueCopy() {
+     return false;
+   }
+ #if XE_PLATFORM_PS5
++  if (XE_UNLIKELY(gt_active_)) {  // fix 290: the resolve's name, then what follows it
++    gt_slots_.SetLastResolve(gt_slot_, written_address, written_length);
++    GpuTimeMark(xbox360ps5::gpu_time::kAfterResolve, 0, 0, 0);
++  }
+   // Fix 235: the destination foreseen above missed pending bytes (never expected): the
+   // close's copy now holds the resolve's bytes, so batching stops for this run. The close
+   // ends the submission, which the resolve's downscale and readback below record into, so
+@@ -9770,6 +9820,128 @@ void VulkanCommandProcessor::MemexportWaitTouchRefresh() {
+ }
+ 
+ // The ring into the tracker; the selftest's verdict when it is known.
++// Fix 290 (xbox360ps5/gpu_time.hpp): the GPU time probe. At a submission's start (its stream is
++// empty, no render pass is open): its slot's queries are reset in the stream and the first mark
++// written. Every mark is a BOTTOM_OF_PIPE timestamp in the stream (the worker replays it too).
++void VulkanCommandProcessor::GpuTimeBegin() {
++  gt_active_ = false;
++  if (!gt_on_ || gt_pool_ == VK_NULL_HANDLE) {
++    return;
++  }
++  GpuTimeReadCompleted();
++  if (!gt_slots_.Begin(GetCurrentSubmission(), &gt_slot_)) {
++    return;  // its slot's earlier submission is not read yet: this one is skipped
++  }
++  deferred_command_buffer_.CmdVkResetQueryPool(gt_pool_, gt_slot_ * xbox360ps5::gpu_time::kMarks,
++                                               xbox360ps5::gpu_time::kMarks);
++  gt_active_ = true;
++  gt_draws_ = 0;
++  GpuTimeMark(xbox360ps5::gpu_time::kStart, 0, 0, 0);
++}
++
++void VulkanCommandProcessor::GpuTimeMark(uint8_t kind, uint32_t key, uint32_t a, uint32_t b) {
++  xbox360ps5::gpu_time::Tag tag;
++  tag.kind = kind;
++  tag.key = key;
++  tag.a = a;
++  tag.b = b;
++  const int64_t query = gt_slots_.Mark(gt_slot_, tag, gt_draws_);
++  gt_draws_ = 0;
++  if (query >= 0) {
++    deferred_command_buffer_.CmdVkWriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gt_pool_,
++                                                 uint32_t(query));
++  }
++}
++
++void VulkanCommandProcessor::GpuTimeEnd() {
++  GpuTimeMark(xbox360ps5::gpu_time::kEnd, 0, 0, 0);
++  gt_active_ = false;
++}
++
++// The completed submissions' timestamps, without a wait (not ready: tried again later).
++void VulkanCommandProcessor::GpuTimeReadCompleted() {
++  if (gt_pool_ == VK_NULL_HANDLE) {
++    return;
++  }
++  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
++  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
++  const VkDevice device = vulkan_device->device();
++  uint64_t ticks[xbox360ps5::gpu_time::kMarks];
++  gt_slots_.Completed(GetCompletedSubmission(), [&](uint32_t first, uint32_t count,
++                                                    const xbox360ps5::gpu_time::Tag* tags) {
++    const VkResult result =
++        dfn.vkGetQueryPoolResults(device, gt_pool_, first, count, sizeof(uint64_t) * count, ticks,
++                                  sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
++    if (result == VK_SUCCESS) {
++      gt_aggregate_.AddSubmission(tags, ticks, count);
++      return true;
++    }
++    return result != VK_NOT_READY;  // an error: given up
++  });
++}
++
++// The switch at most once a second (logged at each change), the pool when first on, and the
++// lines every period.
++void VulkanCommandProcessor::GpuTimeRefresh() {
++  namespace gt = xbox360ps5::gpu_time;
++  const auto now = std::chrono::steady_clock::now();
++  if (gt_logged_ && now - gt_checked_ < std::chrono::seconds(1)) {
++    return;
++  }
++  gt_checked_ = now;
++  std::string from;
++  const gt::Settings next = gt::LoadSwitch(XBOX360PS5_DATA_ROOT "/gpu-time.txt", &from);
++  if (!gt_logged_ || next != gt_file_settings_) {
++    const bool was_on = gt_settings_.on && !gt_expired_;
++    gt_file_settings_ = next;
++    gt_settings_ = next;
++    gt_expired_ = false;
++    if (gt_settings_.on && gt_pool_ == VK_NULL_HANDLE && gt_ns_per_tick_ > 0) {
++      const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
++      VkQueryPoolCreateInfo pool_info = {};
++      pool_info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
++      pool_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
++      pool_info.queryCount = gt::kSlots * gt::kMarks;
++      if (vulkan_device->functions().vkCreateQueryPool(vulkan_device->device(), &pool_info,
++                                                       nullptr, &gt_pool_) != VK_SUCCESS) {
++        gt_pool_ = VK_NULL_HANDLE;
++      }
++    }
++    XELOGW("{}", gt::SwitchLine(gt_settings_, from, gt_pool_ != VK_NULL_HANDLE || !gt_settings_.on));
++    if (gt_settings_.on && !was_on) {
++      gt_since_ = now;
++      gt_summary_ = now;
++      gt_slots_.Clear();
++      gt_aggregate_ = gt::Aggregate();
++      gt_aggregate_.SetClock(gt_ns_per_tick_, gt_valid_bits_);
++    }
++    gt_logged_ = true;
++  }
++  if (gt_settings_.on && gt_settings_.for_s &&
++      now - gt_since_ >= std::chrono::seconds(gt_settings_.for_s)) {
++    gt_settings_.on = false;
++    gt_expired_ = true;
++    XELOGW("GPU time probe (fix 290): off by itself after {} s (\"for\"); change gpu-time.txt to "
++           "measure again",
++           gt_settings_.for_s);
++  }
++  gt_on_ = gt_settings_.on && gt_pool_ != VK_NULL_HANDLE;
++  if (!gt_on_) {
++    return;
++  }
++  GpuTimeReadCompleted();
++  const double window = std::chrono::duration<double>(now - gt_summary_).count();
++  if (window < double(gt_settings_.period_s)) {
++    return;
++  }
++  gt_aggregate_.AddSkipped(gt_slots_.TakeSkipped());
++  gt_aggregate_.AddDropped(gt_slots_.TakeDropped());
++  for (const std::string& line : gt_aggregate_.Lines(window, gt_settings_.top)) {
++    XELOGW("{}", line);
++  }
++  gt_summary_ = now;
++}
++
+ // Fix 289 (xbox360ps5/readback_touch.hpp): right after an export read back at once is in guest
+ // memory, its ranges get one-shot read watches only the probes hear (fix 277's arming); fix
+ // 277's ring brings the first touch, attributed to this place (before or after the next swap).
+@@ -10988,6 +11160,9 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+     // the end of the submission (when async pipeline object creation requests
+     // are fulfilled).
+     deferred_command_buffer_.Reset();
++#if XE_PLATFORM_PS5
++    GpuTimeBegin();  // fix 290: the slot's reset and the first mark
++#endif
+ 
+     // Reset cached state of the command buffer.
+     dynamic_viewport_update_needed_ = true;
+@@ -11195,6 +11370,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+   MemexportWaitTouchRefresh();  // fix 278: the switch and lines
+   DrawMemoRefresh();  // fix 268: the switch and the line
+   GpuSplitRefresh();  // fix 286
++  GpuTimeRefresh();  // fix 290
+   if (submission_open_) {
+     mb_exports_in_submission_ = 0;
+     mb_submission_end_ns_ = xbox360ps5::frame_cost::NowNs();
+@@ -11285,6 +11461,9 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+     uniform_buffer_pool_->FlushWrites();
+ 
+ #if XE_PLATFORM_PS5
++    if (XE_UNLIKELY(gt_active_)) {
++      GpuTimeEnd();  // fix 290: the last mark, after the render pass ended
++    }
+     frame_cost_submit.Mark(xbox360ps5::frame_cost::kSubmitPrepare);  // fix 130
+ #endif
+     // Submit sparse binds earlier, before executing the deferred command
+@@ -11539,6 +11718,9 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+     if (XE_UNLIKELY(rp_on_)) {
+       rp_tracker_.OnSwap(xbox360ps5::frame_cost::NowNs());  // fix 289: the frame's end
+     }
++    if (XE_UNLIKELY(gt_on_)) {
++      gt_aggregate_.OnSwap();  // fix 290: a frame
++    }
+     // Fix 117f: at 2x under memory pressure, the render target cache is
+     // trimmed at most every 10 s, once the GPU is idle at the end of a frame.
+     // Fix 117g: only the targets that own no EDRAM data, are not bound and

@@ -319,6 +319,8 @@ checks=(
   check-gpu-split.cpp              # fixes 286 and 286b
   check-present-gate.cpp           # fix 287
   check-async-room-gate.cpp        # fix 288
+  check-export-readback-touch.cpp  # fix 289
+  check-gpu-time.cpp               # fix 290
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -622,6 +624,8 @@ declare -A fix_of=(
   [check-gpu-split.cpp]=286
   [check-present-gate.cpp]=287
   [check-async-room-gate.cpp]=288
+  [check-export-readback-touch.cpp]=289
+  [check-gpu-time.cpp]=290
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
 # line in build/fix-checks/<check>.includes for compile-one.sh.

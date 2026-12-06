@@ -1,0 +1,709 @@
+diff --git a/include/xbox360ps5/readback_touch.hpp b/include/xbox360ps5/readback_touch.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/readback_touch.hpp
+@@ -0,0 +1,417 @@
++// SPDX-License-Identifier: MIT
++// Fix 289 (tools/source-1.0.2/fixes/289-export-readback-touch.patch): the memory exports read
++// back at once, and whether the CPU reads them in the same frame.
++//
++// Halo: Reach at its heavy spot (1.0.10-work-fix288): every period of fix 235 closes at a "sync
++// readback", and the GPU thread drains the submit worker and waits for the GPU 4 times a frame
++// (80/s, 210-225 ms/s draining plus about 100 ms/s waiting): 3 small exports a frame read back at
++// once (fix 30: small exports always are) and the period the first of them closes. Fix 278 keeps
++// every other sync point from waiting; these are the ones left.
++//
++// Two parts, both dormant unless `export-readback.txt` in the data root switches them:
++//  - The probe (`probe on`): after each export read back at once (small, the option, or a
++//    learned one not batched), its bytes get one-shot read watches only the probes hear (fix
++//    277's arming and fault ring), and the first CPU access is attributed to it: before the next
++//    swap (the same frame), only after it, or not before the next readback of the same place
++//    (8 swaps at most). By place (the exporting shader and the range), with the delay to the
++//    first touch, the threads and the guest code that touched it. It decides whether the CPU
++//    needs these bytes in the same frame.
++//  - `small batch`: a small export joins fix 235's period like a learned one (the guest cannot
++//    see exported bytes before a sync point, the premise of fix 235), unless it overlaps bytes
++//    already pending (then it is read back at once, as today); the touchy, size and snapshot
++//    room rules are fix 235's. While fix 278 defers, its bytes are watched like the period's
++//    others: the first CPU access waits for the close, and nothing waits if the CPU does not
++//    look. `small sync` (the default): read back at once, as before.
++//
++// No Xenia headers beyond fix 277's ring, so host checks build it
++// (tools/check-export-readback-touch.cpp).
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <vector>
++
++#include "xbox360ps5/memexport_touch_probe.hpp"
++
++#define XBOX360PS5_FIX289_READBACK_TOUCH 1
++
++namespace xbox360ps5::readback_touch {
++
++namespace mt = xbox360ps5::memexport_touch;
++
++// ---- The switch: export-readback.txt ---------------------------------------------------------
++//   probe on|off|1|0     count the CPU's touches of exports read back at once (default off)
++//   small batch|sync     small exports join fix 235's period (batch) or are read back at once
++//                        (sync, the default)
++//   for S                the probe switches off by itself after S seconds (0-86400, default
++//                        600; 0 = never); `small` stays as set
++//   period S             the lines' window (5-600 s, default 30)
++//   selftest N           a new N: a host thread reads inside the next armed readback once
++// '#' starts a comment; words are split by blanks, tabs, CR and LF; any case.
++struct Settings {
++  bool probe = false;
++  bool small_batch = false;
++  uint32_t for_s = 600;
++  uint32_t period_s = 30;
++  uint32_t selftest = 0;
++  uint32_t not_understood = 0;
++  bool operator==(const Settings& o) const {
++    return probe == o.probe && small_batch == o.small_batch && for_s == o.for_s &&
++           period_s == o.period_s && selftest == o.selftest && not_understood == o.not_understood;
++  }
++  bool operator!=(const Settings& o) const { return !(*this == o); }
++};
++
++inline bool ParseNumber(const std::string& word, uint32_t lo, uint32_t hi, uint32_t& out) {
++  if (word.empty() || word.size() > 10) return false;
++  uint64_t v = 0;
++  for (char c : word) {
++    if (c < '0' || c > '9') return false;
++    v = v * 10 + uint64_t(c - '0');
++  }
++  out = uint32_t(std::min<uint64_t>(std::max<uint64_t>(v, lo), hi));
++  return true;
++}
++
++inline Settings Parse(const char* text, size_t length) {
++  Settings s;
++  std::vector<std::string> words;
++  std::string word;
++  bool comment = false;
++  for (size_t i = 0; i <= length; ++i) {
++    const char c = i < length ? text[i] : '\n';
++    if (c == '\n' || c == '\r') comment = false;
++    if (comment) continue;
++    if (c == '#') comment = true;
++    if (c == '#' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\0') {
++      if (!word.empty()) words.push_back(word);
++      word.clear();
++      continue;
++    }
++    word += char((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
++  }
++  for (size_t i = 0; i < words.size(); ++i) {
++    const std::string& w = words[i];
++    const std::string next = i + 1 < words.size() ? words[i + 1] : std::string();
++    if (w == "probe" && (next == "on" || next == "1")) {
++      s.probe = true;
++      ++i;
++    } else if (w == "probe" && (next == "off" || next == "0")) {
++      s.probe = false;
++      ++i;
++    } else if (w == "small" && next == "batch") {
++      s.small_batch = true;
++      ++i;
++    } else if (w == "small" && next == "sync") {
++      s.small_batch = false;
++      ++i;
++    } else if (w == "for" && ParseNumber(next, 0, 86400, s.for_s)) {
++      ++i;
++    } else if (w == "period" && ParseNumber(next, 5, 600, s.period_s)) {
++      ++i;
++    } else if (w == "selftest" && ParseNumber(next, 0, 1000000, s.selftest)) {
++      ++i;
++    } else {
++      ++s.not_understood;
++    }
++  }
++  return s;
++}
++
++// The file (absent: the defaults, both off); `from` names it or says it is absent.
++inline Settings LoadSwitch(const char* path, std::string* from) {
++  std::string text;
++  if (FILE* f = std::fopen(path, "rb")) {
++    char buffer[1024];
++    size_t got;
++    while ((got = std::fread(buffer, 1, sizeof(buffer), f)) > 0 && text.size() < 65536)
++      text.append(buffer, got);
++    std::fclose(f);
++    if (from) *from = std::string(path);
++    return Parse(text.data(), text.size());
++  }
++  if (from) *from = "no export-readback.txt (the defaults)";
++  return Settings();
++}
++
++inline std::string SwitchLine(const Settings& s, const std::string& from) {
++  char text[512];
++  std::snprintf(text, sizeof(text),
++                "Export readback (fix 289): probe %s (touches of exports read back at once; off by "
++                "itself after %u s, lines every %u s, selftest %u); small exports %s; %u words not "
++                "understood; from %s",
++                s.probe ? "on" : "off", s.for_s, s.period_s, s.selftest,
++                s.small_batch ? "join fix 235's period (batch)" : "read back at once (sync, as before)",
++                s.not_understood, from.c_str());
++  return text;
++}
++
++// ---- `small batch`: whether a small export joins the period -----------------------------------
++// `small_export`: fix 30 reads it back for its size (not for the option); `option_on`: the
++// "read back exports" option (everything read back at once, as the user asked); `batch_on`: fix
++// 235 batches now (on, not latched); `overlaps_pending`: a range of it overlaps bytes already
++// pending in the period (refreshing it from guest memory would lose them).
++inline bool SmallJoinsBatch(const Settings& s, bool small_export, bool option_on, bool batch_on,
++                            bool overlaps_pending) {
++  return s.small_batch && small_export && !option_on && batch_on && !overlaps_pending;
++}
++
++// ---- The probe's tracker (GPU thread only) ----------------------------------------------------
++enum Reason : uint8_t { kSmall = 0, kOption = 1, kLearned = 2, kReasons = 3 };
++inline const char* ReasonName(uint32_t r) {
++  static const char* const names[kReasons] = {"small", "option", "learned"};
++  return r < kReasons ? names[r] : "?";
++}
++inline constexpr uint32_t kMaxSites = 16;     // places by shader and range; more: "others"
++inline constexpr uint32_t kRetireSwaps = 8;  // untouched after this many swaps
++inline constexpr uint32_t kBuckets = 7;
++inline uint32_t Bucket(uint64_t ns) {
++  return ns <= 50000      ? 0
++         : ns <= 200000   ? 1
++         : ns <= 1000000  ? 2
++         : ns <= 4000000  ? 3
++         : ns <= 16000000 ? 4
++         : ns <= 50000000 ? 5
++                          : 6;
++}
++inline uint64_t PageOf(uint32_t address) { return address >> 14; }  // 16 KiB host pages
++
++struct Counts {
++  uint64_t readbacks = 0, same_frame = 0, later = 0, untouched = 0, page_only = 0;
++  uint64_t reads[mt::kThreadKinds] = {}, writes[mt::kThreadKinds] = {};
++  uint64_t buckets[kBuckets] = {};
++  void Add(const Counts& o) {
++    readbacks += o.readbacks;
++    same_frame += o.same_frame;
++    later += o.later;
++    untouched += o.untouched;
++    page_only += o.page_only;
++    for (uint32_t k = 0; k < mt::kThreadKinds; ++k) {
++      reads[k] += o.reads[k];
++      writes[k] += o.writes[k];
++    }
++    for (uint32_t b = 0; b < kBuckets; ++b) buckets[b] += o.buckets[b];
++  }
++};
++struct PcCount {
++  uint64_t pc = 0;
++  uint64_t reads = 0, writes = 0;
++};
++struct Site {
++  uint64_t shader = 0;
++  uint32_t start = 0, length = 0;
++  uint8_t reason = kSmall;
++  Counts c;
++  std::array<PcCount, 4> pcs{};
++  // The readback armed now (one at a time: the next readback of the place retires it).
++  bool armed = false, touched = false, page_touched = false;
++  uint64_t armed_ns = 0, swap_ns = 0;
++  uint32_t swaps = 0;
++  std::vector<std::pair<uint32_t, uint32_t>> ranges;  // the armed ranges (start, length)
++};
++
++class Tracker {
++ public:
++  // A readback done at once: retire the place's earlier one, arm this one.
++  void OnReadback(uint64_t shader, const std::vector<std::pair<uint32_t, uint32_t>>& ranges,
++                  uint8_t reason, uint64_t now_ns) {
++    if (ranges.empty()) return;
++    ++reasons_[reason < kReasons ? reason : kSmall];
++    Site& site = Find(shader, ranges.front().first, ranges.front().second, reason);
++    if (site.armed) Retire(site);
++    ++site.c.readbacks;
++    site.armed = true;
++    site.touched = site.page_touched = false;
++    site.armed_ns = now_ns;
++    site.swap_ns = 0;
++    site.swaps = 0;
++    site.ranges = ranges;
++    ++armed_;
++  }
++  void OnSwap(uint64_t now_ns) {
++    for (Site* site : All()) {
++      if (!site->armed) continue;
++      if (!site->swap_ns) site->swap_ns = now_ns;
++      if (++site->swaps >= kRetireSwaps) Retire(*site);
++    }
++  }
++  // A fault from fix 277's ring: the first inside touch of an armed readback counts once.
++  void OnEvent(const mt::Event& e) {
++    const uint32_t kind = e.kind < mt::kThreadKinds ? e.kind : mt::kHost;
++    for (Site* site_pointer : All()) {
++      Site& site = *site_pointer;
++      if (!site.armed || site.touched) continue;
++      bool inside = false, page = false;
++      for (const auto& r : site.ranges) {
++        inside = inside || (e.address >= r.first && e.address - r.first < r.second);
++        page = page || (PageOf(e.address) >= PageOf(r.first) &&
++                        PageOf(e.address) <= PageOf(r.first + (r.second ? r.second - 1 : 0)));
++      }
++      if (inside) {
++        site.touched = true;
++        const bool same_frame = !site.swap_ns || e.ns < site.swap_ns;
++        ++(same_frame ? site.c.same_frame : site.c.later);
++        ++site.c.buckets[Bucket(e.ns >= site.armed_ns ? e.ns - site.armed_ns : 0)];
++        ++(e.write ? site.c.writes[kind] : site.c.reads[kind]);
++        if (e.host_pc) NotePc(site, e.host_pc, e.write != 0);
++        if (selftest_address_ && e.address == selftest_address_ && kind == mt::kHost) {
++          selftest_seen_ = true;
++        }
++      } else if (page) {
++        site.page_touched = true;
++      }
++    }
++  }
++  void AddDrops(uint64_t drops) { drops_ += drops; }
++  void NoteSmallBatched() { ++small_batched_; }
++  void NoteSmallKeptForOverlap() { ++small_kept_overlap_; }
++  void ArmSelftest(uint32_t address) {
++    selftest_address_ = address;
++    selftest_seen_ = false;
++    selftest_armed_ = true;
++  }
++  // The selftest's verdict once (after its read had time): empty until then.
++  std::string TakeSelftestLine() {
++    if (!selftest_armed_ || !selftest_seen_) return std::string();
++    selftest_armed_ = false;
++    char text[192];
++    std::snprintf(text, sizeof(text),
++                  "Export readback probe (fix 289): selftest seen: a host read inside %08X, the "
++                  "detector works",
++                  selftest_address_);
++    return text;
++  }
++  bool selftest_pending() const { return selftest_armed_; }
++
++  // The lines since the last ones; `map_pc` names a host PC (guest address and function).
++  template <typename MapPc>
++  std::vector<std::string> Lines(double seconds, MapPc&& map_pc) {
++    std::vector<std::string> lines;
++    const double s = seconds > 0 ? seconds : 1;
++    Counts all;
++    for (Site& site : sites_) all.Add(site.c);
++    all.Add(overflow_.c);
++    char text[768];
++    std::snprintf(
++        text, sizeof(text),
++        "Export readback probe (fix 289), last %.0f s: %llu read back at once (small %llu, option "
++        "%llu, learned %llu), %llu armed; the CPU inside their bytes: before the next swap %llu, "
++        "only after it %llu, untouched until the place's next readback %llu (its 16 KiB pages only "
++        "%llu); first touch after the readback: <=50 us %llu, 50-200 us %llu, 0.2-1 ms %llu, 1-4 ms "
++        "%llu, 4-16 ms %llu, 16-50 ms %llu, >50 ms %llu; reads guest %llu host %llu GPU %llu, writes "
++        "guest %llu host %llu GPU %llu; small exports batched %llu (kept at once over pending bytes "
++        "%llu); ring drops %llu",
++        seconds, U(all.readbacks), U(reasons_[kSmall]), U(reasons_[kOption]), U(reasons_[kLearned]),
++        U(armed_), U(all.same_frame), U(all.later), U(all.untouched), U(all.page_only),
++        U(all.buckets[0]), U(all.buckets[1]), U(all.buckets[2]), U(all.buckets[3]), U(all.buckets[4]),
++        U(all.buckets[5]), U(all.buckets[6]), U(all.reads[mt::kGuest]), U(all.reads[mt::kHost]),
++        U(all.reads[mt::kGpu]), U(all.writes[mt::kGuest]), U(all.writes[mt::kHost]),
++        U(all.writes[mt::kGpu]), U(small_batched_), U(small_kept_overlap_), U(drops_));
++    lines.push_back(text);
++    std::vector<const Site*> order;
++    for (const Site& site : sites_)
++      if (site.c.readbacks || site.c.same_frame || site.c.later || site.c.untouched) order.push_back(&site);
++    std::stable_sort(order.begin(), order.end(),
++                     [](const Site* a, const Site* b) { return a->c.readbacks > b->c.readbacks; });
++    if (order.size() > 6) order.resize(6);
++    for (const Site* site : order) {
++      std::string who;
++      for (const PcCount& p : site->pcs) {
++        if (!p.pc) continue;
++        who += (who.empty() ? "" : "; ") + map_pc(p.pc) + " r " + std::to_string(p.reads) + " w " +
++               std::to_string(p.writes);
++      }
++      std::snprintf(text, sizeof(text),
++                    "Export readback probe (fix 289), place: shader %016llX at %08X, %u bytes (%s): "
++                    "%.1f/s; before the next swap %llu, only after it %llu, untouched %llu (pages "
++                    "only %llu); who touched inside: %s",
++                    U(site->shader), site->start, site->length, ReasonName(site->reason),
++                    double(site->c.readbacks) / s, U(site->c.same_frame), U(site->c.later),
++                    U(site->c.untouched), U(site->c.page_only), who.empty() ? "nobody" : who.c_str());
++      lines.push_back(text);
++    }
++    const Counts& others = overflow_.c;
++    if (others.readbacks) {
++      std::snprintf(text, sizeof(text),
++                    "Export readback probe (fix 289), %llu readbacks at more than %u places: before "
++                    "the next swap %llu, only after it %llu, untouched %llu",
++                    U(others.readbacks), kMaxSites, U(others.same_frame), U(others.later),
++                    U(others.untouched));
++      lines.push_back(text);
++    }
++    // The window starts again; armed readbacks stay armed (their touch counts in the next one).
++    for (Site& site : sites_) {
++      site.c = Counts();
++      site.pcs = {};
++    }
++    overflow_.c = Counts();
++    overflow_.pcs = {};
++    reasons_ = {};
++    armed_ = small_batched_ = small_kept_overlap_ = drops_ = 0;
++    return lines;
++  }
++  size_t sites() const { return sites_.size(); }
++
++ private:
++  static unsigned long long U(uint64_t v) { return static_cast<unsigned long long>(v); }
++  // The places and the shared slot, for the swap and the touches.
++  std::vector<Site*> All() {
++    std::vector<Site*> all;
++    all.reserve(sites_.size() + 1);
++    for (Site& site : sites_) all.push_back(&site);
++    all.push_back(&overflow_);
++    return all;
++  }
++  Site& Find(uint64_t shader, uint32_t start, uint32_t length, uint8_t reason) {
++    for (Site& site : sites_)
++      if (site.shader == shader && site.start == start && site.length == length) return site;
++    if (sites_.size() < kMaxSites) {
++      sites_.emplace_back();
++      Site& site = sites_.back();
++      site.shader = shader;
++      site.start = start;
++      site.length = length;
++      site.reason = reason;
++      return site;
++    }
++    // More places than slots: one shared slot counts them all ("others").
++    overflow_.shader = shader;
++    overflow_.start = start;
++    overflow_.length = length;
++    overflow_.reason = reason;
++    return overflow_;
++  }
++  void Retire(Site& site) {
++    if (!site.touched) {
++      ++site.c.untouched;
++      if (site.page_touched) ++site.c.page_only;
++    }
++    site.armed = false;
++  }
++  static void NotePc(Site& site, uint64_t pc, bool write) {
++    PcCount* slot = nullptr;
++    for (PcCount& p : site.pcs)
++      if (p.pc == pc) slot = &p;
++    if (!slot)
++      for (PcCount& p : site.pcs)
++        if (!p.pc) {
++          slot = &p;
++          slot->pc = pc;
++          break;
++        }
++    if (slot) ++(write ? slot->writes : slot->reads);
++  }
++
++  std::vector<Site> sites_;
++  Site overflow_;
++  std::array<uint64_t, kReasons> reasons_{};
++  uint64_t armed_ = 0, small_batched_ = 0, small_kept_overlap_ = 0, drops_ = 0;
++  uint32_t selftest_address_ = 0;
++  bool selftest_seen_ = false, selftest_armed_ = false;
++};
++
++}  // namespace xbox360ps5::readback_touch
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+@@ -62,6 +62,7 @@
+ #include "xbox360ps5/frame_cost.hpp"  // fix 49
+ #include "xbox360ps5/memexport_touch_probe.hpp"  // fix 277
+ #include "xbox360ps5/memexport_wait_touch.hpp"  // fix 278
++#include "xbox360ps5/readback_touch.hpp"  // fix 289
+ #endif
+ #include "xbox360ps5/draw_memo.hpp"  // fix 268
+ 
+@@ -619,6 +620,12 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   void MemexportTouchDrain();
+   void MemexportTouchRefresh();
+   static void MemexportTouchHook(uint32_t address, bool is_write, bool fault);
++  // Fix 289 (xbox360ps5/readback_touch.hpp): exports read back at once: does the CPU touch them
++  // before the next swap (the probe), and small exports joining fix 235's period (`small
++  // batch`). Both off unless export-readback.txt says so.
++  void ExportReadbackRefresh();
++  void ExportReadbackAfterSync(uint64_t shader, uint8_t reason);
++  void ExportReadbackSelftest(uint32_t address);
+   // Fix 278 (xbox360ps5/memexport_wait_touch.hpp): a sync point the guest learns of progress
+   // from does not close the period; its pages are watched and the first touch waits.
+   bool MemexportDefer(uint32_t cause, uint32_t address, uint32_t length);
+@@ -1332,6 +1339,14 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   bool mb_no_room_logged_ = false;  // an export that did not fit the snapshot room
+   uint64_t mb_held_back_seen_ = 0;
+   std::string mb_from_;
++  // Fix 289 (GPU thread): the export readback probe and `small batch`.
++  bool rp_on_ = false;
++  bool rp_logged_ = false;
++  bool rp_expired_ = false;
++  bool rp_selftest_want_ = false;
++  xbox360ps5::readback_touch::Settings rp_file_settings_, rp_settings_;
++  xbox360ps5::readback_touch::Tracker rp_tracker_;
++  std::chrono::steady_clock::time_point rp_checked_, rp_summary_, rp_since_;
+   // Fix 277 (GPU thread): the memexport touch probe.
+   bool mt_on_ = false;
+   bool mt_logged_ = false;
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -6438,18 +6438,37 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+   if (memexport_total_bytes && mb_settings_.on &&
+       !mb_latch_.set.load(std::memory_order_relaxed)) {
+     namespace mb = xbox360ps5::memexport_batch;
+-    if (memexport_fix30) {
++    // Fix 289 (readback_touch.hpp): with `small batch`, a small export joins the period as a
++    // learned one does (fix 235's touchy, size and room rules), unless it overlaps bytes already
++    // pending (its refresh from guest memory below would lose them): then at once, as before.
++    bool rp_small_joins = false;
++    if (memexport_fix30 && XE_UNLIKELY(rp_settings_.small_batch)) {
++      bool rp_overlaps = false;
++      for (const draw_util::MemExportRange& range : memexport_ranges_) {
++        rp_overlaps = rp_overlaps || mb_batch_.Overlaps(range.base_address_dwords << 2,
++                                                        range.size_bytes);
++      }
++      const bool rp_option = GetGPUSetting(GPUSetting::ReadbackMemexport);
++      rp_small_joins = xbox360ps5::readback_touch::SmallJoinsBatch(
++          rp_settings_, true, rp_option, true, rp_overlaps);
++      if (rp_overlaps && !rp_option) {
++        rp_tracker_.NoteSmallKeptForOverlap();
++      }
++    }
++    if (memexport_fix30 && !rp_small_joins) {
+       ++(GetGPUSetting(GPUSetting::ReadbackMemexport) ? mb_stats_.sync_option
+                                                        : mb_stats_.sync_small);
+-    } else if (memexport_reason ==
+-               xbox360ps5::memexport_loss::Reason::kLearned) {
++    } else if (rp_small_joins ||
++               memexport_reason ==
++                   xbox360ps5::memexport_loss::Reason::kLearned) {
+       const uint64_t shader_hash = vertex_shader->ucode_data_hash();
+       bool touchy = false;
+       for (const draw_util::MemExportRange& range : memexport_ranges_) {
+         touchy = touchy || mb_touchy_.Contains(range.base_address_dwords << 2,
+                                                range.size_bytes);
+       }
+-      if (std::find(mb_known_learned_.begin(), mb_known_learned_.end(),
++      if (!rp_small_joins &&
++          std::find(mb_known_learned_.begin(), mb_known_learned_.end(),
+                     shader_hash) == mb_known_learned_.end()) {
+         // Learned during this draw (or its first draw since): read back at once this time.
+         mb_known_learned_.push_back(shader_hash);
+@@ -6487,6 +6506,9 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+           }
+         } else {
+           memexport_batched = true;
++          if (rp_small_joins) {
++            rp_tracker_.NoteSmallBatched();  // fix 289
++          }
+         }
+       }
+     }
+@@ -7054,6 +7076,17 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+             ReleaseMemexportReadbackBuffer();
+           }
+           memexport_readback_type_fast_ = fix234_fast;
++#if XE_PLATFORM_PS5
++          // Fix 289: the bytes just delivered get the probe's read watches.
++          if (XE_UNLIKELY(rp_on_)) {
++            ExportReadbackAfterSync(
++                vertex_shader->ucode_data_hash(),
++                !memexport_fix30 ? xbox360ps5::readback_touch::kLearned
++                : GetGPUSetting(GPUSetting::ReadbackMemexport)
++                    ? xbox360ps5::readback_touch::kOption
++                    : xbox360ps5::readback_touch::kSmall);
++          }
++#endif
+         } else {
+           XELOGE(
+               "VulkanCommandProcessor: Failed to complete queue operations for "
+@@ -9737,11 +9770,154 @@ void VulkanCommandProcessor::MemexportWaitTouchRefresh() {
+ }
+ 
+ // The ring into the tracker; the selftest's verdict when it is known.
++// Fix 289 (xbox360ps5/readback_touch.hpp): right after an export read back at once is in guest
++// memory, its ranges get one-shot read watches only the probes hear (fix 277's arming); fix
++// 277's ring brings the first touch, attributed to this place (before or after the next swap).
++void VulkanCommandProcessor::ExportReadbackAfterSync(uint64_t shader, uint8_t reason) {
++  namespace mt = xbox360ps5::memexport_touch;
++  MemexportTouchDrain();  // the touches so far, before this place is armed again
++  std::vector<std::pair<uint32_t, uint32_t>> ranges;
++  ranges.reserve(memexport_ranges_.size());
++  for (const draw_util::MemExportRange& range : memexport_ranges_) {
++    ranges.emplace_back(range.base_address_dwords << 2, range.size_bytes);
++  }
++  if (ranges.empty()) {
++    return;
++  }
++  mt::used.store(true, std::memory_order_relaxed);
++  mt::hook.store(&VulkanCommandProcessor::MemexportTouchHook, std::memory_order_relaxed);
++  {
++    auto global_lock = xe::global_critical_region::Acquire();
++    xbox360ps5::memexport_touch::arming = true;
++    for (const auto& r : ranges) {
++      memory_->EnablePhysicalMemoryAccessCallbacks(r.first, r.second, false, true);
++    }
++    xbox360ps5::memexport_touch::arming = false;
++  }
++  rp_tracker_.OnReadback(shader, ranges, reason, xbox360ps5::frame_cost::NowNs());
++  if (rp_selftest_want_) {
++    rp_selftest_want_ = false;
++    const auto largest = std::max_element(
++        ranges.begin(), ranges.end(),
++        [](const auto& a, const auto& b) { return a.second < b.second; });
++    ExportReadbackSelftest(largest->first + largest->second / 2);
++  }
++}
++
++// The selftest: a host thread reads one byte just armed, through a view where the guest has it
++// readable; the probe must see a host read inside, or its zeros mean nothing.
++void VulkanCommandProcessor::ExportReadbackSelftest(uint32_t address) {
++  const uint32_t views[3] = {0xA0000000u + address, 0xC0000000u + address,
++                             0xE0000000u + address - 0x1000u};
++  uint32_t chosen = 0;
++  for (const uint32_t v : views) {
++    xe::BaseHeap* heap = memory_->LookupHeap(v);
++    uint32_t protect = 0;
++    if (heap && heap->heap_type() == xe::HeapType::kGuestPhysical &&
++        memory_->GetPhysicalAddress(v) == address && heap->QueryProtect(v, &protect) &&
++        (protect & xe::kMemoryProtectRead)) {
++      chosen = v;
++      break;
++    }
++  }
++  if (!chosen) {
++    XELOGW(
++        "Export readback probe (fix 289): selftest skipped: {:08X} is not readable in the "
++        "A0000000, C0000000 or E0000000 view",
++        address);
++    return;
++  }
++  rp_tracker_.ArmSelftest(address);
++  volatile uint8_t* byte = memory_->TranslateVirtual<volatile uint8_t*>(chosen);
++  std::thread([byte] { (void)*byte; }).detach();
++  XELOGW("Export readback probe (fix 289): selftest reads {:08X} (guest {:08X}) from a host thread",
++         address, chosen);
++}
++
++// The switch file at most once a second (logged at each change) and the probe's lines every
++// period. `small batch` is read here too, so it follows the file while the game runs.
++void VulkanCommandProcessor::ExportReadbackRefresh() {
++  namespace rt = xbox360ps5::readback_touch;
++  const auto now = std::chrono::steady_clock::now();
++  if (rp_logged_ && now - rp_checked_ < std::chrono::seconds(1)) {
++    return;
++  }
++  rp_checked_ = now;
++  std::string from;
++  const rt::Settings next = rt::LoadSwitch(XBOX360PS5_DATA_ROOT "/export-readback.txt", &from);
++  if (!rp_logged_ || next != rp_file_settings_) {
++    const bool was_on = rp_settings_.probe && !rp_expired_;
++    if (next.selftest && next.selftest != rp_file_settings_.selftest) {
++      rp_selftest_want_ = true;
++    }
++    rp_file_settings_ = next;
++    rp_settings_ = next;
++    rp_expired_ = false;
++    XELOGW("{}", rt::SwitchLine(rp_settings_, from));
++    if (rp_settings_.probe && !was_on) {
++      rp_since_ = now;
++      rp_summary_ = now;
++      MemexportTouchDrain();
++      rp_tracker_ = rt::Tracker();
++    }
++    rp_logged_ = true;
++  }
++  if (rp_settings_.probe && rp_settings_.for_s &&
++      now - rp_since_ >= std::chrono::seconds(rp_settings_.for_s)) {
++    rp_settings_.probe = false;
++    rp_expired_ = true;
++    XELOGW(
++        "Export readback probe (fix 289): off by itself after {} s (\"for\"); change "
++        "export-readback.txt to count again",
++        rp_settings_.for_s);
++  }
++  rp_on_ = rp_settings_.probe;
++  if (!rp_on_) {
++    return;
++  }
++  MemexportTouchDrain();
++  const std::string selftest = rp_tracker_.TakeSelftestLine();
++  if (!selftest.empty()) {
++    XELOGW("{}", selftest);
++  }
++  const double window = std::chrono::duration<double>(now - rp_summary_).count();
++  if (window < double(rp_settings_.period_s)) {
++    return;
++  }
++  xe::cpu::backend::CodeCache* const code_cache =
++      kernel_state_ && kernel_state_->processor() && kernel_state_->processor()->backend()
++          ? kernel_state_->processor()->backend()->code_cache()
++          : nullptr;
++  auto map_pc = [code_cache](uint64_t pc) -> std::string {
++    xe::cpu::GuestFunction* const function =
++        code_cache ? code_cache->LookupFunction(pc) : nullptr;
++    if (!function) {
++      return fmt::format("host code {:X}", pc);
++    }
++    return fmt::format("{:08X} (function {:08X})",
++                       function->MapMachineCodeToGuestAddress(uintptr_t(pc)),
++                       function->address());
++  };
++  for (const std::string& line : rp_tracker_.Lines(window, map_pc)) {
++    XELOGW("{}", line);
++  }
++  rp_summary_ = now;
++}
++
+ void VulkanCommandProcessor::MemexportTouchDrain() {
+   namespace mt = xbox360ps5::memexport_touch;
+   const uint64_t start = xbox360ps5::frame_cost::NowNs();
+-  mt::GlobalRing().Take([this](const mt::Event& e) { mt_tracker_.OnEvent(e); });
+-  mt_tracker_.AddDrops(mt::GlobalRing().TakeDrops());
++  mt::GlobalRing().Take([this](const mt::Event& e) {
++    mt_tracker_.OnEvent(e);
++    if (rp_on_) {
++      rp_tracker_.OnEvent(e);  // fix 289
++    }
++  });
++  const uint32_t ring_drops = mt::GlobalRing().TakeDrops();
++  mt_tracker_.AddDrops(ring_drops);
++  if (rp_on_) {
++    rp_tracker_.AddDrops(ring_drops);  // fix 289
++  }
+   mt_tracker_.ExpireSelftest(xbox360ps5::frame_cost::NowNs(), 2000000000ull);
+   const std::string line = mt_tracker_.TakeSelftestLine();
+   if (!line.empty()) {
+@@ -11015,6 +11191,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+   Fix142iDeliver();    // fix 142i: the copies the GPU has made since
+   MemexportBatchRefresh();  // fix 235: the switch and the line
+   MemexportTouchRefresh();  // fix 277: the probe's switch and lines
++  ExportReadbackRefresh();  // fix 289: the switch and the probe's lines
+   MemexportWaitTouchRefresh();  // fix 278: the switch and lines
+   DrawMemoRefresh();  // fix 268: the switch and the line
+   GpuSplitRefresh();  // fix 286
+@@ -11359,6 +11536,9 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+         GetCurrentSubmission() - 1;
+ 
+ #if XE_PLATFORM_PS5
++    if (XE_UNLIKELY(rp_on_)) {
++      rp_tracker_.OnSwap(xbox360ps5::frame_cost::NowNs());  // fix 289: the frame's end
++    }
+     // Fix 117f: at 2x under memory pressure, the render target cache is
+     // trimmed at most every 10 s, once the GPU is idle at the end of a frame.
+     // Fix 117g: only the targets that own no EDRAM data, are not bound and
