@@ -3,7 +3,8 @@
 // draw-memo.txt, GTA IV (545407F2) gets the draw memo's "state targets noop", like Halo: Reach
 // (fix 284), not textures (fix 269's lookup runs before fix 105's in-sync fast path and costs GTA
 // IV more than it saves). Console evidence: 1.0.10-work-fix268-272, standing at 2x, memo off
-// 40.2-41.8 fps, "all" 41.8-42.8, driving 46.5-48.9, no artefacts. Checked here:
+// 40.2-41.8 fps, "all" 41.8-42.8, driving 46.5-48.9, no artefacts; confirmed with this preset on
+// 1.0.10-work-fix291, standing: off 40.5-41 fps, the preset 45-46. Checked here:
 //  (a) the preset: exactly what "state targets noop" parses to, the pieces in one constant, the
 //      name "the preset for title 545407F2 (fix 291)", the console line's exact text;
 //  (b) nothing else moves: Halo's preset as fix 284 made it, every other title (GTA IV's
