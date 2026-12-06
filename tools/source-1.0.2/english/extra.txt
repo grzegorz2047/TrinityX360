@@ -561,6 +561,12 @@ Press Triangle again within 3 s to forget this network share (its address, user 
 
 # Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
 Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = O Kinect Tuner não é necessário: o celular é o Kinect deste jogo. Ajuste a câmera na página do celular.
+
+# Fix 292: the draw memo as a player option (Emulation (advanced), general and per game).
+Draw shortcuts = Atalhos de desenho
+The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = A thread de vídeo reaproveita o trabalho do desenho anterior enquanto nada mudou. Pode dar alguns quadros a mais em jogos pesados (GTA IV: cerca de 3 a mais em 2x). Automático: ligado nos jogos em que foi testado, desligado nos outros. Se um jogo mostrar objetos piscando ou faltando, desligue.
+Reuses video work between draws for a few more frames. = Reaproveita trabalho de vídeo entre desenhos para alguns quadros a mais.
+On (recommended parts) = Ligado (partes recomendadas)
 [added pt]
 Console storage = Armazenamento da consola
 Internal storage = Armazenamento interno
@@ -933,6 +939,12 @@ Press Triangle again within 3 s to forget this network share (its address, user 
 
 # Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
 Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = O Kinect Tuner não é necessário: o telemóvel é o Kinect deste jogo. Ajuste a câmara na página do telemóvel.
+
+# Fix 292: the draw memo as a player option (Emulation (advanced), general and per game).
+Draw shortcuts = Atalhos de desenho
+The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = A thread de vídeo reaproveita o trabalho do desenho anterior enquanto nada mudou. Pode dar mais alguns fotogramas em jogos pesados (GTA IV: cerca de 3 a mais em 2x). Automático: ligado nos jogos em que foi testado, desligado nos restantes. Se um jogo mostrar objetos a piscar ou em falta, desligue.
+Reuses video work between draws for a few more frames. = Reaproveita trabalho de vídeo entre desenhos para mais alguns fotogramas.
+On (recommended parts) = Ligado (partes recomendadas)
 [added es]
 Console storage = Almacenamiento de la consola
 Internal storage = Almacenamiento interno
@@ -1305,6 +1317,12 @@ Press Triangle again within 3 s to forget this network share (its address, user 
 
 # Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
 Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = No hace falta el Kinect Tuner: el móvil es el Kinect de este juego. Ajusta la cámara en la página del móvil.
+
+# Fix 292: the draw memo as a player option (Emulation (advanced), general and per game).
+Draw shortcuts = Atajos de dibujo
+The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = El hilo de vídeo reutiliza el trabajo del dibujo anterior mientras nada ha cambiado. Puede dar algunos fotogramas más en juegos exigentes (GTA IV: unos 3 más a 2x). Automático: activado en los juegos con los que se probó, desactivado en los demás. Si un juego muestra objetos que parpadean o faltan, desactívalo.
+Reuses video work between draws for a few more frames. = Reutiliza trabajo de vídeo entre dibujos para algunos fotogramas más.
+On (recommended parts) = Activado (partes recomendadas)
 [added es-419]
 Console storage = Almacenamiento de la consola
 Internal storage = Almacenamiento interno
@@ -1677,6 +1695,12 @@ Press Triangle again within 3 s to forget this network share (its address, user 
 
 # Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
 Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = No se necesita el Kinect Tuner: el celular es el Kinect de este juego. Ajusta la cámara en la página del celular.
+
+# Fix 292: the draw memo as a player option (Emulation (advanced), general and per game).
+Draw shortcuts = Atajos de dibujo
+The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = El hilo de video reutiliza el trabajo del dibujo anterior mientras nada cambió. Puede dar algunos cuadros más en juegos exigentes (GTA IV: unos 3 más a 2x). Automático: activado en los juegos con los que se probó, desactivado en los demás. Si un juego muestra objetos que parpadean o faltan, desactívalo.
+Reuses video work between draws for a few more frames. = Reutiliza trabajo de video entre dibujos para algunos cuadros más.
+On (recommended parts) = Activado (partes recomendadas)
 [added de]
 Console storage = Konsolenspeicher
 Internal storage = Interner Speicher
@@ -2049,6 +2073,12 @@ Press Triangle again within 3 s to forget this network share (its address, user 
 
 # Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
 Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = Der Kinect Tuner wird nicht gebraucht: Das Handy ist die Kinect dieses Spiels. Stelle die Kamera auf der Handy-Seite ein.
+
+# Fix 292: the draw memo as a player option (Emulation (advanced), general and per game).
+Draw shortcuts = Zeichen-Abkürzungen
+The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = Der Grafik-Thread verwendet seine Arbeit vom vorherigen Zeichenaufruf wieder, solange sich nichts geändert hat. Das kann in aufwendigen Spielen ein paar Bilder mehr bringen (GTA IV: etwa 3 mehr bei 2x). Automatisch: an für die damit getesteten Spiele, aus für die anderen. Wenn ein Spiel flackernde oder fehlende Objekte zeigt, schalte es aus.
+Reuses video work between draws for a few more frames. = Verwendet Grafikarbeit zwischen Zeichenaufrufen wieder, für ein paar Bilder mehr.
+On (recommended parts) = Ein (empfohlene Teile)
 [added fr]
 Console storage = Stockage de la console
 Internal storage = Stockage interne
@@ -2421,6 +2451,12 @@ Press Triangle again within 3 s to forget this network share (its address, user 
 
 # Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
 Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = Le Kinect Tuner n'est pas nécessaire : le téléphone est le Kinect de ce jeu. Réglez la caméra sur la page du téléphone.
+
+# Fix 292: the draw memo as a player option (Emulation (advanced), general and per game).
+Draw shortcuts = Raccourcis de dessin
+The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = Le thread vidéo réutilise son travail du dessin précédent tant que rien n'a changé. Cela peut donner quelques images de plus dans les jeux exigeants (GTA IV : environ 3 de plus en 2x). Automatique : activé pour les jeux avec lesquels il a été testé, désactivé pour les autres. Si un jeu montre des objets qui clignotent ou manquent, désactivez-le.
+Reuses video work between draws for a few more frames. = Réutilise le travail vidéo entre les dessins pour quelques images de plus.
+On (recommended parts) = Activé (parties recommandées)
 [added it]
 Console storage = Memoria della console
 Internal storage = Memoria interna
@@ -2793,6 +2829,12 @@ Press Triangle again within 3 s to forget this network share (its address, user 
 
 # Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
 Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = Il Kinect Tuner non serve: il telefono è il Kinect di questo gioco. Regola la fotocamera nella pagina del telefono.
+
+# Fix 292: the draw memo as a player option (Emulation (advanced), general and per game).
+Draw shortcuts = Scorciatoie di disegno
+The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = Il thread video riutilizza il lavoro del disegno precedente finché nulla è cambiato. Può dare qualche fotogramma in più nei giochi pesanti (GTA IV: circa 3 in più a 2x). Automatico: attivo per i giochi con cui è stato provato, spento per gli altri. Se un gioco mostra oggetti che sfarfallano o mancano, spegnilo.
+Reuses video work between draws for a few more frames. = Riutilizza il lavoro video tra i disegni per qualche fotogramma in più.
+On (recommended parts) = Attivo (parti consigliate)
 [added ja]
 Console storage = 本体ストレージ
 Internal storage = 内部ストレージ
@@ -3165,6 +3207,12 @@ Press Triangle again within 3 s to forget this network share (its address, user 
 
 # Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
 Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = Kinect Tuner は不要です。このゲームではスマホがKinectです。カメラはスマホのページで調整してください。
+
+# Fix 292: the draw memo as a player option (Emulation (advanced), general and per game).
+Draw shortcuts = 描画ショートカット
+The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = 何も変わっていない間、映像スレッドは前の描画の処理結果を再利用します。負荷の高いゲームで数フレーム増えることがあります（GTA IV: 2x で約 3 フレーム）。自動: テスト済みのゲームではオン、それ以外ではオフ。ゲームでちらつきや物体の欠落が出る場合はオフにしてください。
+Reuses video work between draws for a few more frames. = 描画間で映像の処理を再利用し、数フレーム増やします。
+On (recommended parts) = オン（推奨部分）
 [added ko]
 Console storage = 본체 저장 공간
 Internal storage = 내부 저장 공간
@@ -3537,6 +3585,12 @@ Press Triangle again within 3 s to forget this network share (its address, user 
 
 # Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
 Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = Kinect Tuner는 필요 없습니다. 이 게임에서는 휴대폰이 Kinect입니다. 카메라는 휴대폰 페이지에서 조정하세요.
+
+# Fix 292: the draw memo as a player option (Emulation (advanced), general and per game).
+Draw shortcuts = 그리기 지름길
+The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = 아무것도 바뀌지 않은 동안 비디오 스레드가 이전 그리기의 작업을 다시 사용합니다. 무거운 게임에서 프레임이 조금 늘어날 수 있습니다(GTA IV: 2x에서 약 3 프레임). 자동: 테스트된 게임에서는 켜기, 나머지는 끄기. 게임에서 물체가 깜박이거나 사라지면 끄세요.
+Reuses video work between draws for a few more frames. = 그리기 사이에 비디오 작업을 다시 사용해 프레임을 조금 늘립니다.
+On (recommended parts) = 켜기(권장 부분)
 [added nl]
 Console storage = Consoleopslag
 Internal storage = Interne opslag
@@ -3909,6 +3963,12 @@ Press Triangle again within 3 s to forget this network share (its address, user 
 
 # Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
 Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = De Kinect Tuner is niet nodig: de telefoon is de Kinect van deze game. Stel de camera in op de telefoonpagina.
+
+# Fix 292: the draw memo as a player option (Emulation (advanced), general and per game).
+Draw shortcuts = Tekensnelkoppelingen
+The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = De videothread hergebruikt zijn werk van de vorige tekenopdracht zolang er niets is veranderd. Het kan in zware games een paar beelden meer geven (GTA IV: ongeveer 3 meer bij 2x). Automatisch: aan voor de games waarmee het is getest, uit voor de andere. Als een game flikkerende of ontbrekende objecten toont, zet het uit.
+Reuses video work between draws for a few more frames. = Hergebruikt videowerk tussen tekenopdrachten voor een paar beelden meer.
+On (recommended parts) = Aan (aanbevolen delen)
 [added pl]
 Console storage = Pamięć konsoli
 Internal storage = Pamięć wewnętrzna
@@ -4281,6 +4341,12 @@ Press Triangle again within 3 s to forget this network share (its address, user 
 
 # Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
 Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = Kinect Tuner nie jest potrzebny: telefon jest Kinectem tej gry. Ustaw kamerę na stronie w telefonie.
+
+# Fix 292: the draw memo as a player option (Emulation (advanced), general and per game).
+Draw shortcuts = Skróty rysowania
+The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = Wątek grafiki używa ponownie pracy z poprzedniego rysowania, dopóki nic się nie zmieniło. W wymagających grach może dać kilka klatek więcej (GTA IV: około 3 więcej przy 2x). Automatycznie: włączone w grach, w których je przetestowano, wyłączone w pozostałych. Jeśli w grze coś miga albo brakuje obiektów, wyłącz je.
+Reuses video work between draws for a few more frames. = Używa ponownie pracy grafiki między rysowaniami, dla kilku klatek więcej.
+On (recommended parts) = Włączone (zalecane części)
 [added ru]
 Console storage = Память консоли
 Internal storage = Внутренняя память
@@ -4653,6 +4719,12 @@ Press Triangle again within 3 s to forget this network share (its address, user 
 
 # Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
 Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = Kinect Tuner не нужен: в этой игре Kinect — это телефон. Настройте камеру на странице в телефоне.
+
+# Fix 292: the draw memo as a player option (Emulation (advanced), general and per game).
+Draw shortcuts = Сокращения отрисовки
+The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = Видеопоток повторно использует работу предыдущей отрисовки, пока ничего не изменилось. В тяжёлых играх это может дать несколько кадров (GTA IV: около 3 при 2x). Автоматически: включено в проверенных играх, выключено в остальных. Если в игре мерцают или пропадают объекты, выключите.
+Reuses video work between draws for a few more frames. = Повторно использует работу видео между отрисовками ради нескольких кадров.
+On (recommended parts) = Вкл. (рекомендуемые части)
 [added tr]
 Console storage = Konsol depolama alanı
 Internal storage = Dahili depolama
@@ -5025,6 +5097,12 @@ Press Triangle again within 3 s to forget this network share (its address, user 
 
 # Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
 Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = Kinect Tuner gerekmez: bu oyunda Kinect telefondur. Kamerayı telefon sayfasından ayarlayın.
+
+# Fix 292: the draw memo as a player option (Emulation (advanced), general and per game).
+Draw shortcuts = Çizim kısayolları
+The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = Hiçbir şey değişmediği sürece video iş parçacığı önceki çizimin işini yeniden kullanır. Ağır oyunlarda birkaç kare daha kazandırabilir (GTA IV: 2x'te yaklaşık 3 kare). Otomatik: test edildiği oyunlarda açık, diğerlerinde kapalı. Bir oyunda nesneler titriyor veya eksikse kapatın.
+Reuses video work between draws for a few more frames. = Çizimler arasında video işini yeniden kullanarak birkaç kare kazandırır.
+On (recommended parts) = Açık (önerilen bölümler)
 [added zh-Hans]
 Console storage = 主机存储空间
 Internal storage = 内部存储空间
@@ -5397,6 +5475,12 @@ Press Triangle again within 3 s to forget this network share (its address, user 
 
 # Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
 Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = 无需 Kinect Tuner：此游戏的 Kinect 就是手机。请在手机页面上调整相机。
+
+# Fix 292: the draw memo as a player option (Emulation (advanced), general and per game).
+Draw shortcuts = 绘制捷径
+The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = 在没有任何变化时，视频线程会重用上一次绘制的工作。在负载较重的游戏中可多出几帧（GTA IV：2x 下约多 3 帧）。自动：在测试过的游戏中开启，其他游戏中关闭。如果游戏出现闪烁或物体缺失，请关闭。
+Reuses video work between draws for a few more frames. = 在绘制之间重用视频工作，多出几帧。
+On (recommended parts) = 开启（推荐部分）
 [added zh-Hant]
 Console storage = 主機儲存空間
 Internal storage = 內部儲存空間
@@ -5768,3 +5852,9 @@ Press Triangle again within 3 s to forget this network share (its address, user 
 
 # Fix 256: the notice when a game the phone serves as its Kinect opens the Kinect Tuner (NUI Troubleshooter).
 Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page. = 不需要 Kinect Tuner：此遊戲的 Kinect 就是手機。請在手機頁面上調整相機。
+
+# Fix 292: the draw memo as a player option (Emulation (advanced), general and per game).
+Draw shortcuts = 繪製捷徑
+The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = 在沒有任何變化時，視訊執行緒會重用上一次繪製的工作。在負載較重的遊戲中可多出幾幀（GTA IV：2x 下約多 3 幀）。自動：在測試過的遊戲中開啟，其他遊戲中關閉。如果遊戲出現閃爍或物件缺失，請關閉。
+Reuses video work between draws for a few more frames. = 在繪製之間重用視訊工作，多出幾幀。
+On (recommended parts) = 開啟（建議部分）

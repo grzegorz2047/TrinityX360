@@ -317,6 +317,7 @@ checks=(
   check-halo-preset-284.cpp        # fix 284
   check-memexport-lazy-clock.cpp   # fix 285
   check-gta4-memo-preset.cpp       # fix 291
+  check-draw-memo-option.cpp       # fix 292
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -372,6 +373,7 @@ declare -A arguments=(
   [check-net-private-files.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-web-boot-log.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-kinect-tuner.cpp]="$repo/tools/source-1.0.2/english/lang"
+  [check-draw-memo-option.cpp]="$repo/tools/source-1.0.2/english/lang"
 )
 # The fix each of these checks belongs to: when a test build leaves that fix out
 # (assemble.py --skip-fix, SOURCES.json fixes_skipped) its check is not run.
@@ -618,6 +620,7 @@ declare -A fix_of=(
   [check-halo-preset-284.cpp]=284
   [check-memexport-lazy-clock.cpp]=285
   [check-gta4-memo-preset.cpp]=291
+  [check-draw-memo-option.cpp]=292
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
 # line in build/fix-checks/<check>.includes for compile-one.sh.

@@ -35,6 +35,9 @@
 #include <vector>
 
 #include "xbox360ps5/option_groups.hpp"
+#if __has_include("xbox360ps5/draw_memo.hpp")
+#include "xbox360ps5/draw_memo.hpp"  // fix 292: the draw memo's option, when the tree has it
+#endif
 
 namespace {
 namespace fs = std::filesystem;
@@ -85,7 +88,11 @@ const std::set<std::string> kEmulationKeys = {
     "decal_bias",   "mulsc",               "fast_locks",      "memory_boost",    "dynamic_buffers",
     "memory_window", "occlusion",          "readback",        "memexport",       "async_shaders", "clear_pages",
     "released_memory", "guest_yield",      "threaded_driver", "pipeline_threads", "fast_dot",  "no_promotion",
-    "zero_page",    "fsi"};
+    "zero_page",    "fsi"
+#if defined(XBOX360PS5_FIX292_DRAW_MEMO_OPTION)
+    , "draw_memo"  // fix 292
+#endif
+};
 
 void CheckTable(const std::vector<Row>& rows) {
   Expect(rows.size() >= 50, "(a) the launcher's option table is read (" + std::to_string(rows.size()) + " rows)");
