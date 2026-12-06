@@ -478,6 +478,7 @@ also listed here.
 | 291 (`291-gta4-draw-memo-preset`) | Grand Theft Auto IV now runs the draw memo (three of its four parts) without a switch file, as Halo: Reach does: the graphics thread reuses what it worked out for the draw before when nothing changed (about +1-2 frames a second on the console in earlier tests). `draw-memo.txt` with `0` in the title folder turns it off | host-checked (`tools/check-gta4-memo-preset.cpp`) |
 | 292 (`292-draw-memo-option`) | Players can choose the draw memo per game, or for every game, on the Emulation (advanced) page: "Draw shortcuts" Automatic (the default: on for the games it was tested with, Halo: Reach and GTA IV, off elsewhere), Off, or On (recommended parts). The change applies while the game runs. A `draw-memo.txt` test file in the title folder still decides first | host-checked (`tools/check-draw-memo-option.cpp`) |
 | 292b (`292b-guide-banner-memo-source`) | In the guide, the "Changed for this game" notice no longer hides the last option of a page: it moves to the top of the list while that row is selected. The draw memo's log line now says "the game's setting" when the value was changed for the game in the guide | host-checked (`tools/check-draw-memo-option.cpp`) |
+| 292c (`292c-guide-log-choice`) | The log line written when a setting is changed in the guide names the choice as the interface shows it in English ("Off", not "Off\|\|plural") | host-checked (`tools/check-guide-log-choice.cpp`) |
 
 ## Comparison with the official executable
 
