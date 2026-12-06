@@ -1,0 +1,576 @@
+diff --git a/include/xbox360ps5/gpu_split.hpp b/include/xbox360ps5/gpu_split.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/gpu_split.hpp
+@@ -0,0 +1,305 @@
++// SPDX-License-Identifier: MIT
++// Fix 286 (test images only, never in a candidate): the "gpu-thread split" probe. Measure-only and
++// game-generic. Halo: Reach's heavy spot is bound by the GPU thread's "queue submit" time (fix
++// 130: about 20 ms a frame with about 31 room waits a second); this splits it, to tell waits for
++// room in the submit worker's queue from the swap's synchronous submit blocking behind the worker.
++//
++// gpu-split.txt in the title folder, read at most once a second at a submission's end:
++//   on (or 1)     the probe measures and writes its line every 30 s
++//   off (or 0)    nothing (the default, also without a file)
++// When off, each place it measures costs one branch (a relaxed atomic load), nothing else.
++//
++// When it goes on (first time per run): a self-test, the ns per call of steady_clock::now, rdtsc
++// and pthread_self (10,000 calls each), so a clock reading's cost on the console is known.
++// While on, summed per 30 s window:
++//   GPU thread, the hand-off (fix 134's HandOffSubmission): AcquireFenceForSubmission, fix 49's
++//     FrameCostReadCompleted, the Enqueue (and the room waits within it), the whole hand-off;
++//   GPU thread, EndSubmission from fix 130's kSubmitSparse mark to the hand-off or drain
++//     (CloseQuerySegment, VIZ copies, SubmitBarriers, the resolves' records);
++//   GPU thread, submissions kept off the worker (the swap and the synchronous ones): the drain of
++//     the worker before them, and AcquireFenceAndSubmit (vkQueueSubmit with its queue lock);
++//   the submit worker (RunAsyncSubmitJob): the queue lock (AcquireQueue) and vkQueueSubmit, split
++//     by whether the previous submission had completed when the job was handed off (the GPU
++//     thread's completion timeline, read just before by AcquireFenceForSubmission);
++//   the presenter: the queue lock and vkQueuePresentKHR, and its own AcquireFenceAndSubmit;
++//   draws with a memexport batch pending (fix 235's prologue), and of those, draws that read the
++//     clock (fix 285).
++#pragma once
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <string>
++
++namespace xbox360ps5::gpu_split {
++
++#define XBOX360PS5_FIX286_GPU_SPLIT 1
++
++struct Settings {
++  bool on = false;
++  uint32_t not_understood = 0;
++  bool operator==(const Settings& o) const { return on == o.on; }
++  bool operator!=(const Settings& o) const { return !(*this == o); }
++};
++
++// Words separated by blanks (CRLF too); "#" starts a comment to the end of its line; the last of
++// on/1/off/0 wins.
++inline Settings Parse(const char* text, size_t size) {
++  Settings s;
++  std::string word;
++  bool comment = false;
++  auto take = [&] {
++    if (word.empty()) return;
++    if (word == "on" || word == "1") {
++      s.on = true;
++    } else if (word == "off" || word == "0") {
++      s.on = false;
++    } else {
++      ++s.not_understood;
++    }
++    word.clear();
++  };
++  for (size_t i = 0; i <= size; ++i) {
++    const char c = i < size ? text[i] : '\n';
++    if (c == '\n') comment = false;
++    if (c == '#') comment = true;
++    if (comment || c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\0') {
++      take();
++    } else {
++      word += c;
++    }
++  }
++  return s;
++}
++
++inline Settings LoadSwitch(const char* path, std::string* from) {
++  Settings s;
++  if (from) *from = "the default (no file)";
++  if (FILE* file = std::fopen(path, "rb")) {
++    char text[512] = {};
++    const size_t got = std::fread(text, 1, sizeof(text) - 1, file);
++    std::fclose(file);
++    s = Parse(text, got);
++    if (from) *from = path;
++  }
++  return s;
++}
++
++inline std::string Describe(const Settings& s, const std::string& from) {
++  char text[512];
++  std::snprintf(text, sizeof(text),
++                "GPU-thread split probe (fix 286, test only): %s; %u words not understood; from %s",
++                s.on ? "on (a line every 30 s)" : "off", s.not_understood, from.c_str());
++  return text;
++}
++
++// The switch as the measuring places see it.
++inline std::atomic<bool> g_on{false};
++inline bool On() { return g_on.load(std::memory_order_relaxed); }
++
++inline uint64_t Now() {
++  return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                      std::chrono::steady_clock::now().time_since_epoch())
++                      .count());
++}
++
++using Counter = std::atomic<uint64_t>;
++inline void Add(Counter& c, uint64_t v) { c.fetch_add(v, std::memory_order_relaxed); }
++inline void Max(Counter& c, uint64_t v) {
++  uint64_t seen = c.load(std::memory_order_relaxed);
++  while (v > seen && !c.compare_exchange_weak(seen, v, std::memory_order_relaxed)) {
++  }
++}
++
++// Kinds of submission kept off the worker.
++enum Kept : uint32_t { kSwap = 0, kSync = 1, kKeptKinds = 2 };
++// Whether the previous submission had completed at the hand-off.
++enum Prev : uint32_t { kPrevDone = 0, kPrevRunning = 1, kPrevKinds = 2 };
++
++struct Counters {
++  // GPU thread: the hand-off.
++  Counter handoffs{0}, handoff_ns{0}, fence_ns{0}, timestamps_ns{0}, enqueue_ns{0};
++  Counter room_waits{0}, room_wait_ns{0}, room_wait_max_ns{0};
++  // GPU thread: kSubmitSparse to the hand-off or drain.
++  Counter before{0}, before_ns{0};
++  // GPU thread: submissions kept off the worker.
++  std::array<Counter, kKeptKinds> drains{}, drain_ns{}, submits{}, submit_ns{}, submit_max_ns{};
++  // The submit worker.
++  Counter worker_lock_ns{0}, worker_lock_max_ns{0};
++  std::array<Counter, kPrevKinds> worker_submits{}, worker_submit_ns{}, worker_submit_max_ns{};
++  // The presenter.
++  Counter presents{0}, present_lock_ns{0}, present_lock_max_ns{0}, present_ns{0};
++  Counter paint_submits{0}, paint_submit_ns{0}, paint_submit_max_ns{0};
++  // Fix 235's draw prologue.
++  Counter draws_pending{0}, draws_clock{0};
++};
++inline Counters g;
++
++// The previous submission's state at each hand-off, by submission (the worker reads it; the
++// Enqueue's lock orders the write before the read).
++inline constexpr size_t kRing = 256;
++inline std::array<std::atomic<uint8_t>, kRing> prev_state{};
++inline void NoteHandOff(uint64_t submission, bool previous_done) {
++  prev_state[submission % kRing].store(previous_done ? 1 : 2, std::memory_order_relaxed);
++}
++inline Prev PrevAt(uint64_t submission) {
++  return prev_state[submission % kRing].load(std::memory_order_relaxed) == 1 ? kPrevDone
++                                                                              : kPrevRunning;
++}
++
++inline void NoteRoom(uint64_t enqueue_ns, bool waited) {
++  Add(g.enqueue_ns, enqueue_ns);
++  if (waited) {
++    Add(g.room_waits, 1);
++    Add(g.room_wait_ns, enqueue_ns);
++    Max(g.room_wait_max_ns, enqueue_ns);
++  }
++}
++inline void NoteKeptSubmit(Kept kind, uint64_t ns) {
++  Add(g.submits[kind], 1);
++  Add(g.submit_ns[kind], ns);
++  Max(g.submit_max_ns[kind], ns);
++}
++inline void NoteWorkerSubmit(uint64_t submission, uint64_t lock_ns, uint64_t submit_ns) {
++  const Prev p = PrevAt(submission);
++  Add(g.worker_lock_ns, lock_ns);
++  Max(g.worker_lock_max_ns, lock_ns);
++  Add(g.worker_submits[p], 1);
++  Add(g.worker_submit_ns[p], submit_ns);
++  Max(g.worker_submit_max_ns[p], submit_ns);
++}
++inline void NotePresent(uint64_t lock_ns, uint64_t present_ns) {
++  Add(g.presents, 1);
++  Add(g.present_lock_ns, lock_ns);
++  Max(g.present_lock_max_ns, lock_ns);
++  Add(g.present_ns, present_ns);
++}
++inline void NotePaintSubmit(uint64_t ns) {
++  Add(g.paint_submits, 1);
++  Add(g.paint_submit_ns, ns);
++  Max(g.paint_submit_max_ns, ns);
++}
++inline void NoteDraw(bool read_clock) {
++  Add(g.draws_pending, 1);
++  if (read_clock) Add(g.draws_clock, 1);
++}
++
++// A window's numbers (taken and cleared at once).
++struct Snapshot {
++  uint64_t handoffs, handoff_ns, fence_ns, timestamps_ns, enqueue_ns, room_waits, room_wait_ns,
++      room_wait_max_ns, before, before_ns;
++  uint64_t drains[kKeptKinds], drain_ns[kKeptKinds], submits[kKeptKinds], submit_ns[kKeptKinds],
++      submit_max_ns[kKeptKinds];
++  uint64_t worker_lock_ns, worker_lock_max_ns;
++  uint64_t worker_submits[kPrevKinds], worker_submit_ns[kPrevKinds], worker_submit_max_ns[kPrevKinds];
++  uint64_t presents, present_lock_ns, present_lock_max_ns, present_ns, paint_submits,
++      paint_submit_ns, paint_submit_max_ns, draws_pending, draws_clock;
++};
++inline uint64_t T(Counter& c) { return c.exchange(0, std::memory_order_relaxed); }
++inline Snapshot Take(Counters& c = g) {
++  Snapshot s{};
++  s.handoffs = T(c.handoffs);
++  s.handoff_ns = T(c.handoff_ns);
++  s.fence_ns = T(c.fence_ns);
++  s.timestamps_ns = T(c.timestamps_ns);
++  s.enqueue_ns = T(c.enqueue_ns);
++  s.room_waits = T(c.room_waits);
++  s.room_wait_ns = T(c.room_wait_ns);
++  s.room_wait_max_ns = T(c.room_wait_max_ns);
++  s.before = T(c.before);
++  s.before_ns = T(c.before_ns);
++  for (uint32_t k = 0; k < kKeptKinds; ++k) {
++    s.drains[k] = T(c.drains[k]);
++    s.drain_ns[k] = T(c.drain_ns[k]);
++    s.submits[k] = T(c.submits[k]);
++    s.submit_ns[k] = T(c.submit_ns[k]);
++    s.submit_max_ns[k] = T(c.submit_max_ns[k]);
++  }
++  s.worker_lock_ns = T(c.worker_lock_ns);
++  s.worker_lock_max_ns = T(c.worker_lock_max_ns);
++  for (uint32_t p = 0; p < kPrevKinds; ++p) {
++    s.worker_submits[p] = T(c.worker_submits[p]);
++    s.worker_submit_ns[p] = T(c.worker_submit_ns[p]);
++    s.worker_submit_max_ns[p] = T(c.worker_submit_max_ns[p]);
++  }
++  s.presents = T(c.presents);
++  s.present_lock_ns = T(c.present_lock_ns);
++  s.present_lock_max_ns = T(c.present_lock_max_ns);
++  s.present_ns = T(c.present_ns);
++  s.paint_submits = T(c.paint_submits);
++  s.paint_submit_ns = T(c.paint_submit_ns);
++  s.paint_submit_max_ns = T(c.paint_submit_max_ns);
++  s.draws_pending = T(c.draws_pending);
++  s.draws_clock = T(c.draws_clock);
++  return s;
++}
++
++// ms per second of the window, per-event averages in ms, counts per second.
++inline double MsPerS(uint64_t ns, double s) { return s > 0 ? double(ns) / 1e6 / s : 0.0; }
++inline double PerS(uint64_t n, double s) { return s > 0 ? double(n) / s : 0.0; }
++inline double AvgMs(uint64_t ns, uint64_t n) { return n ? double(ns) / 1e6 / double(n) : 0.0; }
++inline double Ms(uint64_t ns) { return double(ns) / 1e6; }
++
++// The window's lines (three, so each stays readable in the log).
++inline std::array<std::string, 3> SummaryLines(const Snapshot& d, double s) {
++  char a[640], b[640], c[640];
++  std::snprintf(a, sizeof(a),
++                "GPU-thread split (fix 286), last %.0f s, GPU thread: %.1f hand-offs/s, %.2f ms/s "
++                "in all: fence %.2f, timestamps %.2f, enqueue %.2f ms/s (%.1f room waits/s, "
++                "%.2f ms each, max %.2f); before the hand-off or drain (barriers, VIZ, resolves) "
++                "%.2f ms/s in %.1f/s",
++                s, PerS(d.handoffs, s), MsPerS(d.handoff_ns, s), MsPerS(d.fence_ns, s),
++                MsPerS(d.timestamps_ns, s), MsPerS(d.enqueue_ns, s), PerS(d.room_waits, s),
++                AvgMs(d.room_wait_ns, d.room_waits), Ms(d.room_wait_max_ns),
++                MsPerS(d.before_ns, s), PerS(d.before, s));
++  std::snprintf(b, sizeof(b),
++                "GPU-thread split (fix 286), kept off the worker: swap %.1f/s: drain %.2f ms/s, "
++                "submit %.2f ms/s (%.2f ms each, max %.2f); synchronous %.1f/s: drain %.2f ms/s, "
++                "submit %.2f ms/s (%.2f ms each, max %.2f)",
++                PerS(d.submits[kSwap], s), MsPerS(d.drain_ns[kSwap], s),
++                MsPerS(d.submit_ns[kSwap], s), AvgMs(d.submit_ns[kSwap], d.submits[kSwap]),
++                Ms(d.submit_max_ns[kSwap]), PerS(d.submits[kSync], s),
++                MsPerS(d.drain_ns[kSync], s), MsPerS(d.submit_ns[kSync], s),
++                AvgMs(d.submit_ns[kSync], d.submits[kSync]), Ms(d.submit_max_ns[kSync]));
++  std::snprintf(c, sizeof(c),
++                "GPU-thread split (fix 286), worker: queue lock %.2f ms/s (max %.2f); "
++                "vkQueueSubmit after a completed previous %.1f/s, %.3f ms each (max %.2f), after a "
++                "running previous %.1f/s, %.3f ms each (max %.2f); presenter: %.1f presents/s, "
++                "queue lock %.2f ms/s (max %.2f), present %.2f ms/s, own submits %.1f/s, %.2f ms/s "
++                "(max %.2f); draws with a memexport batch pending %.0f/s, %.0f/s read the clock",
++                MsPerS(d.worker_lock_ns, s), Ms(d.worker_lock_max_ns),
++                PerS(d.worker_submits[kPrevDone], s),
++                AvgMs(d.worker_submit_ns[kPrevDone], d.worker_submits[kPrevDone]),
++                Ms(d.worker_submit_max_ns[kPrevDone]), PerS(d.worker_submits[kPrevRunning], s),
++                AvgMs(d.worker_submit_ns[kPrevRunning], d.worker_submits[kPrevRunning]),
++                Ms(d.worker_submit_max_ns[kPrevRunning]), PerS(d.presents, s),
++                MsPerS(d.present_lock_ns, s), Ms(d.present_lock_max_ns), MsPerS(d.present_ns, s),
++                PerS(d.paint_submits, s), MsPerS(d.paint_submit_ns, s),
++                Ms(d.paint_submit_max_ns), PerS(d.draws_pending, s), PerS(d.draws_clock, s));
++  return {std::string(a), std::string(b), std::string(c)};
++}
++
++// The self-test: ns per call of each callable, over n calls, timed with steady_clock.
++template <typename F>
++inline double NsPerCall(F&& f, int n) {
++  volatile uint64_t sink = 0;
++  const auto start = std::chrono::steady_clock::now();
++  for (int i = 0; i < n; ++i) sink = sink + uint64_t(f());
++  const auto end = std::chrono::steady_clock::now();
++  (void)sink;
++  return n > 0 ? double(std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count()) /
++                     double(n)
++               : 0.0;
++}
++inline std::string SelfTestLine(double clock_ns, double tsc_ns, double self_ns, int n) {
++  char text[320];
++  std::snprintf(text, sizeof(text),
++                "GPU-thread split (fix 286) self-test, %d calls each: steady_clock::now %.1f ns, "
++                "rdtsc %.1f ns, pthread_self %.1f ns per call",
++                n, clock_ns, tsc_ns, self_ns);
++  return text;
++}
++
++}  // namespace xbox360ps5::gpu_split
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -13,6 +13,7 @@
+ #include "xbox360ps5/memexport_loss.hpp"  // fix 48
+ #include "xbox360ps5/app_identity.hpp"  // fix 46: the title's folder
+ #include "xbox360ps5/readback_keys.hpp"  // fix 91 diagnostic
++#include "xbox360ps5/gpu_split.hpp"  // fix 286 (test images only)
+ #include "xbox360ps5/resolution_scale.hpp"  // fix 117
+ #include "xbox360ps5/resolution_line.hpp"  // fix 232
+ #include "xbox360ps5/exit_cache_timing.hpp"  // fix 173
+@@ -2155,8 +2156,14 @@ bool VulkanCommandProcessor::HandOffSubmission() {
+   }
+   assert_false(command_buffers_writable_.empty());
+   CommandBuffer command_buffer = command_buffers_writable_.back();
++  namespace gs = xbox360ps5::gpu_split;
++  const bool gs_on = gs::On();  // fix 286: the probe's one branch
++  const uint64_t gs_start = gs_on ? gs::Now() : 0;
+   VkResult fence_result = VK_SUCCESS;
+   auto fence_acquisition = completion_timeline_.AcquireFenceForSubmission(&fence_result);
++  if (gs_on) {
++    gs::Add(gs::g.fence_ns, gs::Now() - gs_start);
++  }
+   if (!fence_acquisition) {
+     XELOGE("Failed to acquire a Vulkan fence for a submission handed to the worker: {}",
+            vk::to_string(vk::Result(fence_result)));
+@@ -2169,7 +2176,11 @@ bool VulkanCommandProcessor::HandOffSubmission() {
+   job.fence = fence_acquisition->GetFenceForSubmitting();
+   if (frame_cost_query_pool_ != VK_NULL_HANDLE) {
+     // Fix 49's timestamps, written by the worker around the replay.
++    const uint64_t gs_read_start = gs_on ? gs::Now() : 0;
+     FrameCostReadCompleted();
++    if (gs_on) {
++      gs::Add(gs::g.timestamps_ns, gs::Now() - gs_read_start);
++    }
+     const uint32_t slot = uint32_t(job.submission % kFrameCostSlots);
+     frame_cost_slot_submission_[slot] = job.submission;
+     job.query_pool = frame_cost_query_pool_;
+@@ -2188,9 +2199,23 @@ bool VulkanCommandProcessor::HandOffSubmission() {
+   command_buffers_submitted_.emplace_back(job.submission, command_buffer);
+   command_buffers_writable_.pop_back();
+   xbox360ps5::frame_cost::async_handoffs.fetch_add(1, std::memory_order_relaxed);
+-  if (async_worker_->Enqueue(std::move(job))) {
++  uint64_t gs_enqueue_start = 0;
++  if (gs_on) {
++    // Fix 286: whether the previous submission had completed (the timeline was just updated by
++    // AcquireFenceForSubmission), for the worker's split of its vkQueueSubmit.
++    gs::NoteHandOff(job.submission, GetCompletedSubmission() + 1 >= job.submission);
++    gs_enqueue_start = gs::Now();
++  }
++  const bool room_waited = async_worker_->Enqueue(std::move(job));
++  if (room_waited) {
+     xbox360ps5::frame_cost::async_room_waits.fetch_add(1, std::memory_order_relaxed);
+   }
++  if (gs_on) {
++    const uint64_t gs_end = gs::Now();
++    gs::NoteRoom(gs_end - gs_enqueue_start, room_waited);
++    gs::Add(gs::g.handoffs, 1);
++    gs::Add(gs::g.handoff_ns, gs_end - gs_start);
++  }
+   return true;
+ }
+ 
+@@ -2225,9 +2250,16 @@ void VulkanCommandProcessor::RunAsyncSubmitJob(AsyncSubmitJob& job) {
+     VkSubmitInfo submit_info = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+     submit_info.commandBufferCount = 1;
+     submit_info.pCommandBuffers = &job.command_buffer.buffer;
++    const bool gs_on = xbox360ps5::gpu_split::On();  // fix 286: the probe's one branch
++    const uint64_t gs_lock_start = gs_on ? xbox360ps5::gpu_split::Now() : 0;
+     ui::vulkan::VulkanDevice::Queue::Acquisition queue_acquisition =
+         vulkan_device->AcquireQueue(vulkan_device->queue_family_graphics_compute(), 0);
++    const uint64_t gs_submit_start = gs_on ? xbox360ps5::gpu_split::Now() : 0;
+     ok = dfn.vkQueueSubmit(queue_acquisition.queue(), 1, &submit_info, job.fence) == VK_SUCCESS;
++    if (gs_on) {
++      xbox360ps5::gpu_split::NoteWorkerSubmit(job.submission, gs_submit_start - gs_lock_start,
++                                              xbox360ps5::gpu_split::Now() - gs_submit_start);
++    }
+   }
+   if (!ok) {
+     async_submit_failed_.store(true, std::memory_order_release);
+@@ -8823,6 +8855,9 @@ void VulkanCommandProcessor::MemexportBatchBeforeDraw(
+   if (mb::GateNeedsClock(mb_settings_, kick_due)) {
+     clock();
+   }
++  if (xbox360ps5::gpu_split::On()) {
++    xbox360ps5::gpu_split::NoteDraw(now_read);  // fix 286
++  }
+   // Fix 243: with "kick-idle on" the kick waits until the GPU ran the earlier submissions
+   // (asking at most every 100 us); ending a submission behind running work blocks this thread
+   // in vkQueueSubmit.
+@@ -10827,6 +10862,55 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
+   return true;
+ }
+ 
++#if XE_PLATFORM_PS5
++// Fix 286 (xbox360ps5/gpu_split.hpp, test images only): the gpu-thread split probe's switch,
++// gpu-split.txt in the title folder at most once a second; its self-test the first time it goes
++// on, its lines every 30 s while on. GPU thread only.
++void GpuSplitRefresh() {
++  namespace gs = xbox360ps5::gpu_split;
++  static auto checked = std::chrono::steady_clock::time_point();
++  static auto window_start = std::chrono::steady_clock::time_point();
++  static bool logged = false;
++  static bool self_tested = false;
++  static gs::Settings settings;
++  const auto now = std::chrono::steady_clock::now();
++  if (logged && now - checked < std::chrono::seconds(1)) {
++    return;
++  }
++  checked = now;
++  std::string from;
++  const gs::Settings next = gs::LoadSwitch(XBOX360PS5_DATA_ROOT "/gpu-split.txt", &from);
++  if (!logged || next != settings) {
++    XELOGW("{}", gs::Describe(next, from));
++    if (next.on && !settings.on) {
++      gs::Take();  // a fresh window
++      window_start = now;
++    }
++    settings = next;
++    logged = true;
++    if (settings.on && !self_tested) {
++      self_tested = true;
++      constexpr int kCalls = 10000;
++      const double clock_ns =
++          gs::NsPerCall([] { return xbox360ps5::frame_cost::NowNs(); }, kCalls);
++      const double tsc_ns = gs::NsPerCall([] { return xbox360ps5::frame_cost::Ticks(); }, kCalls);
++      const double self_ns = gs::NsPerCall([] { return uint64_t(pthread_self()); }, kCalls);
++      XELOGW("{}", gs::SelfTestLine(clock_ns, tsc_ns, self_ns, kCalls));
++    }
++    gs::g_on.store(settings.on, std::memory_order_relaxed);
++  }
++  if (settings.on) {
++    const double window = std::chrono::duration<double>(now - window_start).count();
++    if (window >= 30.0) {
++      for (const std::string& line : gs::SummaryLines(gs::Take(), window)) {
++        XELOGW("{}", line);
++      }
++      window_start = now;
++    }
++  }
++}
++#endif
++
+ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+ #if XE_PLATFORM_PS5
+   RefreshAsyncSubmitSettings();  // fix 134
+@@ -10837,6 +10921,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+   MemexportTouchRefresh();  // fix 277: the probe's switch and lines
+   MemexportWaitTouchRefresh();  // fix 278: the switch and lines
+   DrawMemoRefresh();  // fix 268: the switch and the line
++  GpuSplitRefresh();  // fix 286
+   if (submission_open_) {
+     mb_exports_in_submission_ = 0;
+     mb_submission_end_ns_ = xbox360ps5::frame_cost::NowNs();
+@@ -10984,6 +11069,8 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+ 
+ #if XE_PLATFORM_PS5
+     frame_cost_submit.Mark(xbox360ps5::frame_cost::kSubmitSparse);  // fix 130
++    const bool gs_on = xbox360ps5::gpu_split::On();  // fix 286: the probe's one branch
++    uint64_t gs_t = gs_on ? xbox360ps5::gpu_split::Now() : 0;
+ #endif
+     // Can't cross command buffer boundaries. Close the active segment first.
+     CloseQuerySegment();
+@@ -11014,6 +11101,12 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+     const bool async_hand_off = async_submit::HandOff(
+         async_settings_.mode, is_swap, !current_submission_wait_semaphores_.empty(),
+         host_query_pool_ && host_query_pool_->HasResolveBatch());
++    if (gs_on) {  // fix 286
++      const uint64_t gs_now = xbox360ps5::gpu_split::Now();
++      xbox360ps5::gpu_split::Add(xbox360ps5::gpu_split::g.before, 1);
++      xbox360ps5::gpu_split::Add(xbox360ps5::gpu_split::g.before_ns, gs_now - gs_t);
++      gs_t = gs_now;
++    }
+     if (async_hand_off) {
+       if (!HandOffSubmission()) {
+         return false;
+@@ -11021,6 +11114,12 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+       frame_cost_submit.Mark(xbox360ps5::frame_cost::kSubmitQueue);  // fix 130: the hand-off
+     } else {
+       DrainAsyncSubmit(is_swap ? async_submit::kDrainSwap : async_submit::kDrainSync);
++      if (gs_on) {  // fix 286
++        const uint32_t kind = is_swap ? xbox360ps5::gpu_split::kSwap : xbox360ps5::gpu_split::kSync;
++        xbox360ps5::gpu_split::Add(xbox360ps5::gpu_split::g.drains[kind], 1);
++        xbox360ps5::gpu_split::Add(xbox360ps5::gpu_split::g.drain_ns[kind],
++                                   xbox360ps5::gpu_split::Now() - gs_t);
++      }
+     }
+     if (!async_hand_off) {
+ #endif
+@@ -11101,10 +11200,18 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+     }
+     submit_info.commandBufferCount = 1;
+     submit_info.pCommandBuffers = &command_buffer.buffer;
++#if XE_PLATFORM_PS5
++    const uint64_t gs_submit_start = gs_on ? xbox360ps5::gpu_split::Now() : 0;
++#endif
+     const VkResult submit_result = completion_timeline_.AcquireFenceAndSubmit(
+         vulkan_device->queue_family_graphics_compute(), 0, 1, &submit_info);
+ #if XE_PLATFORM_PS5
+     frame_cost_submit.Mark(xbox360ps5::frame_cost::kSubmitQueue);  // fix 130
++    if (gs_on) {  // fix 286: the swap's (or a synchronous) submit, with its queue lock
++      xbox360ps5::gpu_split::NoteKeptSubmit(
++          is_swap ? xbox360ps5::gpu_split::kSwap : xbox360ps5::gpu_split::kSync,
++          xbox360ps5::gpu_split::Now() - gs_submit_start);
++    }
+ #endif
+     if (submit_result != VK_SUCCESS) {
+       XELOGE("Failed to submit a GPU emulation Vulkan command buffer: {}",
+diff --git a/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_presenter.cc b/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_presenter.cc
+--- a/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_presenter.cc
++++ b/.deps/xenia-canary/src/xenia/ui/vulkan/vulkan_presenter.cc
+@@ -28,6 +28,10 @@
+ #include "xbox360ps5/present_limit.hpp"  // fix 146
+ #define XBOX360PS5_PRESENT_LIMIT 1
+ #endif
++#if __has_include("xbox360ps5/gpu_split.hpp")
++#include "xbox360ps5/gpu_split.hpp"  // fix 286 (test images only)
++#define XBOX360PS5_GPU_SPLIT 1
++#endif
+ #if __has_include("xbox360ps5/picture_features.hpp")
+ #include "xbox360ps5/picture_features.hpp"  // fix 213
+ #define XBOX360PS5_PICTURE_FEATURES 1
+@@ -2519,9 +2523,18 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
+   {
+ #if XBOX360PS5_PRESENT_STALL
+     xbox360ps5::present_stall::Span stall_span(xbox360ps5::present_stall::kSubmit);  // fix 146e
++#endif
++#if XBOX360PS5_GPU_SPLIT
++    const bool gs_on = xbox360ps5::gpu_split::On();  // fix 286: the probe's one branch
++    const uint64_t gs_start = gs_on ? xbox360ps5::gpu_split::Now() : 0;
+ #endif
+     submit_result = paint_context_.completion_timeline.AcquireFenceAndSubmit(
+         vulkan_device_->queue_family_graphics_compute(), 0, 1, &submit_info);
++#if XBOX360PS5_GPU_SPLIT
++    if (gs_on) {
++      xbox360ps5::gpu_split::NotePaintSubmit(xbox360ps5::gpu_split::Now() - gs_start);
++    }
++#endif
+   }
+   if (submit_result != VK_SUCCESS) {
+     XELOGE(
+@@ -2565,11 +2578,24 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(
+   {
+ #if XBOX360PS5_PRESENT_STALL
+     xbox360ps5::present_stall::Span stall_span(xbox360ps5::present_stall::kPresent);  // fix 146e
++#endif
++#if XBOX360PS5_GPU_SPLIT
++    const bool gs_on = xbox360ps5::gpu_split::On();  // fix 286: the probe's one branch
++    const uint64_t gs_lock_start = gs_on ? xbox360ps5::gpu_split::Now() : 0;
+ #endif
+     const VulkanDevice::Queue::Acquisition queue_acquisition =
+         vulkan_device_->AcquireQueue(paint_context_.present_queue_family, 0);
++#if XBOX360PS5_GPU_SPLIT
++    const uint64_t gs_present_start = gs_on ? xbox360ps5::gpu_split::Now() : 0;
++#endif
+     present_result =
+         PS5X360_VK_CALL(present, dfn.vkQueuePresentKHR, queue_acquisition.queue(), &present_info);
++#if XBOX360PS5_GPU_SPLIT
++    if (gs_on) {
++      xbox360ps5::gpu_split::NotePresent(gs_present_start - gs_lock_start,
++                                         xbox360ps5::gpu_split::Now() - gs_present_start);
++    }
++#endif
+   }
+   switch (present_result) {
+     case VK_SUCCESS:

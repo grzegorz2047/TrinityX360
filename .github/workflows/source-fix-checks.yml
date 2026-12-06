@@ -310,6 +310,7 @@ on:
       - 'tools/check-memexport-stop.cpp'
       - 'tools/check-halo-preset-284.cpp'
       - 'tools/check-memexport-lazy-clock.cpp'
+      - 'tools/check-gpu-split.cpp'
       - 'tools/check-power-guard.cpp'
       - 'tools/check-memexport-batch.cpp'
       - 'tools/check-memexport-kick-idle.cpp'
