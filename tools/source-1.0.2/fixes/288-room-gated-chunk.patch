@@ -1,0 +1,407 @@
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h
+@@ -24,6 +24,7 @@
+ #ifndef XENIA_GPU_VULKAN_ASYNC_SUBMIT_H_
+ #define XENIA_GPU_VULKAN_ASYNC_SUBMIT_H_
+ 
++#include <atomic>
+ #include <condition_variable>
+ #include <cstddef>
+ #include <cstdint>
+@@ -39,18 +40,50 @@ namespace async_submit {
+ 
+ enum Mode : uint32_t { kOff = 0, kWorker = 1, kChunkOnly = 2, kModes };
+ 
++// Fix 288: the room gate on the chunk end (mode 1 only). Off: a chunk ends at the chunk size, as
++// before. Idle ("room on"): it ends there only while the submit worker has nothing queued or
++// running, else the submission keeps recording until the worker is idle at a later draw or the
++// stream reaches the cap. Free: while the worker's queue has room (a hand-off would not wait).
++#define XBOX360PS5_FIX288_ROOM_GATE 1
++enum Room : uint32_t { kRoomOff = 0, kRoomIdle = 1, kRoomFree = 2, kRooms };
++inline const char* RoomName(uint32_t room) {
++  static const char* const names[] = {"off", "idle", "free"};
++  return room < kRooms ? names[room] : "?";
++}
++inline constexpr uint32_t kDefaultCapKib = 256;
++inline constexpr uint32_t kDefaultPending = 2;  // the worker's queue depth before fix 288
++inline constexpr uint32_t kMaxPendingLimit = 4;
++
+ struct Settings {
+   uint32_t mode = kOff;
+   uint32_t chunk_kib = 256;
+   uint32_t resolves = 1;  // fix 134c: query resolves handed off with their submission
++  uint32_t room = kRoomOff;           // fix 288
++  uint32_t cap_kib = kDefaultCapKib;  // fix 288: the largest a held-back chunk grows
++  uint32_t pending = kDefaultPending;  // fix 288: jobs queued or running at most
+   bool operator==(const Settings& other) const {
+-    return mode == other.mode && chunk_kib == other.chunk_kib && resolves == other.resolves;
++    return mode == other.mode && chunk_kib == other.chunk_kib && resolves == other.resolves &&
++           room == other.room && cap_kib == other.cap_kib && pending == other.pending;
+   }
+ };
+ 
+-// async-submit.txt: "mode 0|1|2", "chunk <KiB>" and "resolves 0|1" (fix 134c) lines, "#" comments. What a line does not set
+-// keeps `base`'s value (the cvars). Returns the lines not understood.
+-inline int Parse(const std::string& text, Settings& settings) {
++// A whole word as a decimal number (an optional sign, digits only).
++inline bool ParseNumber(const std::string& word, long long& value) {
++  size_t n = !word.empty() && (word[0] == '+' || word[0] == '-') ? 1 : 0;
++  if (n >= word.size()) return false;
++  long long v = 0;
++  for (; n < word.size(); ++n) {
++    if (word[n] < '0' || word[n] > '9' || v > (1LL << 40)) return false;
++    v = v * 10 + (word[n] - '0');
++  }
++  value = word[0] == '-' ? -v : v;
++  return true;
++}
++
++// Fix 288: which of its words a file set (RoomWordsSeen), for the switch line.
++enum Seen : uint32_t { kSeenRoom = 1, kSeenCap = 2, kSeenPending = 4 };
++
++inline int ParseLines(const std::string& text, Settings& settings, uint32_t* seen) {
+   int not_understood = 0;
+   std::istringstream lines(text);
+   std::string line;
+@@ -58,10 +91,26 @@ inline int Parse(const std::string& text, Settings& settings) {
+     const size_t hash = line.find('#');
+     if (hash != std::string::npos) line.resize(hash);
+     std::istringstream words(line);
+-    std::string key, extra;
++    std::string key, word, extra;
+     long long value = -1;
+     if (!(words >> key)) continue;
+-    if (!(words >> value) || (words >> extra)) {
++    if (!(words >> word) || (words >> extra)) {
++      ++not_understood;
++      continue;
++    }
++    const bool number = ParseNumber(word, value);
++    if (key == "room") {  // fix 288
++      const uint32_t room = word == "off" || word == "0"                  ? kRoomOff
++                            : word == "on" || word == "1" || word == "idle" ? kRoomIdle
++                            : word == "free" || word == "2"                ? kRoomFree
++                                                                           : kRooms;
++      if (room == kRooms) {
++        ++not_understood;
++      } else {
++        settings.room = room;
++        if (seen) *seen |= kSeenRoom;
++      }
++    } else if (!number) {
+       ++not_understood;
+     } else if (key == "mode" && value >= 0 && value < kModes) {
+       settings.mode = uint32_t(value);
+@@ -69,6 +118,12 @@ inline int Parse(const std::string& text, Settings& settings) {
+       settings.chunk_kib = uint32_t(value);
+     } else if (key == "resolves" && (value == 0 || value == 1)) {
+       settings.resolves = uint32_t(value);
++    } else if (key == "cap" && value >= 16 && value <= 65536) {  // fix 288
++      settings.cap_kib = uint32_t(value);
++      if (seen) *seen |= kSeenCap;
++    } else if (key == "pending" && value >= 2 && value <= kMaxPendingLimit) {  // fix 288
++      settings.pending = uint32_t(value);
++      if (seen) *seen |= kSeenPending;
+     } else {
+       ++not_understood;
+     }
+@@ -76,6 +131,20 @@ inline int Parse(const std::string& text, Settings& settings) {
+   return not_understood;
+ }
+ 
++// async-submit.txt: "mode 0|1|2", "chunk <KiB>" and "resolves 0|1" (fix 134c) lines, "#" comments. What a line does not set
++// keeps `base`'s value (the cvars). Returns the lines not understood.
++// Fix 288: also "room off|on|idle|free" (on = idle; 0/1/2), "cap <KiB>" (16-65536) and
++// "pending 2|3|4".
++inline int Parse(const std::string& text, Settings& settings) {
++  return ParseLines(text, settings, nullptr);
++}
++inline uint32_t RoomWordsSeen(const std::string& text) {
++  Settings scratch;
++  uint32_t seen = 0;
++  ParseLines(text, scratch, &seen);
++  return seen;
++}
++
+ // Fix 134e: the games that get mode 1 while gpu_async_submit is at its default (0) and
+ // async-submit.txt does not say otherwise. Console runs in mode 1 (1.0.5-work-fix134b to 134d):
+ // Grand Theft Auto IV (545407F2) 43 to 45.5 frames a second, 45-55 in 8 windows, 13 minutes
+@@ -137,6 +206,21 @@ inline bool ChunkDue(uint32_t mode, size_t stream_bytes, uint32_t chunk_kib) {
+   return mode != kOff && chunk_kib && stream_bytes >= size_t(chunk_kib) * 1024;
+ }
+ 
++// Fix 288: once ChunkDue, whether the chunk ends at this draw. kGateEnd: the gate is off (or not
++// mode 1), it ends as before; kGateRoom: the worker has room (idle, or a free place in its
++// queue with "room free"); kGateHold: no room, the submission keeps recording; kGateCap: no room,
++// but the stream reached the cap (never below the chunk), it ends anyway. The swap's submission,
++// the readback drains and every other EndSubmission never pass here: they end as before.
++// `pending`: the worker's jobs queued or running (Worker::Pending, a relaxed read).
++enum Gate : uint32_t { kGateEnd = 0, kGateRoom, kGateHold, kGateCap, kGates };
++inline uint32_t RoomGate(uint32_t mode, uint32_t room, size_t stream_bytes, uint32_t chunk_kib,
++                         uint32_t cap_kib, uint32_t pending, uint32_t max_pending) {
++  if (mode != kWorker || room == kRoomOff || room >= kRooms) return kGateEnd;
++  if (room == kRoomIdle ? pending == 0 : pending < max_pending) return kGateRoom;
++  const uint32_t cap = cap_kib > chunk_kib ? cap_kib : chunk_kib;
++  return stream_bytes >= size_t(cap) * 1024 ? kGateCap : kGateHold;
++}
++
+ // At the end of a submission: whether the worker gets it. Never the swap's (the presenter
+ // submits after it), nor one with wait semaphores (sparse binds) or query resolves to record.
+ inline bool HandOff(uint32_t mode, bool is_swap, bool wait_semaphores, bool query_resolves) {
+@@ -169,20 +253,37 @@ inline const char* DrainReasonName(uint32_t reason) {
+ 
+ // The jobs, run one at a time in order by Loop on the worker thread. At most kMaxPending are
+ // queued or running: Enqueue waits for room.
++// Fix 288: the depth is max_pending() (SetMaxPending, 2 to kMaxPendingLimit, "pending" in the
++// file; the caller's pool of recorded-command buffers must hold one more), and Pending() reads
++// the jobs queued or running without the mutex, for the room gate at every chunk.
+ template <class Job>
+ class Worker {
+  public:
+-  static constexpr size_t kMaxPending = 2;
++  static constexpr size_t kMaxPending = kDefaultPending;
+   // Returns whether it had to wait for room.
+   bool Enqueue(Job&& job) {
+     std::unique_lock<std::mutex> lock(mutex_);
+-    const bool waited = queue_.size() + (running_ ? 1 : 0) >= kMaxPending;
+-    room_.wait(lock, [&] { return queue_.size() + (running_ ? 1 : 0) < kMaxPending; });
++    const bool waited = Count() >= max_pending_;
++    room_.wait(lock, [&] { return Count() < max_pending_; });
+     queue_.push_back(std::move(job));
+     ++enqueued_;
++    pending_.store(uint32_t(Count()), std::memory_order_relaxed);  // fix 288
+     work_.notify_one();
+     return waited;
+   }
++  // Fix 288: jobs queued or running, as last stored (no lock).
++  uint32_t Pending() const { return pending_.load(std::memory_order_relaxed); }
++  void SetMaxPending(size_t max_pending) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    max_pending_ = max_pending < kMaxPending ? kMaxPending
++                   : max_pending > kMaxPendingLimit ? kMaxPendingLimit
++                                                    : max_pending;
++    room_.notify_all();
++  }
++  size_t max_pending() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return max_pending_;
++  }
+   // Returns whether there was anything to wait for.
+   bool Drain() {
+     std::unique_lock<std::mutex> lock(mutex_);
+@@ -207,6 +308,7 @@ class Worker {
+       run(job);
+       lock.lock();
+       running_ = false;
++      pending_.store(uint32_t(Count()), std::memory_order_relaxed);  // fix 288
+       ++done_;
+       room_.notify_all();
+       if (queue_.empty()) idle_.notify_all();
+@@ -228,11 +330,14 @@ class Worker {
+   }
+ 
+  private:
++  size_t Count() const { return queue_.size() + (running_ ? 1 : 0); }  // under mutex_
+   mutable std::mutex mutex_;
+   std::condition_variable work_, room_, idle_;
+   std::deque<Job> queue_;
+   bool running_ = false, stop_ = false;
+   uint64_t enqueued_ = 0, done_ = 0;
++  size_t max_pending_ = kMaxPending;       // fix 288
++  std::atomic<uint32_t> pending_{0};      // fix 288
+ };
+ 
+ }  // namespace async_submit
+diff --git a/include/xbox360ps5/frame_cost.hpp b/include/xbox360ps5/frame_cost.hpp
+--- a/include/xbox360ps5/frame_cost.hpp
++++ b/include/xbox360ps5/frame_cost.hpp
+@@ -1108,6 +1108,13 @@ inline std::atomic<uint64_t> async_handoffs{0}, async_chunks{0}, async_room_wait
+     async_worker_submit_ns{0}, async_drain_ns{0};
+ inline std::array<std::atomic<uint64_t>, 5> async_drains{};
+ inline std::atomic<uint32_t> async_mode_now{0}, async_chunk_kib_now{256};
++// Fix 288 (async_submit.h RoomGate): the chunks ended with the worker having room, those ended
++// at the cap, the submissions held back for room (once each) and the draws they were held at;
++// async_chunks still counts every chunk ended. The GPU thread is the only writer. The gate's
++// settings for the line (room 0 off, 1 idle, 2 free).
++inline std::atomic<uint64_t> async_chunks_room{0}, async_chunks_cap{0}, async_chunks_held{0},
++    async_held_draws{0};
++inline std::atomic<uint32_t> async_room_now{0}, async_cap_kib_now{256}, async_pending_now{2};
+ // Fix 134b: the "wait" drains by the line of vulkan_command_processor.cc that waited (fix 58's
+ // line scope); up to four lines, the rest under line -1. The GPU thread is the only writer.
+ // Fix 134c: the submissions mode 1 kept on the GPU thread, by reason (the swap, sparse binds,
+@@ -1174,13 +1181,37 @@ class AsyncSubmitReporter {
+                   "; kept on the GPU thread per frame: swap %.2f, sparse binds %.2f, query resolves %.2f; "
+                   "handed off with query resolves %.2f per frame",
+                   kept[0] / f, kept[1] / f, kept[2] / f, kept[3] / f);
+-    return std::string(text) + "; wait drains by line: " + (lines.empty() ? "none" : lines) + kept_text;
++    return std::string(text) + "; wait drains by line: " + (lines.empty() ? "none" : lines) + kept_text +
++           RoomText(f);
+   }
+ 
+  private:
++  // Fix 288: the room gate's part, while it is on or the worker's queue is not the default 2.
++  std::string RoomText(double f) {
++    const std::atomic<uint64_t>* const counters[4] = {&async_chunks_room, &async_chunks_cap, &async_chunks_held,
++                                                      &async_held_draws};
++    double d[4];
++    for (int n = 0; n < 4; ++n) {
++      const uint64_t now = counters[n]->load(std::memory_order_relaxed);
++      d[n] = double(now - last_room_[n]);
++      last_room_[n] = now;
++    }
++    const uint32_t room = async_room_now.load(std::memory_order_relaxed);
++    const uint32_t pending = async_pending_now.load(std::memory_order_relaxed);
++    if (!room && pending == 2) return std::string();
++    static const char* const names[] = {"off", "idle", "free"};
++    char room_text[288];
++    std::snprintf(room_text, sizeof(room_text),
++                  "; room gate (fix 288: room %s, cap %u KiB, worker queue %u) per frame: chunks ended early "
++                  "(%s) %.2f, ended at the cap %.2f, held back for room %.2f (at %.1f draws)",
++                  room < 3 ? names[room] : "?", async_cap_kib_now.load(std::memory_order_relaxed), pending,
++                  room == 2 ? "worker had room" : room == 1 ? "worker idle" : "gate off", d[0] / f, d[1] / f, d[2] / f, d[3] / f);
++    return room_text;
++  }
+   uint64_t last_[11] = {};
+   uint64_t last_lines_[4] = {};
+   uint64_t last_kept_[4] = {};
++  uint64_t last_room_[4] = {};
+ };
+ 
+ // "Frame time uploads (GPU thread): ..." since its previous line.
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+@@ -899,6 +899,12 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   std::atomic<uint64_t> async_submitted_{0};
+   uint64_t async_handed_off_ = 0;
+   void RefreshAsyncSubmitSettings();
++  bool AsyncChunkRoom();  // fix 288
++  // Fix 288: the gate's last answer (async_submit::Gate), the submission last held back and the
++  // worker depth applied.
++  uint32_t async_gate_last_ = 0;
++  uint64_t async_held_submission_ = 0;
++  uint32_t async_pending_applied_ = async_submit::kDefaultPending;
+   bool HandOffSubmission();
+   void RunAsyncSubmitJob(AsyncSubmitJob& job);
+   void DrainAsyncSubmit(uint32_t reason);
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -2092,6 +2092,7 @@ void VulkanCommandProcessor::RefreshAsyncSubmitSettings() {
+   const uint32_t chunk_before_file = next.chunk_kib;
+   const char* const path = XBOX360PS5_DATA_ROOT "/async-submit.txt";
+   int not_understood = 0;
++  uint32_t room_seen = 0;  // fix 288
+   bool from_file = false;
+   if (FILE* file = std::fopen(path, "rb")) {
+     std::string text;
+@@ -2100,6 +2101,7 @@ void VulkanCommandProcessor::RefreshAsyncSubmitSettings() {
+     while ((got = std::fread(chunk, 1, sizeof(chunk), file)) > 0) text.append(chunk, got);
+     std::fclose(file);
+     not_understood = async_submit::Parse(text, next);
++    room_seen = async_submit::RoomWordsSeen(text);  // fix 288
+     from_file = true;
+   }
+   if (from_file) {
+@@ -2116,6 +2118,9 @@ void VulkanCommandProcessor::RefreshAsyncSubmitSettings() {
+   async_settings_logged_ = true;
+   xbox360ps5::frame_cost::async_mode_now.store(next.mode, std::memory_order_relaxed);
+   xbox360ps5::frame_cost::async_chunk_kib_now.store(next.chunk_kib, std::memory_order_relaxed);
++  xbox360ps5::frame_cost::async_room_now.store(next.room, std::memory_order_relaxed);  // fix 288
++  xbox360ps5::frame_cost::async_cap_kib_now.store(next.cap_kib, std::memory_order_relaxed);
++  xbox360ps5::frame_cost::async_pending_now.store(next.pending, std::memory_order_relaxed);
+   XELOGW("Async submit (fix 134): mode {} ({}), chunk {} KiB, query resolves {} (fix 134c), from {}{}",
+          next.mode,
+          next.mode == async_submit::kWorker      ? "chunks to the submit worker"
+@@ -2131,6 +2136,51 @@ void VulkanCommandProcessor::RefreshAsyncSubmitSettings() {
+                                 title_id)
+                   : std::string()),
+          not_understood ? fmt::format(", {} lines not understood", not_understood) : std::string());
++  // Fix 288: the room gate's line, each word with where it came from.
++  const auto from = [&](uint32_t bit) {
++    return (room_seen & bit) ? "async-submit.txt" : "the default";
++  };
++  XELOGW("Async submit room gate (fix 288): room {} ({}; from {}), cap {} KiB (from {}), worker "
++         "queue {} (from {}){}",
++         async_submit::RoomName(next.room),
++         next.room == async_submit::kRoomIdle
++             ? "a chunk ends early only while the submit worker is idle, else at a later draw or "
++               "the cap"
++         : next.room == async_submit::kRoomFree
++             ? "a chunk ends early only while the submit worker's queue has room, else at a later "
++               "draw or the cap"
++             : "chunks end at the chunk size, as before",
++         from(async_submit::kSeenRoom), next.cap_kib, from(async_submit::kSeenCap), next.pending,
++         from(async_submit::kSeenPending),
++         next.room != async_submit::kRoomOff && next.mode != async_submit::kWorker
++             ? "; not in force: only mode 1 has the worker"
++             : "");
++}
++
++// Fix 288 (async_submit.h RoomGate): at a draw where a chunk is due, whether it ends here. Off
++// (the default) or outside mode 1: true at once, as before. Else by the worker's jobs queued or
++// running (a relaxed read, no lock): held back, the submission keeps recording (counted once per
++// submission, and per draw).
++bool VulkanCommandProcessor::AsyncChunkRoom() {
++  if (async_settings_.room == async_submit::kRoomOff ||
++      async_settings_.mode != async_submit::kWorker) {
++    async_gate_last_ = async_submit::kGateEnd;
++    return true;
++  }
++  const uint32_t pending = async_worker_ ? async_worker_->Pending() : 0;
++  async_gate_last_ = async_submit::RoomGate(
++      async_settings_.mode, async_settings_.room, deferred_command_buffer_.stream_bytes(),
++      async_settings_.chunk_kib, async_settings_.cap_kib, pending, async_settings_.pending);
++  if (async_gate_last_ != async_submit::kGateHold) {
++    return true;
++  }
++  xbox360ps5::frame_cost::async_held_draws.fetch_add(1, std::memory_order_relaxed);
++  const uint64_t submission = GetCurrentSubmission();
++  if (async_held_submission_ != submission) {
++    async_held_submission_ = submission;
++    xbox360ps5::frame_cost::async_chunks_held.fetch_add(1, std::memory_order_relaxed);
++  }
++  return false;
+ }
+ 
+ // Fix 134: the submission goes to the worker. Its fence is acquired here and the timeline told
+@@ -2154,6 +2204,17 @@ bool VulkanCommandProcessor::HandOffSubmission() {
+     async_worker_thread_->Create();
+     XELOGW("Async submit (fix 134): the submit worker thread started");
+   }
++  // Fix 288: "pending 2-4": the worker's queue depth; the pool of recorded-command buffers holds
++  // one more (one waits in Enqueue). The pool grows first and never shrinks.
++  if (async_pending_applied_ != async_settings_.pending) {
++    while (async_command_buffers_.size() < size_t(async_settings_.pending) + 1) {
++      async_command_buffers_.push_back(std::make_unique<DeferredCommandBuffer>(*this));
++      std::lock_guard<std::mutex> lock(async_free_mutex_);
++      async_free_command_buffers_.push_back(async_command_buffers_.back().get());
++    }
++    async_worker_->SetMaxPending(async_settings_.pending);
++    async_pending_applied_ = async_settings_.pending;
++  }
+   assert_false(command_buffers_writable_.empty());
+   CommandBuffer command_buffer = command_buffers_writable_.back();
+   namespace gs = xbox360ps5::gpu_split;
+@@ -5421,12 +5482,20 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
+   }
+   // Fix 134: once the recorded commands reach the chunk size, the submission ends before this
+   // draw (handed to the worker in mode 1, submitted here in mode 2).
++  // Fix 288: with "room" in async-submit.txt, in mode 1 only while the worker has room
++  // (AsyncChunkRoom), else at a later draw or at the cap.
+   if (submission_open_ &&
+       async_submit::ChunkDue(async_settings_.mode,
+                              deferred_command_buffer_.stream_bytes(),
+                              async_settings_.chunk_kib) &&
++      AsyncChunkRoom() &&
+       CanEndSubmissionImmediately()) {
+     xbox360ps5::frame_cost::async_chunks.fetch_add(1, std::memory_order_relaxed);
++    if (async_gate_last_ == async_submit::kGateRoom) {  // fix 288
++      xbox360ps5::frame_cost::async_chunks_room.fetch_add(1, std::memory_order_relaxed);
++    } else if (async_gate_last_ == async_submit::kGateCap) {
++      xbox360ps5::frame_cost::async_chunks_cap.fetch_add(1, std::memory_order_relaxed);
++    }
+     EndSubmission(false);
+   }
+   MemexportBatchBeforeDraw(index_buffer_info);  // fix 235: the kick
