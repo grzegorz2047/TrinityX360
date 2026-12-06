@@ -313,6 +313,7 @@ on:
       - 'tools/check-gta4-memo-preset.cpp'
       - 'tools/check-draw-memo-option.cpp'
       - 'tools/check-guide-log-choice.cpp'
+      - 'tools/check-gpu-time.cpp'
       - 'tools/check-power-guard.cpp'
       - 'tools/check-memexport-batch.cpp'
       - 'tools/check-memexport-kick-idle.cpp'

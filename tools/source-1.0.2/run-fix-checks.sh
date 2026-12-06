@@ -319,6 +319,7 @@ checks=(
   check-gta4-memo-preset.cpp       # fix 291
   check-draw-memo-option.cpp       # fixes 292, 292b
   check-guide-log-choice.cpp       # fix 292c
+  check-gpu-time.cpp               # fixes 290, 295
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -623,6 +624,7 @@ declare -A fix_of=(
   [check-gta4-memo-preset.cpp]=291
   [check-draw-memo-option.cpp]=292
   [check-guide-log-choice.cpp]=292c
+  [check-gpu-time.cpp]="290 295"
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
 # line in build/fix-checks/<check>.includes for compile-one.sh.
