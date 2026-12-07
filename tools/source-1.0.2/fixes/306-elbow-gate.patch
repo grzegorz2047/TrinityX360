@@ -1,0 +1,36 @@
+diff --git a/include/xbox360ps5/body_scale.hpp b/include/xbox360ps5/body_scale.hpp
+--- a/include/xbox360ps5/body_scale.hpp
++++ b/include/xbox360ps5/body_scale.hpp
+@@ -35,6 +35,15 @@ constexpr float kMinimumBoneShare = 0.9f;
+ constexpr float kLargestBodyScale = 2.0f, kSmallestBodyScale = 0.8f;
+ // 1.0.5_candidate_2: a bent arm whose hand is by its shoulder in the picture (an adult's metres).
+ constexpr float kNearShoulderFlat = 0.12f, kBentElbowDegrees = 125.0f;
++// Fix 306 (#95): ... and only with the elbow raised, at most this far below its shoulder (an
++// adult's metres). A hand held out in front of its shoulder with the elbow down and the forearm
++// at the camera (a menu hand cursor) looks to the phone like a hand on the shoulder: in the
++// Kinect Sports menu recordings the rule put such hands 0.25-0.44 m back onto the chest, where
++// the virtual depth picture hides them in the body (755 of 1800 frames) and the cursor is lost.
++// Their elbows were 0.13-0.14 m below the shoulder (median); in Dragon Ball Z's "hands on the
++// shoulders" recordings of 1.0.5_candidate_1..3 the elbows were at shoulder height (median
++// 0.04 m below to 0.03 m above), and 96-99 % of those frames keep the rule.
++constexpr float kRaisedElbowDrop = 0.08f;
+ // 1.0.5_candidate_3: the body's depth is re-centred on the bridge's body distance (Z = 0 at
+ // 2.5 m) over about five seconds. The phone page calibrates the distance from the body's size
+ // in its first second, as if the player stood at its "distance" setting; started near the phone,
+@@ -197,12 +206,15 @@ inline Frame NormalizeBody(const BodyScaleState& state, const Frame& pose, float
+     // comes back to the shoulder). With the hand by its shoulder in the picture and the elbow
+     // bent, the forearm (and the hand) take the depth sign that puts the hand nearer the
+     // shoulder. A straight arm at the camera (a punch) is not bent and keeps its depth.
++    // Fix 306: only with the elbow raised (kRaisedElbowDrop); a hand cursor held in front of the
++    // shoulder, elbow down, keeps the depth the phone gave it.
+     const Joint& shoulder = out.joints[arm[0]];
+     Joint& elbow = out.joints[arm[1]];
+     Joint& wrist = out.joints[arm[2]];
+     Joint& hand = out.joints[arm[3]];
+     const float flat_to_shoulder = std::hypot(hand.x - shoulder.x, hand.y - shoulder.y);
+-    if (flat_to_shoulder < kNearShoulderFlat * size && ElbowDegrees(shoulder, elbow, wrist) < kBentElbowDegrees) {
++    if (flat_to_shoulder < kNearShoulderFlat * size && ElbowDegrees(shoulder, elbow, wrist) < kBentElbowDegrees &&
++        shoulder.y - elbow.y <= kRaisedElbowDrop * size) {
+       Joint wrist_flipped = wrist, hand_flipped = hand;
+       wrist_flipped.z = elbow.z - (wrist.z - elbow.z);
+       hand_flipped.z = wrist_flipped.z - (hand.z - wrist.z);

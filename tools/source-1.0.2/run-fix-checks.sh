@@ -328,6 +328,7 @@ checks=(
   check-skeleton-resample.cpp      # fix 303
   check-scale-preset.cpp           # fix 304 (a preset's 1x, Halo 4)
   check-arm-guard.cpp              # fix 305
+  check-elbow-gate.cpp             # fix 306
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -643,6 +644,7 @@ declare -A fix_of=(
   [check-skeleton-resample.cpp]=303
   [check-scale-preset.cpp]=304
   [check-arm-guard.cpp]=305
+  [check-elbow-gate.cpp]="303 305 306"
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
 # line in build/fix-checks/<check>.includes for compile-one.sh.
