@@ -485,6 +485,7 @@ also listed here.
 | 299 (`299-resolve-slots-32`) | Games that read the same picture back from the video chip many times a frame (Halo 4 at 1x: up to 22 times) no longer wait for each copy: such a picture gets up to 32 copies kept instead of 8. Halo 4 at 1x spent about half a second of every second waiting for them | host-checked (`tools/check-resolve-slots-32.cpp`) |
 | 300 (`300-mw3-async-preset`) | Call of Duty: Modern Warfare 3 now prepares its frames in parallel with sending them to the video chip: in a console test it ran about 29 frames a second where it ran 27 before in similar scenes | host-checked (`tools/check-mw3-async-preset.cpp`) |
 | 301 (`301-mw3-memory-preset`) | Call of Duty: Modern Warfare 3 now starts with "Optimized video memory" on, as Modern Warfare 2 does: the data it rewrites every frame is compared instead of watched, which spared Modern Warfare 2 and The Sims 3 most of that work. You can still switch it off in the game's own settings | host-checked (`tools/check-mw3-memory-preset.cpp`) |
+| 304 (`304-scale-from-preset`) | Halo 4 now runs at 1x unless the player picks a resolution scale for it: at 2x its corridor floor went black and its opening cutscene lost textures. Any game's recommended settings can now ask for 1x this way, and the log says whether the scale came from the game's own setting, its recommended setting or the general one. | host-checked (`tools/check-scale-preset.cpp`) |
 
 ## Comparison with the official executable
 
