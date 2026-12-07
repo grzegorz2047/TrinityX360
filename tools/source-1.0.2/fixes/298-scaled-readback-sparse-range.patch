@@ -2,7 +2,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/scaled_resolve_range.h b/.d
 new file mode 100644
 --- /dev/null
 +++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/scaled_resolve_range.h
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,102 @@
 +/**
 + * Xbox360PS5, fix 298: the readback of a resolution-scaled resolve with sparse scaled resolve
 + * buffers.
@@ -60,8 +60,10 @@ new file mode 100644
 +enum Skip : uint8_t { kOutside, kWide, kUnaligned, kUnderTile, kNoBuffer, kSkips };
 +
 +// One window of scaled resolves read back: those IssueCopy looked at, those downscaled, those
-+// copied to guest memory (and their bytes at 1x), those fix 142i queued for later delivery, and
-+// the ones skipped, by reason.
++// copied to guest memory (and their bytes at 1x), those fix 142i queued for later delivery (its
++// own-copy queue and fix 59's late one), and the ones skipped, by reason. Other() is the rest:
++// copies not made yet that nothing queued, copies fix 91h keeps out, a key's first resolve, and
++// allocation failures; with it the line adds up to the scaled resolves.
 +struct Counts {
 +  uint64_t scaled = 0;
 +  uint64_t downscaled = 0;
@@ -71,16 +73,25 @@ new file mode 100644
 +  uint64_t skipped[kSkips] = {};
 +};
 +
++// The scaled resolves neither skipped, copied nor queued (0 if the counts do not add up).
++inline uint64_t Other(const Counts& c) {
++  uint64_t accounted = c.delivered + c.queued;
++  for (uint64_t skipped : c.skipped) accounted += skipped;
++  return c.scaled > accounted ? c.scaled - accounted : 0;
++}
++
 +inline std::string Line(uint32_t scale_x, uint32_t scale_y, double seconds, const Counts& c) {
 +  char text[512];
 +  std::snprintf(text, sizeof(text),
 +                "Resolve readback at %ux%u, last %.0f s (fix 298): %llu scaled resolves to read "
-+                "back, %llu downscaled, %llu copied to guest memory (%.1f MiB at 1x), %llu queued; "
++                "back, %llu downscaled, %llu copied to guest memory (%.1f MiB at 1x), %llu queued, "
++                "%llu other (not made yet, kept out or failed); "
 +                "skipped: %llu outside the current scaled range, %llu at 128 bpp, %llu unaligned, "
 +                "%llu under one tile, %llu without a buffer",
 +                scale_x, scale_y, seconds, (unsigned long long)c.scaled,
 +                (unsigned long long)c.downscaled, (unsigned long long)c.delivered,
 +                double(c.delivered_bytes) / (1024.0 * 1024.0), (unsigned long long)c.queued,
++                (unsigned long long)Other(c),
 +                (unsigned long long)c.skipped[kOutside], (unsigned long long)c.skipped[kWide],
 +                (unsigned long long)c.skipped[kUnaligned],
 +                (unsigned long long)c.skipped[kUnderTile],
@@ -247,7 +258,15 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
          return true;
        }
  #endif
-@@ -8286,6 +8314,10 @@ bool VulkanCommandProcessor::IssueCopy() {
+@@ -8244,6 +8272,7 @@ bool VulkanCommandProcessor::IssueCopy() {
+           fix142i::pending.push_back({resolve_key, read_index, read_submission, written_address,
+                                       readback_length, frame_current_, false});
+           ++fix142i::deferred_late;
++          if (is_scaled) ++fix298::counts.queued;  // fix 298: fix 59's late copy, queued
+           if (fix157::board.enabled.load(std::memory_order_relaxed)) {
+             // Fix 157: a read of this copy waits for it too.
+             fix157::Publish(fix142i::pending.back());
+@@ -8286,6 +8315,10 @@ bool VulkanCommandProcessor::IssueCopy() {
          } else {
            memory::vastcpy(memory_->TranslatePhysical(written_address),
                            static_cast<uint8_t*>(mapped_data), readback_length);

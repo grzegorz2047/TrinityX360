@@ -159,18 +159,30 @@ void CheckLine() {
   srr::Counts c;
   c.scaled = 812;
   c.downscaled = 790;
-  c.delivered = 640;
+  c.delivered = 600;
   c.delivered_bytes = 12u << 20;
   c.queued = 150;
   c.skipped[srr::kWide] = 2;
   c.skipped[srr::kUnderTile] = 20;
+  Expect(srr::Other(c) == 40, "(d) the rest: 812 - 22 skipped - 600 copied - 150 queued");
   const std::string line = srr::Line(2, 2, 30.4, c);
   Expect(line ==
              "Resolve readback at 2x2, last 30 s (fix 298): 812 scaled resolves to read back, 790 "
-             "downscaled, 640 copied to guest memory (12.0 MiB at 1x), 150 queued; skipped: 0 "
+             "downscaled, 600 copied to guest memory (12.0 MiB at 1x), 150 queued, 40 other (not made "
+             "yet, kept out or failed); skipped: 0 "
              "outside the current scaled range, 2 at 128 bpp, 0 unaligned, 20 under one tile, 0 "
              "without a buffer",
          "(d) the line: " + line);
+  srr::Counts over;
+  over.scaled = 10;
+  over.delivered = 8;
+  over.queued = 2;
+  Expect(srr::Other(over) == 0, "(d) all accounted for: no other");
+  over.skipped[srr::kNoBuffer] = 1;
+  Expect(srr::Other(over) == 0, "(d) counts past the scaled ones: 0, not a wrap");
+  over.skipped[srr::kNoBuffer] = 0;
+  over.queued = 1;
+  Expect(srr::Other(over) == 1, "(d) one left: other 1");
 }
 
 // (e)
@@ -197,6 +209,11 @@ void CheckTree() {
       ReadText(".deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc");
   const std::string copy = Section(cp, "bool VulkanCommandProcessor::IssueCopy() {", "\n}\n");
   Expect(!copy.empty(), "(e) IssueCopy found");
+  Expect(Has(copy, "      current_range.start = texture_cache_->GetCurrentScaledResolveRangeStartScaled();\n"
+                   "      current_range.length = "
+                   "texture_cache_->GetCurrentScaledResolveRangeLengthScaled();\n"
+                   "      if (!fix298::srr::Contains(current_range, scaled_start, scaled_length)) {"),
+         "(e) IssueCopy reads the recorded range from the texture cache right before the test");
   Expect(Has(copy, "if (!fix298::srr::Contains(current_range, scaled_start, scaled_length)) {") &&
              !Has(copy, "if (!range_length_scaled ||"),
          "(e) IssueCopy tests the extent with Contains, the old inline test is gone");
@@ -211,15 +228,20 @@ void CheckTree() {
   size_t last = 0;
   for (const char* skip : skips) {
     const size_t at = scaled.find(skip);
-    Expect(at != std::string::npos && at > last && scaled.find("return true;", at) != std::string::npos,
+    Expect(at != std::string::npos && at > last &&
+               scaled.find(std::string(skip) + "  // fix 298\n        return true;") == at,
            std::string("(e) counted before its return, in order: ") + skip);
     if (at != std::string::npos) last = at;
   }
   Expect(Has(scaled, "++fix298::counts.scaled;"), "(e) each scaled resolve to read back counted");
   Expect(Has(copy, "done_tiles += chunk_tiles;\n      }\n      ++fix298::counts.downscaled;"),
          "(e) the downscale counted after its dispatches");
-  Expect(Has(copy, "if (is_scaled) ++fix298::counts.queued;  // fix 298"),
-         "(e) fix 142i's queued copies counted");
+  Expect(Has(copy, "if (fix233_reason > fix233::kHit) ++fix233::queued;  // fix 233\n"
+                   "        if (is_scaled) ++fix298::counts.queued;  // fix 298\n"),
+         "(e) fix 142i's queued own copies counted");
+  Expect(Has(copy, "          ++fix142i::deferred_late;\n"
+                   "          if (is_scaled) ++fix298::counts.queued;  // fix 298"),
+         "(e) fix 142i's queued late copies (fix 59) counted");
   Expect(Has(copy, "static_cast<uint8_t*>(mapped_data), readback_length);\n          if (is_scaled) "
                    "{  // fix 298\n            ++fix298::counts.delivered;\n            "
                    "fix298::counts.delivered_bytes += readback_length;"),
