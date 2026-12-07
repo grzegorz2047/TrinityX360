@@ -318,6 +318,7 @@ on:
       - 'tools/check-gpu-time.cpp'
       - 'tools/check-halo-preset-297.cpp'
       - 'tools/check-memexport-auto.cpp'
+      - 'tools/check-resolve-slots-32.cpp'
       - 'tools/check-mw3-async-preset.cpp'
       - 'tools/check-mw3-memory-preset.cpp'
       - 'tools/check-power-guard.cpp'

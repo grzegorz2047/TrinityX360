@@ -322,6 +322,7 @@ checks=(
   check-gpu-time.cpp               # fixes 290, 295
   check-halo-preset-297.cpp        # fix 297
   check-memexport-auto.cpp         # fix 297 (the measured profile)
+  check-resolve-slots-32.cpp       # fix 299
   check-mw3-async-preset.cpp       # fix 300 (MW3 async preset)
   check-mw3-memory-preset.cpp      # fix 301 (MW3 memory preset)
 )
@@ -632,6 +633,7 @@ declare -A fix_of=(
   [check-gpu-time.cpp]="290 295"
   [check-halo-preset-297.cpp]=297
   [check-memexport-auto.cpp]=297
+  [check-resolve-slots-32.cpp]=299
   [check-mw3-async-preset.cpp]=300
   [check-mw3-memory-preset.cpp]=301
 )
