@@ -487,6 +487,7 @@ also listed here.
 | 301 (`301-mw3-memory-preset`) | Call of Duty: Modern Warfare 3 now starts with "Optimized video memory" on, as Modern Warfare 2 does: the data it rewrites every frame is compared instead of watched, which spared Modern Warfare 2 and The Sims 3 most of that work. You can still switch it off in the game's own settings | host-checked (`tools/check-mw3-memory-preset.cpp`) |
 | 303 (`303-skeleton-resample`) | issue #95: with the phone camera as Kinect, the body moves smoothly between the phone's updates (about 15-20 a second) instead of in steps, so quick moves such as Kinect Adventures' "reach forward and pull" reach the game as a movement. About 50-70 ms of extra delay; `skeleton-resample.txt` with the word `off` in the data folder turns it off. |
 | 304 (`304-scale-from-preset`) | Halo 4 now runs at 1x unless the player picks a resolution scale for it: at 2x its corridor floor went black and its opening cutscene lost textures. Any game's recommended settings can now ask for 1x this way, and the log says whether the scale came from the game's own setting, its recommended setting or the general one. | host-checked (`tools/check-scale-preset.cpp`) |
+| 305 (`305-arm-guard`) | issue #95: with the phone camera as Kinect, arms reached at the camera no longer flip behind the body, and a hand the phone cannot see well (often one in front of the body) no longer jumps around: it moves calmly until the phone sees it again. `arm-guard.txt` with the word `off` in the data folder turns it off. |
 
 ## Comparison with the official executable
 

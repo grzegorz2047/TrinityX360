@@ -327,6 +327,7 @@ checks=(
   check-mw3-memory-preset.cpp      # fix 301 (MW3 memory preset)
   check-skeleton-resample.cpp      # fix 303
   check-scale-preset.cpp           # fix 304 (a preset's 1x, Halo 4)
+  check-arm-guard.cpp              # fix 305
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -641,6 +642,7 @@ declare -A fix_of=(
   [check-mw3-memory-preset.cpp]=301
   [check-skeleton-resample.cpp]=303
   [check-scale-preset.cpp]=304
+  [check-arm-guard.cpp]=305
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
 # line in build/fix-checks/<check>.includes for compile-one.sh.
