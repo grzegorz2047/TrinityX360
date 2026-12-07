@@ -17,6 +17,8 @@
 // flip tiles was garbage for a moment after Show Off & Share with readback off; seven rows.
 // Fix 135 adds Dragon Age II (4541090B) with readback Fast ({"readback", 1}): the picture of a new
 // save in its Load Game list was noise with readback off; eight rows.
+// Fix 301 adds Modern Warfare 3 (415608CB) with Optimized video memory ({"memory_boost", 1}):
+// nine rows.
 // Built against the assembled 1.0.2 tree and run from its root (run-fix-checks.sh).
 #undef NDEBUG
 #include <cstdio>
@@ -82,7 +84,14 @@ void CheckTree() {
          "Kinect Sports is recommended readback Fast alone, fix 131 (" + value("4D5308C9") + ")");
   Expect(value("4541090B") == R"({"readback", 1})",
          "Dragon Age II is recommended readback Fast alone, fix 135 (" + value("4541090B") + ")");
-  Expect(rows.size() == 8, "eight built-in rows (" + std::to_string(rows.size()) + ")");
+  // Fix 301 adds Modern Warfare 3 (415608CB) with Optimized video memory alone: nine rows
+  // (check-mw3-memory-preset.cpp checks it; a build without fix 301 has eight).
+  const bool mw3 = rows.count("415608CB") != 0;
+  Expect(!mw3 || value("415608CB") == R"({"memory_boost", 1})",
+         "Modern Warfare 3, when there, is recommended Optimized video memory alone (" +
+             value("415608CB") + ")");
+  Expect(rows.size() == (mw3 ? 9u : 8u),
+         std::string(mw3 ? "nine" : "eight") + " built-in rows (" + std::to_string(rows.size()) + ")");
 
   const std::regex option(R"re(\{"memory_boost", &S::memory_boost, (\d+), W::(\w+), (\d+), (true|false),)re");
   std::smatch m;

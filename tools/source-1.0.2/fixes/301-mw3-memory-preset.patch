@@ -1,0 +1,20 @@
+diff --git a/src/launcher.cpp b/src/launcher.cpp
+--- a/src/launcher.cpp
++++ b/src/launcher.cpp
+@@ -906,6 +906,16 @@ GameOverrides GamePreset(const std::string& title_id) {
+       // 24 to 30 with it. The player's own choice for the game still wins.
+       {"41560817", {{"memory_boost", 1}}},
+       {"5454082B", {{"memory_boost", 1}}},
++      // Fix 301: and Modern Warfare 3 (415608CB), the same engine as Modern Warfare 2. Without
++      // it its GPU thread re-protects the vertex and index data the game rewrites every frame:
++      // on 1.0.10-work-line-gpu-time at 2x (2026-12-07, research mw3) "marking valid" took
++      // 302 ms/s (7,689 protections a second on view A0000000), the global lock 174 ms/s of
++      // waiting, and a write invalidated the whole 256 KiB block around it, so blocks with no
++      // writes of their own were re-protected about 145 times a second. With it, such data is
++      // compared by content once per part of the ring (fixes 36, 87, 102, 111) and a write
++      // invalidates 16 KiB around it ("Memory update window"). Its presets.txt values
++      // (memexport, readback Fast, no promotion) still apply on top.
++      {"415608CB", {{"memory_boost", 1}}},
+       // Fix 122: The Sims 3 reads back what the GPU draws into its own pictures (about 1 MB
+       // targets, some 16 times in 30 s: the Sim's face for the distance, the household
+       // portrait). With readback off they are not copied and the face is black at distance, the
