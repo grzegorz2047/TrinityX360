@@ -42,7 +42,7 @@ diff --git a/include/xbox360ps5/body_scale.hpp b/include/xbox360ps5/body_scale.h
  #include <cmath>
  #include <cstdint>
  #include <mutex>
-@@ -35,6 +36,23 @@ constexpr float kMinimumBoneShare = 0.9f;
+@@ -35,6 +36,24 @@ constexpr float kMinimumBoneShare = 0.9f;
  constexpr float kLargestBodyScale = 2.0f, kSmallestBodyScale = 0.8f;
  // 1.0.5_candidate_2: a bent arm whose hand is by its shoulder in the picture (an adult's metres).
  constexpr float kNearShoulderFlat = 0.12f, kBentElbowDegrees = 125.0f;
@@ -54,6 +54,7 @@ diff --git a/include/xbox360ps5/body_scale.hpp b/include/xbox360ps5/body_scale.h
 +// Their elbows were 0.13-0.14 m below the shoulder (median); in Dragon Ball Z's "hands on the
 +// shoulders" recordings of 1.0.5_candidate_1..3 the elbows were at shoulder height (median
 +// 0.04 m below to 0.03 m above), and 96-99 % of those frames keep the rule.
++#define XBOX360PS5_FIX306_ELBOW_GATE 1  // fix 306 (the host checks look for it)
 +constexpr float kRaisedElbowDrop = 0.08f;
 +// Fix 306b: ... except in a title that reads its hand reach from our pose (the hand reach seam
 +// bound by BindEstimatedHands in xboxkrnl_pscam.cc, Dragon Ball Z): there the rule stays as it
@@ -66,7 +67,7 @@ diff --git a/include/xbox360ps5/body_scale.hpp b/include/xbox360ps5/body_scale.h
  // 1.0.5_candidate_3: the body's depth is re-centred on the bridge's body distance (Z = 0 at
  // 2.5 m) over about five seconds. The phone page calibrates the distance from the body's size
  // in its first second, as if the player stood at its "distance" setting; started near the phone,
-@@ -197,12 +215,17 @@ inline Frame NormalizeBody(const BodyScaleState& state, const Frame& pose, float
+@@ -197,12 +216,17 @@ inline Frame NormalizeBody(const BodyScaleState& state, const Frame& pose, float
      // comes back to the shoulder). With the hand by its shoulder in the picture and the elbow
      // bent, the forearm (and the hand) take the depth sign that puts the hand nearer the
      // shoulder. A straight arm at the camera (a punch) is not bent and keeps its depth.

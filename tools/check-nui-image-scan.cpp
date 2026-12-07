@@ -275,6 +275,11 @@ void CheckBodyScale() {
     // picture, the elbow 0.15 m forward and the forearm another 0.2 m forward (the phone cannot
     // tell which way a forearm points). The bent arm's forearm turns back: the hand ends by
     // the shoulder, in depth too.
+#ifdef XBOX360PS5_FIX306_ELBOW_GATE
+    // Fix 306b: with the elbow this far down (0.18 m) the rule holds only in a title that reads
+    // its hand reach from our pose, as Dragon Ball Z does.
+    m::hand_reach_from_pose = true;
+#endif
     m::Frame charge = Body(1.0f, false);
     charge.joints[9] = {-0.22f, 0.32f, 0.15f, 0.9f};   // elbow forward and down
     charge.joints[10] = {-0.19f, 0.45f, 0.33f, 0.9f};  // the wrist forward again (the error)
@@ -284,6 +289,9 @@ void CheckBodyScale() {
     const m::Frame back = m::NormalizeBody(s3, charge);
     CHECK(m::Distance(back.joints[11], back.joints[8]) < 0.15f);
     CHECK(back.joints[9].z > back.joints[8].z + 0.1f);  // the elbow stays forward
+#ifdef XBOX360PS5_FIX306_ELBOW_GATE
+    m::hand_reach_from_pose = false;
+#endif
   }
   // Depth re-centred on 2.5 m (1.0.5_candidate_3): a page calibration that put the player at
   // its 3.8 m limit (hips at Z -1.30) is brought back over a few seconds; a quick step forward
