@@ -13,7 +13,8 @@
 //      too (an empty file, "off", "0", "occasional own", "mode 0", "chunk 256");
 //  (d) every other title keeps its old preset (GTA IV, Red Dead, Sims 3) or none;
 //  (e) the tree: the title ID 0x4D530919 is written only in halo_preset.hpp; each switch header
-//      includes it and tests Applies(); the resolution scale has no Halo 4 entry (unchanged); the
+//      includes it and tests Applies(); the resolution scale has no Halo 4 entry (unchanged; with
+//      fix 302 only its 1280x1 frame class); the
 //      command processor still reaches every switch through the preset paths.
 // Runs from the assembled 1.0.2 tree's root (run-fix-checks.sh). Skipped on a tree without fix
 // 297, but fails when SOURCES.json lists it.
@@ -322,8 +323,17 @@ void CheckTree() {
   const std::string async = ReadText(".deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h");
   Expect(!Has(async, "case 0x4D53085B"), "tree: async_submit.h has no Reach-only case left");
   const std::string scale = ReadText("include/xbox360ps5/resolution_scale.hpp");
-  Expect(!scale.empty() && !Has(scale, "4D530919"),
-         "tree: the resolution scale has no Halo 4 entry (unchanged)");
+  if (Has(scale, "#define XBOX360PS5_HALO4_FRAME_CLASS 1")) {
+    // Fix 302: Halo 4's one entry is its 1280-pixel frame class at 1x (check-halo4-frame-class.cpp);
+    // the preset itself does not touch the resolution scale.
+    size_t ids = 0;
+    for (size_t at = scale.find("4D530919"); at != std::string::npos; at = scale.find("4D530919", at + 1)) ++ids;
+    Expect(ids == 1 && Has(scale, "  if (id == \"4D530919\") return ParseNativeClasses(\"1280x1\");"),
+           "tree: the resolution scale's only Halo 4 entry is fix 302's frame class");
+  } else {
+    Expect(!scale.empty() && !Has(scale, "4D530919"),
+           "tree: the resolution scale has no Halo 4 entry (unchanged)");
+  }
   const std::string proc =
       ReadText(".deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc");
   Expect(Has(proc, "async_submit::ModeFor(cvars::gpu_async_submit, title_id"),
