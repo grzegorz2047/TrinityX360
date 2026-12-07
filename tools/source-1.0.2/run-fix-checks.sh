@@ -325,6 +325,7 @@ checks=(
   check-resolve-slots-32.cpp       # fix 299
   check-mw3-async-preset.cpp       # fix 300 (MW3 async preset)
   check-mw3-memory-preset.cpp      # fix 301 (MW3 memory preset)
+  check-skeleton-resample.cpp      # fix 303
   check-scale-preset.cpp           # fix 304 (a preset's 1x, Halo 4)
 )
 declare -A arguments=(
@@ -638,6 +639,7 @@ declare -A fix_of=(
   [check-resolve-slots-32.cpp]=299
   [check-mw3-async-preset.cpp]=300
   [check-mw3-memory-preset.cpp]=301
+  [check-skeleton-resample.cpp]=303
   [check-scale-preset.cpp]=304
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per

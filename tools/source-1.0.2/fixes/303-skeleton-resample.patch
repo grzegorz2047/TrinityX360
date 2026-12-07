@@ -1,0 +1,268 @@
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc
+--- a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc
+@@ -1317,6 +1317,19 @@ X_HRESULT SkeletonGetNextFrame(KernelState* kernel_state, uint32_t wait_ms,
+                       pose.tracked ? xbox360ps5::motion::BodyScaleFactor() : 1.0f);
+     if (const auto line = place_log.TakeLineIfDue()) XELOGW("{}", *line);
+   }
++  {
++    // Fix 303: the skeleton eased between the phone's packets (skeleton_resample.hpp); said when
++    // it is turned on or off and every 60 s while the game has a body.
++    static int logged_off = -1;
++    static clock::time_point logged_at{};
++    const auto report = xbox360ps5::motion::ReportSkeletonResample();
++    const auto now = clock::now();
++    if (int(report.off) != logged_off || (pose.tracked && now - logged_at >= std::chrono::seconds(60))) {
++      logged_off = int(report.off);
++      logged_at = now;
++      XELOGW("{}", xbox360ps5::motion::SkeletonResampleLine(report));
++    }
++  }
+   const uint32_t tracking_id =
+       source.identity.Update(pose, emergency == xbox360ps5::motion::EmergencyEvent::kOn);  // fix 107
+   if (pose.tracked) {
+diff --git a/include/xbox360ps5/body_scale.hpp b/include/xbox360ps5/body_scale.hpp
+--- a/include/xbox360ps5/body_scale.hpp
++++ b/include/xbox360ps5/body_scale.hpp
+@@ -24,6 +24,7 @@
+ #include <mutex>
+ 
+ #include "xbox360ps5/motion_input.hpp"
++#include "xbox360ps5/skeleton_resample.hpp"  // fix 303: the pose between two phone packets
+ 
+ namespace xbox360ps5::motion {
+ 
+@@ -254,21 +255,39 @@ inline void KeepDepthSides(BodyScaleState& state, Frame& out) {
+ // The process-wide state: the newest phone frame, normalised once per frame.
+ inline std::mutex body_scale_mutex;
+ inline BodyScaleState body_scale;
++// Fix 303: the normalised packets eased in one after another (skeleton_resample.hpp).
++inline SkeletonResampler skeleton_resampler;
+ inline Frame NormalizedSnapshot(float* factor_out = nullptr) {
+   const Frame pose = Snapshot();
++  const auto now = std::chrono::steady_clock::now();
+   std::lock_guard lock(body_scale_mutex);
+   if (pose.tracked && (pose.session != body_scale.session || pose.sequence != body_scale.sequence)) {
++    const uint32_t jumps = body_scale.jumps, session = body_scale.session;
+     ObserveBody(body_scale, pose);
+     body_scale.sequence = pose.sequence;
+     body_scale.last_in = pose;
+     body_scale.last_out = NormalizeBody(body_scale, pose, &body_scale.factor);
+     KeepDepthSides(body_scale, body_scale.last_out);
++    // Fix 303: a depth jump the averages take at once (Recenter) is taken at once here too.
++    skeleton_resampler.Arrive(body_scale.last_out, pose.received,
++                              body_scale.jumps != jumps || body_scale.session != session);
+   }
+   if (factor_out) *factor_out = pose.tracked ? body_scale.factor : 1;
+   if (!pose.tracked) return pose;
+   // Snapshot() may mark a frame untracked once it is old; the cached output follows it.
+-  return pose.sequence == body_scale.sequence && pose.session == body_scale.session ? body_scale.last_out
+-                                                                                     : pose;
++  if (pose.sequence != body_scale.sequence || pose.session != body_scale.session) return pose;
++  // Fix 303: the packet eased in from where the last one was, unless skeleton-resample.txt says off.
++  const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
++  if (skeleton_resample::Off(now_ms) || skeleton_resampler.sequence != pose.sequence ||
++      skeleton_resampler.session != pose.session)
++    return body_scale.last_out;
++  return skeleton_resampler.At(now);
++}
++// Fix 303: the easing's counts for the log (SkeletonResampleLine).
++inline SkeletonResampleReport ReportSkeletonResample() {
++  std::lock_guard lock(body_scale_mutex);
++  return {skeleton_resample::off.load(), skeleton_resampler.packets, skeleton_resampler.eased,
++          skeleton_resampler.snapped, skeleton_resampler.capped, skeleton_resampler.ramp_ms_total};
+ }
+ // For the log: the averages' phone session, its depth jumps so far and the last one (hips' Z).
+ struct BodyScaleReport {
+@@ -284,6 +303,7 @@ inline BodyScaleReport ReportBodyScale() {
+ inline void ResetBodyScale() {
+   std::lock_guard lock(body_scale_mutex);
+   body_scale = {};
++  skeleton_resampler = {};  // fix 303
+ }
+ 
+ }  // namespace xbox360ps5::motion
+diff --git a/include/xbox360ps5/skeleton_resample.hpp b/include/xbox360ps5/skeleton_resample.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/skeleton_resample.hpp
+@@ -0,0 +1,179 @@
++// SPDX-License-Identifier: MIT
++// Fix 303 (#95, Kinect Adventures "reach forward and pull"): the phone's body between two of its
++// packets. The phone sends about 15-20 poses a second and the game reads the skeleton 30 times a
++// second, so every other game frame repeated the last pose and a hand moved in steps of up to
++// 0.6 m: a pull the game waits to see over several frames came as one jump, often with a one-packet
++// glitch in the middle (the hands 0.2 m behind the shoulders). Here each new packet is eased in
++// from the pose the game was last given over the time the previous packet took to come (33-250 ms;
++// about one packet, 50-70 ms, of extra latency), so every game frame has its own pose. A joint
++// that would move faster than kMaxSpeed between two packets goes only that far (it catches up on
++// the next ones). A new phone session, a gap of more than half a second, a depth jump the body
++// scaling takes at once (Recenter) or a hip jump of kSnapHipJump are taken at once, as before.
++// Game-generic: every reader of NormalizedSnapshot() (skeleton frames, depth picture, hands) gets
++// the eased pose; motion recordings (motion-*.xmr) keep the phone's own packets.
++// skeleton-resample.txt in the data folder with the word "off" turns it off (re-read every 2 s).
++#pragma once
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <string>
++#include <string_view>
++#include <fcntl.h>
++#include <unistd.h>
++#include "xbox360ps5/motion_input.hpp"
++
++namespace xbox360ps5::motion {
++
++struct SkeletonResampler {
++  using clock = std::chrono::steady_clock;
++  static constexpr int64_t kMinRampMs = 33;    // one game frame
++  static constexpr int64_t kMaxRampMs = 250;   // longer gaps are eased over this much
++  static constexpr int64_t kGapSnapMs = 500;   // Snapshot() drops a body this old: start afresh
++  static constexpr float kMaxSpeed = 7.0f;     // m/s; recordings: hands 4 m/s at the 99th percentile
++  static constexpr float kSnapHipJump = 0.6f;  // m between two packets: another place, not a move
++
++  bool active = false;
++  uint32_t session = 0, sequence = 0;
++  clock::time_point arrived{};
++  int64_t ramp_ms = 0;
++  Frame start{}, target{};
++  // For the log.
++  uint64_t packets = 0, eased = 0, snapped = 0, capped = 0, ramp_ms_total = 0;
++
++  static bool Present(const Joint& joint) { return joint.confidence > 0; }
++
++  // The pose given at `now`: the newest packet eased in from where the previous one was.
++  Frame At(clock::time_point now) const {
++    if (!active) return {};
++    Frame out = target;
++    if (ramp_ms <= 0) return out;
++    const float elapsed = std::chrono::duration<float, std::milli>(now - arrived).count();
++    const float f = std::clamp(elapsed / float(ramp_ms), 0.0f, 1.0f);
++    if (f >= 1) return out;
++    for (size_t j = 0; j < out.joints.size(); ++j) {
++      const Joint& a = start.joints[j];
++      const Joint& b = target.joints[j];
++      if (!Present(a) || !Present(b)) continue;  // a joint that comes or goes is taken as it is
++      out.joints[j] = {a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f, a.z + (b.z - a.z) * f,
++                       a.confidence + (b.confidence - a.confidence) * f};
++    }
++    return out;
++  }
++
++  // A new packet (already normalised), `at` when it came. `snap`: take it at once (the body
++  // scaling jumped).
++  void Arrive(const Frame& pose, clock::time_point at, bool snap = false) {
++    ++packets;
++    const int64_t interval =
++        active ? std::chrono::duration_cast<std::chrono::milliseconds>(at - arrived).count() : -1;
++    if (!active || pose.session != session || interval < 0 || interval > kGapSnapMs) snap = true;
++    if (!snap) {
++      const Joint& hip = pose.joints[0];
++      const Joint& was = target.joints[0];
++      if (Present(hip) && Present(was) &&
++          std::hypot(hip.x - was.x, hip.y - was.y, hip.z - was.z) > kSnapHipJump)
++        snap = true;
++    }
++    if (snap) {
++      ++snapped;
++      start = target = pose;
++      ramp_ms = 0;
++    } else {
++      const int64_t ramp = std::clamp(interval, kMinRampMs, kMaxRampMs);
++      const float reach = kMaxSpeed * float(ramp) / 1000.0f;
++      Frame next = pose;
++      for (size_t j = 0; j < next.joints.size(); ++j) {
++        Joint& to = next.joints[j];
++        const Joint& from = target.joints[j];
++        if (!Present(to) || !Present(from)) continue;
++        const float dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
++        const float length = std::sqrt(dx * dx + dy * dy + dz * dz);
++        if (length <= reach) continue;
++        const float keep = reach / length;
++        to.x = from.x + dx * keep;
++        to.y = from.y + dy * keep;
++        to.z = from.z + dz * keep;
++        ++capped;
++      }
++      start = At(at);
++      target = next;
++      ramp_ms = ramp;
++      ++eased;
++      ramp_ms_total += uint64_t(ramp);
++    }
++    active = true;
++    session = pose.session;
++    sequence = pose.sequence;
++    arrived = at;
++  }
++};
++
++// The switch: skeleton-resample.txt in the data folder, first word "off" (any case) turns the
++// easing off; no file, or any other word, keeps it on.
++namespace skeleton_resample {
++inline bool ParseOff(std::string_view text) {
++  size_t i = 0;
++  while (i < text.size() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n' ||
++                             text[i] == '\xEF' || text[i] == '\xBB' || text[i] == '\xBF'))
++    ++i;
++  if (text.size() - i < 3) return false;
++  auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? char(c - 'A' + 'a') : c; };
++  if (lower(text[i]) != 'o' || lower(text[i + 1]) != 'f' || lower(text[i + 2]) != 'f') return false;
++  const size_t end = i + 3;
++  return end == text.size() || !((text[end] >= 'a' && text[end] <= 'z') || (text[end] >= 'A' && text[end] <= 'Z') ||
++                                 (text[end] >= '0' && text[end] <= '9'));
++}
++// For the host check: another file instead of the data folder's (nullptr: the console's).
++inline std::atomic<const char*> path_override{nullptr};
++inline bool ReadOff() {
++  const char* override_path = path_override.load(std::memory_order_acquire);
++#ifdef XBOX360PS5_DATA_ROOT
++  const char* const console_path = XBOX360PS5_DATA_ROOT "/skeleton-resample.txt";
++#else
++  const char* const console_path = nullptr;
++#endif
++  const char* path = override_path ? override_path : console_path;
++  if (!path) return false;
++  const int fd = ::open(path, O_RDONLY);
++  if (fd < 0) return false;
++  char buffer[64];
++  const ssize_t got = ::read(fd, buffer, sizeof(buffer));
++  ::close(fd);
++  return got > 0 && ParseOff(std::string_view(buffer, size_t(got)));
++}
++constexpr int64_t kRecheckMs = 2000;
++inline std::atomic<bool> off{false};
++inline std::atomic<int64_t> checked_ms{INT64_MIN};  // steady ms of the last look (INT64_MIN: none yet)
++inline std::atomic<uint32_t> looks{0};
++// Whether the easing is off at `now_ms` (steady clock ms): the file is looked at again every
++// kRecheckMs. Recheck() makes the next call look (the host check).
++inline bool Off(int64_t now_ms) {
++  int64_t last = checked_ms.load(std::memory_order_relaxed);
++  if (last != INT64_MIN && now_ms - last < kRecheckMs) return off.load(std::memory_order_relaxed);
++  if (!checked_ms.compare_exchange_strong(last, now_ms)) return off.load(std::memory_order_relaxed);
++  off = ReadOff();
++  ++looks;
++  return off.load();
++}
++inline void Recheck() { checked_ms = INT64_MIN; }
++}  // namespace skeleton_resample
++
++// The log line (xboxkrnl_pscam.cc): when the easing is turned on or off, and every 60 s while the
++// game has a body.
++struct SkeletonResampleReport {
++  bool off = false;
++  uint64_t packets = 0, eased = 0, snapped = 0, capped = 0, ramp_ms_total = 0;
++};
++inline std::string SkeletonResampleLine(const SkeletonResampleReport& r) {
++  std::string line = "Virtual Kinect: skeleton between phone packets (fix 303) ";
++  line += r.off ? "off (skeleton-resample.txt says off)" : "on";
++  line += ": " + std::to_string(r.packets) + " packets, " + std::to_string(r.eased) + " eased in";
++  if (r.eased) line += " over " + std::to_string(r.ramp_ms_total / r.eased) + " ms on average";
++  line += ", " + std::to_string(r.snapped) + " taken at once, " + std::to_string(r.capped) +
++          " joint moves capped at 7 m/s";
++  return line;
++}
++
++}  // namespace xbox360ps5::motion
