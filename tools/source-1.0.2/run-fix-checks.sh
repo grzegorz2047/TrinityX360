@@ -320,6 +320,8 @@ checks=(
   check-draw-memo-option.cpp       # fixes 292, 292b
   check-guide-log-choice.cpp       # fix 292c
   check-gpu-time.cpp               # fixes 290, 295
+  check-halo-preset-297.cpp        # fix 297
+  check-memexport-auto.cpp         # fix 297 (the measured profile)
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -376,6 +378,7 @@ declare -A arguments=(
   [check-web-boot-log.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-kinect-tuner.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-draw-memo-option.cpp]="$repo/tools/source-1.0.2/english/lang"
+  [check-memexport-auto.cpp]="$repo/tools/source-1.0.2/english/lang"
 )
 # The fix each of these checks belongs to: when a test build leaves that fix out
 # (assemble.py --skip-fix, SOURCES.json fixes_skipped) its check is not run.
@@ -625,6 +628,8 @@ declare -A fix_of=(
   [check-draw-memo-option.cpp]=292
   [check-guide-log-choice.cpp]=292c
   [check-gpu-time.cpp]="290 295"
+  [check-halo-preset-297.cpp]=297
+  [check-memexport-auto.cpp]=297
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
 # line in build/fix-checks/<check>.includes for compile-one.sh.

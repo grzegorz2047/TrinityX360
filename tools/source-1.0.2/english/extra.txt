@@ -567,6 +567,11 @@ Draw shortcuts = Atalhos de desenho
 The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = A thread de vídeo reaproveita o trabalho do desenho anterior enquanto nada mudou. Pode dar alguns quadros a mais em jogos pesados (GTA IV: cerca de 3 a mais em 2x). Automático: ligado nos jogos em que foi testado, desligado nos outros. Se um jogo mostrar objetos piscando ou faltando, desligue.
 Reuses video work between draws for a few more frames. = Reaproveita trabalho de vídeo entre desenhos para alguns quadros a mais.
 On (recommended parts) = Ligado (partes recomendadas)
+
+# Fix 297: the measured memexport profile as a player option (Emulation (advanced), general and per game).
+Video data batching = Agrupamento de dados de vídeo
+When a game reads data made by video very often and waits for it each time (games like Halo), the emulator measures this for about half a minute and then groups those reads: many more frames. Automatic: switched on by that measurement. Off: never by measuring (Halo: Reach and Halo 4 keep their tested setting). If a game shows missing or flickering objects after its first half minute, switch it off. = Quando um jogo lê com muita frequência dados feitos pelo vídeo e espera por eles a cada vez (jogos como Halo), o emulador mede isso por cerca de meio minuto e então agrupa essas leituras: muitos quadros a mais. Automático: ligado por essa medição. Desligado: nunca por medição (Halo: Reach e Halo 4 mantêm sua configuração testada). Se um jogo mostrar objetos faltando ou piscando depois do primeiro meio minuto, desligue.
+Groups reads of data made by video when a game waits on them a lot. = Agrupa leituras de dados feitos pelo vídeo quando um jogo espera muito por elas.
 [added pt]
 Console storage = Armazenamento da consola
 Internal storage = Armazenamento interno
@@ -945,6 +950,11 @@ Draw shortcuts = Atalhos de desenho
 The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = A thread de vídeo reaproveita o trabalho do desenho anterior enquanto nada mudou. Pode dar mais alguns fotogramas em jogos pesados (GTA IV: cerca de 3 a mais em 2x). Automático: ligado nos jogos em que foi testado, desligado nos restantes. Se um jogo mostrar objetos a piscar ou em falta, desligue.
 Reuses video work between draws for a few more frames. = Reaproveita trabalho de vídeo entre desenhos para mais alguns fotogramas.
 On (recommended parts) = Ligado (partes recomendadas)
+
+# Fix 297: the measured memexport profile as a player option (Emulation (advanced), general and per game).
+Video data batching = Agrupamento de dados de vídeo
+When a game reads data made by video very often and waits for it each time (games like Halo), the emulator measures this for about half a minute and then groups those reads: many more frames. Automatic: switched on by that measurement. Off: never by measuring (Halo: Reach and Halo 4 keep their tested setting). If a game shows missing or flickering objects after its first half minute, switch it off. = Quando um jogo lê com muita frequência dados feitos pelo vídeo e espera por eles de cada vez (jogos como Halo), o emulador mede isto durante cerca de meio minuto e depois agrupa essas leituras: muitas mais imagens por segundo. Automático: ligado por essa medição. Desligado: nunca por medição (Halo: Reach e Halo 4 mantêm a sua definição testada). Se um jogo mostrar objetos em falta ou a piscar depois do primeiro meio minuto, desligue.
+Groups reads of data made by video when a game waits on them a lot. = Agrupa leituras de dados feitos pelo vídeo quando um jogo espera muito por elas.
 [added es]
 Console storage = Almacenamiento de la consola
 Internal storage = Almacenamiento interno
@@ -1323,6 +1333,11 @@ Draw shortcuts = Atajos de dibujo
 The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = El hilo de vídeo reutiliza el trabajo del dibujo anterior mientras nada ha cambiado. Puede dar algunos fotogramas más en juegos exigentes (GTA IV: unos 3 más a 2x). Automático: activado en los juegos con los que se probó, desactivado en los demás. Si un juego muestra objetos que parpadean o faltan, desactívalo.
 Reuses video work between draws for a few more frames. = Reutiliza trabajo de vídeo entre dibujos para algunos fotogramas más.
 On (recommended parts) = Activado (partes recomendadas)
+
+# Fix 297: the measured memexport profile as a player option (Emulation (advanced), general and per game).
+Video data batching = Agrupamiento de datos de vídeo
+When a game reads data made by video very often and waits for it each time (games like Halo), the emulator measures this for about half a minute and then groups those reads: many more frames. Automatic: switched on by that measurement. Off: never by measuring (Halo: Reach and Halo 4 keep their tested setting). If a game shows missing or flickering objects after its first half minute, switch it off. = Cuando un juego lee muy a menudo datos creados por el vídeo y espera por ellos cada vez (juegos como Halo), el emulador lo mide durante medio minuto aproximadamente y después agrupa esas lecturas: muchos más fotogramas. Automático: lo activa esa medición. Desactivado: nunca por medición (Halo: Reach y Halo 4 mantienen su ajuste probado). Si un juego muestra objetos que faltan o parpadean después de su primer medio minuto, desactívalo.
+Groups reads of data made by video when a game waits on them a lot. = Agrupa las lecturas de datos creados por el vídeo cuando un juego espera mucho por ellas.
 [added es-419]
 Console storage = Almacenamiento de la consola
 Internal storage = Almacenamiento interno
@@ -1701,6 +1716,11 @@ Draw shortcuts = Atajos de dibujo
 The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = El hilo de video reutiliza el trabajo del dibujo anterior mientras nada cambió. Puede dar algunos cuadros más en juegos exigentes (GTA IV: unos 3 más a 2x). Automático: activado en los juegos con los que se probó, desactivado en los demás. Si un juego muestra objetos que parpadean o faltan, desactívalo.
 Reuses video work between draws for a few more frames. = Reutiliza trabajo de video entre dibujos para algunos cuadros más.
 On (recommended parts) = Activado (partes recomendadas)
+
+# Fix 297: the measured memexport profile as a player option (Emulation (advanced), general and per game).
+Video data batching = Agrupamiento de datos de video
+When a game reads data made by video very often and waits for it each time (games like Halo), the emulator measures this for about half a minute and then groups those reads: many more frames. Automatic: switched on by that measurement. Off: never by measuring (Halo: Reach and Halo 4 keep their tested setting). If a game shows missing or flickering objects after its first half minute, switch it off. = Cuando un juego lee muy seguido datos creados por el video y los espera cada vez (juegos como Halo), el emulador lo mide durante medio minuto aproximadamente y luego agrupa esas lecturas: muchos más cuadros. Automático: lo activa esa medición. Desactivado: nunca por medición (Halo: Reach y Halo 4 conservan su ajuste probado). Si un juego muestra objetos faltantes o que parpadean después de su primer medio minuto, desactívalo.
+Groups reads of data made by video when a game waits on them a lot. = Agrupa las lecturas de datos creados por el video cuando un juego las espera mucho.
 [added de]
 Console storage = Konsolenspeicher
 Internal storage = Interner Speicher
@@ -2079,6 +2099,11 @@ Draw shortcuts = Zeichen-Abkürzungen
 The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = Der Grafik-Thread verwendet seine Arbeit vom vorherigen Zeichenaufruf wieder, solange sich nichts geändert hat. Das kann in aufwendigen Spielen ein paar Bilder mehr bringen (GTA IV: etwa 3 mehr bei 2x). Automatisch: an für die damit getesteten Spiele, aus für die anderen. Wenn ein Spiel flackernde oder fehlende Objekte zeigt, schalte es aus.
 Reuses video work between draws for a few more frames. = Verwendet Grafikarbeit zwischen Zeichenaufrufen wieder, für ein paar Bilder mehr.
 On (recommended parts) = Ein (empfohlene Teile)
+
+# Fix 297: the measured memexport profile as a player option (Emulation (advanced), general and per game).
+Video data batching = Bündeln von Videodaten
+When a game reads data made by video very often and waits for it each time (games like Halo), the emulator measures this for about half a minute and then groups those reads: many more frames. Automatic: switched on by that measurement. Off: never by measuring (Halo: Reach and Halo 4 keep their tested setting). If a game shows missing or flickering objects after its first half minute, switch it off. = Wenn ein Spiel sehr oft Daten liest, die das Video erzeugt, und jedes Mal darauf wartet (Spiele wie Halo), misst der Emulator das etwa eine halbe Minute lang und bündelt diese Lesevorgänge dann: viel mehr Bilder pro Sekunde. Automatisch: wird durch diese Messung eingeschaltet. Aus: nie durch Messung (Halo: Reach und Halo 4 behalten ihre getestete Einstellung). Wenn ein Spiel nach seiner ersten halben Minute fehlende oder flackernde Objekte zeigt, schalte es aus.
+Groups reads of data made by video when a game waits on them a lot. = Bündelt Lesevorgänge von Videodaten, wenn ein Spiel oft darauf wartet.
 [added fr]
 Console storage = Stockage de la console
 Internal storage = Stockage interne
@@ -2457,6 +2482,11 @@ Draw shortcuts = Raccourcis de dessin
 The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = Le thread vidéo réutilise son travail du dessin précédent tant que rien n'a changé. Cela peut donner quelques images de plus dans les jeux exigeants (GTA IV : environ 3 de plus en 2x). Automatique : activé pour les jeux avec lesquels il a été testé, désactivé pour les autres. Si un jeu montre des objets qui clignotent ou manquent, désactivez-le.
 Reuses video work between draws for a few more frames. = Réutilise le travail vidéo entre les dessins pour quelques images de plus.
 On (recommended parts) = Activé (parties recommandées)
+
+# Fix 297: the measured memexport profile as a player option (Emulation (advanced), general and per game).
+Video data batching = Regroupement des données vidéo
+When a game reads data made by video very often and waits for it each time (games like Halo), the emulator measures this for about half a minute and then groups those reads: many more frames. Automatic: switched on by that measurement. Off: never by measuring (Halo: Reach and Halo 4 keep their tested setting). If a game shows missing or flickering objects after its first half minute, switch it off. = Quand un jeu lit très souvent des données produites par la vidéo et les attend à chaque fois (des jeux comme Halo), l'émulateur le mesure pendant environ une demi-minute, puis regroupe ces lectures : beaucoup plus d'images par seconde. Automatique : activé par cette mesure. Désactivé : jamais par mesure (Halo: Reach et Halo 4 gardent leur réglage testé). Si un jeu montre des objets manquants ou qui clignotent après sa première demi-minute, désactivez-le.
+Groups reads of data made by video when a game waits on them a lot. = Regroupe les lectures de données produites par la vidéo quand un jeu les attend beaucoup.
 [added it]
 Console storage = Memoria della console
 Internal storage = Memoria interna
@@ -2835,6 +2865,11 @@ Draw shortcuts = Scorciatoie di disegno
 The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = Il thread video riutilizza il lavoro del disegno precedente finché nulla è cambiato. Può dare qualche fotogramma in più nei giochi pesanti (GTA IV: circa 3 in più a 2x). Automatico: attivo per i giochi con cui è stato provato, spento per gli altri. Se un gioco mostra oggetti che sfarfallano o mancano, spegnilo.
 Reuses video work between draws for a few more frames. = Riutilizza il lavoro video tra i disegni per qualche fotogramma in più.
 On (recommended parts) = Attivo (parti consigliate)
+
+# Fix 297: the measured memexport profile as a player option (Emulation (advanced), general and per game).
+Video data batching = Raggruppamento dei dati video
+When a game reads data made by video very often and waits for it each time (games like Halo), the emulator measures this for about half a minute and then groups those reads: many more frames. Automatic: switched on by that measurement. Off: never by measuring (Halo: Reach and Halo 4 keep their tested setting). If a game shows missing or flickering objects after its first half minute, switch it off. = Quando un gioco legge molto spesso dati prodotti dal video e li attende ogni volta (giochi come Halo), l'emulatore lo misura per circa mezzo minuto e poi raggruppa queste letture: molti più fotogrammi. Automatico: attivato da questa misura. Spento: mai per misura (Halo: Reach e Halo 4 mantengono la loro impostazione testata). Se un gioco mostra oggetti mancanti o che lampeggiano dopo il primo mezzo minuto, spegnilo.
+Groups reads of data made by video when a game waits on them a lot. = Raggruppa le letture dei dati prodotti dal video quando un gioco li attende molto.
 [added ja]
 Console storage = 本体ストレージ
 Internal storage = 内部ストレージ
@@ -3213,6 +3248,11 @@ Draw shortcuts = 描画ショートカット
 The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = 何も変わっていない間、映像スレッドは前の描画の処理結果を再利用します。負荷の高いゲームで数フレーム増えることがあります（GTA IV: 2x で約 3 フレーム）。自動: テスト済みのゲームではオン、それ以外ではオフ。ゲームでちらつきや物体の欠落が出る場合はオフにしてください。
 Reuses video work between draws for a few more frames. = 描画間で映像の処理を再利用し、数フレーム増やします。
 On (recommended parts) = オン（推奨部分）
+
+# Fix 297: the measured memexport profile as a player option (Emulation (advanced), general and per game).
+Video data batching = ビデオデータのまとめ処理
+When a game reads data made by video very often and waits for it each time (games like Halo), the emulator measures this for about half a minute and then groups those reads: many more frames. Automatic: switched on by that measurement. Off: never by measuring (Halo: Reach and Halo 4 keep their tested setting). If a game shows missing or flickering objects after its first half minute, switch it off. = ゲームがビデオで作られたデータを頻繁に読み取り、そのたびに待つ場合(Halo のようなゲーム)、エミュレーターは約30秒間それを測定し、その読み取りをまとめます。フレームが大幅に増えます。自動: この測定でオンになります。オフ: 測定ではオンになりません(Halo: Reach と Halo 4 はテスト済みの設定のままです)。最初の30秒の後にオブジェクトが消えたりちらついたりする場合は、オフにしてください。
+Groups reads of data made by video when a game waits on them a lot. = ゲームがビデオで作られたデータを何度も待つとき、その読み取りをまとめます。
 [added ko]
 Console storage = 본체 저장 공간
 Internal storage = 내부 저장 공간
@@ -3591,6 +3631,11 @@ Draw shortcuts = 그리기 지름길
 The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = 아무것도 바뀌지 않은 동안 비디오 스레드가 이전 그리기의 작업을 다시 사용합니다. 무거운 게임에서 프레임이 조금 늘어날 수 있습니다(GTA IV: 2x에서 약 3 프레임). 자동: 테스트된 게임에서는 켜기, 나머지는 끄기. 게임에서 물체가 깜박이거나 사라지면 끄세요.
 Reuses video work between draws for a few more frames. = 그리기 사이에 비디오 작업을 다시 사용해 프레임을 조금 늘립니다.
 On (recommended parts) = 켜기(권장 부분)
+
+# Fix 297: the measured memexport profile as a player option (Emulation (advanced), general and per game).
+Video data batching = 비디오 데이터 묶음 처리
+When a game reads data made by video very often and waits for it each time (games like Halo), the emulator measures this for about half a minute and then groups those reads: many more frames. Automatic: switched on by that measurement. Off: never by measuring (Halo: Reach and Halo 4 keep their tested setting). If a game shows missing or flickering objects after its first half minute, switch it off. = 게임이 비디오가 만든 데이터를 매우 자주 읽고 매번 기다리는 경우(Halo 같은 게임), 에뮬레이터는 약 30초 동안 이를 측정한 뒤 그 읽기를 묶어서 처리합니다. 프레임이 크게 늘어납니다. 자동: 이 측정으로 켜집니다. 끄기: 측정으로는 켜지지 않습니다(Halo: Reach와 Halo 4는 테스트된 설정을 유지합니다). 처음 30초 이후 물체가 사라지거나 깜박이면 끄세요.
+Groups reads of data made by video when a game waits on them a lot. = 게임이 비디오가 만든 데이터를 많이 기다릴 때 그 읽기를 묶어서 처리합니다.
 [added nl]
 Console storage = Consoleopslag
 Internal storage = Interne opslag
@@ -3969,6 +4014,11 @@ Draw shortcuts = Tekensnelkoppelingen
 The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = De videothread hergebruikt zijn werk van de vorige tekenopdracht zolang er niets is veranderd. Het kan in zware games een paar beelden meer geven (GTA IV: ongeveer 3 meer bij 2x). Automatisch: aan voor de games waarmee het is getest, uit voor de andere. Als een game flikkerende of ontbrekende objecten toont, zet het uit.
 Reuses video work between draws for a few more frames. = Hergebruikt videowerk tussen tekenopdrachten voor een paar beelden meer.
 On (recommended parts) = Aan (aanbevolen delen)
+
+# Fix 297: the measured memexport profile as a player option (Emulation (advanced), general and per game).
+Video data batching = Videogegevens bundelen
+When a game reads data made by video very often and waits for it each time (games like Halo), the emulator measures this for about half a minute and then groups those reads: many more frames. Automatic: switched on by that measurement. Off: never by measuring (Halo: Reach and Halo 4 keep their tested setting). If a game shows missing or flickering objects after its first half minute, switch it off. = Als een game heel vaak gegevens leest die de video maakt en er elke keer op wacht (games zoals Halo), meet de emulator dat ongeveer een halve minuut en bundelt daarna die leesacties: veel meer beelden per seconde. Automatisch: aangezet door die meting. Uit: nooit door meten (Halo: Reach en Halo 4 houden hun geteste instelling). Als een game na de eerste halve minuut ontbrekende of flikkerende objecten toont, zet het uit.
+Groups reads of data made by video when a game waits on them a lot. = Bundelt het lezen van gegevens die de video maakt als een game daar veel op wacht.
 [added pl]
 Console storage = Pamięć konsoli
 Internal storage = Pamięć wewnętrzna
@@ -4347,6 +4397,11 @@ Draw shortcuts = Skróty rysowania
 The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = Wątek grafiki używa ponownie pracy z poprzedniego rysowania, dopóki nic się nie zmieniło. W wymagających grach może dać kilka klatek więcej (GTA IV: około 3 więcej przy 2x). Automatycznie: włączone w grach, w których je przetestowano, wyłączone w pozostałych. Jeśli w grze coś miga albo brakuje obiektów, wyłącz je.
 Reuses video work between draws for a few more frames. = Używa ponownie pracy grafiki między rysowaniami, dla kilku klatek więcej.
 On (recommended parts) = Włączone (zalecane części)
+
+# Fix 297: the measured memexport profile as a player option (Emulation (advanced), general and per game).
+Video data batching = Grupowanie danych wideo
+When a game reads data made by video very often and waits for it each time (games like Halo), the emulator measures this for about half a minute and then groups those reads: many more frames. Automatic: switched on by that measurement. Off: never by measuring (Halo: Reach and Halo 4 keep their tested setting). If a game shows missing or flickering objects after its first half minute, switch it off. = Gdy gra bardzo często odczytuje dane tworzone przez grafikę i za każdym razem na nie czeka (gry takie jak Halo), emulator mierzy to przez około pół minuty, a potem grupuje te odczyty: znacznie więcej klatek. Automatycznie: włączane przez ten pomiar. Wyłączone: nigdy na podstawie pomiaru (Halo: Reach i Halo 4 zachowują swoje przetestowane ustawienie). Jeśli po pierwszej pół minucie w grze brakuje obiektów lub migoczą, wyłącz.
+Groups reads of data made by video when a game waits on them a lot. = Grupuje odczyty danych tworzonych przez grafikę, gdy gra długo na nie czeka.
 [added ru]
 Console storage = Память консоли
 Internal storage = Внутренняя память
@@ -4725,6 +4780,11 @@ Draw shortcuts = Сокращения отрисовки
 The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = Видеопоток повторно использует работу предыдущей отрисовки, пока ничего не изменилось. В тяжёлых играх это может дать несколько кадров (GTA IV: около 3 при 2x). Автоматически: включено в проверенных играх, выключено в остальных. Если в игре мерцают или пропадают объекты, выключите.
 Reuses video work between draws for a few more frames. = Повторно использует работу видео между отрисовками ради нескольких кадров.
 On (recommended parts) = Вкл. (рекомендуемые части)
+
+# Fix 297: the measured memexport profile as a player option (Emulation (advanced), general and per game).
+Video data batching = Группировка видеоданных
+When a game reads data made by video very often and waits for it each time (games like Halo), the emulator measures this for about half a minute and then groups those reads: many more frames. Automatic: switched on by that measurement. Off: never by measuring (Halo: Reach and Halo 4 keep their tested setting). If a game shows missing or flickering objects after its first half minute, switch it off. = Если игра очень часто читает данные, созданные видео, и каждый раз их ждёт (игры вроде Halo), эмулятор измеряет это около полуминуты, а затем группирует эти чтения: намного больше кадров. Автоматически: включается по этому измерению. Выкл.: никогда по измерению (Halo: Reach и Halo 4 сохраняют проверенную настройку). Если после первой полуминуты в игре пропадают или мерцают объекты, выключите.
+Groups reads of data made by video when a game waits on them a lot. = Группирует чтения данных, созданных видео, когда игра часто их ждёт.
 [added tr]
 Console storage = Konsol depolama alanı
 Internal storage = Dahili depolama
@@ -5103,6 +5163,11 @@ Draw shortcuts = Çizim kısayolları
 The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = Hiçbir şey değişmediği sürece video iş parçacığı önceki çizimin işini yeniden kullanır. Ağır oyunlarda birkaç kare daha kazandırabilir (GTA IV: 2x'te yaklaşık 3 kare). Otomatik: test edildiği oyunlarda açık, diğerlerinde kapalı. Bir oyunda nesneler titriyor veya eksikse kapatın.
 Reuses video work between draws for a few more frames. = Çizimler arasında video işini yeniden kullanarak birkaç kare kazandırır.
 On (recommended parts) = Açık (önerilen bölümler)
+
+# Fix 297: the measured memexport profile as a player option (Emulation (advanced), general and per game).
+Video data batching = Video verisi gruplama
+When a game reads data made by video very often and waits for it each time (games like Halo), the emulator measures this for about half a minute and then groups those reads: many more frames. Automatic: switched on by that measurement. Off: never by measuring (Halo: Reach and Halo 4 keep their tested setting). If a game shows missing or flickering objects after its first half minute, switch it off. = Bir oyun videonun ürettiği verileri çok sık okuyup her seferinde beklediğinde (Halo gibi oyunlar), emülatör bunu yaklaşık yarım dakika ölçer ve ardından bu okumaları gruplar: çok daha fazla kare. Otomatik: bu ölçümle açılır. Kapalı: ölçümle asla açılmaz (Halo: Reach ve Halo 4 test edilmiş ayarlarını korur). Bir oyunda ilk yarım dakikadan sonra eksik veya titreyen nesneler görünürse kapatın.
+Groups reads of data made by video when a game waits on them a lot. = Bir oyun videonun ürettiği verileri çok beklediğinde bu okumaları gruplar.
 [added zh-Hans]
 Console storage = 主机存储空间
 Internal storage = 内部存储空间
@@ -5481,6 +5546,11 @@ Draw shortcuts = 绘制捷径
 The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = 在没有任何变化时，视频线程会重用上一次绘制的工作。在负载较重的游戏中可多出几帧（GTA IV：2x 下约多 3 帧）。自动：在测试过的游戏中开启，其他游戏中关闭。如果游戏出现闪烁或物体缺失，请关闭。
 Reuses video work between draws for a few more frames. = 在绘制之间重用视频工作，多出几帧。
 On (recommended parts) = 开启（推荐部分）
+
+# Fix 297: the measured memexport profile as a player option (Emulation (advanced), general and per game).
+Video data batching = 视频数据批处理
+When a game reads data made by video very often and waits for it each time (games like Halo), the emulator measures this for about half a minute and then groups those reads: many more frames. Automatic: switched on by that measurement. Off: never by measuring (Halo: Reach and Halo 4 keep their tested setting). If a game shows missing or flickering objects after its first half minute, switch it off. = 当游戏非常频繁地读取视频生成的数据并且每次都要等待时(例如 Halo 这类游戏),模拟器会测量约半分钟,然后将这些读取合并处理:帧数明显提高。自动:由该测量开启。关闭:从不因测量而开启(Halo: Reach 和 Halo 4 保留其测试过的设置)。如果游戏在最初半分钟后出现物体缺失或闪烁,请关闭。
+Groups reads of data made by video when a game waits on them a lot. = 当游戏频繁等待视频生成的数据时,合并这些读取。
 [added zh-Hant]
 Console storage = 主機儲存空間
 Internal storage = 內部儲存空間
@@ -5858,3 +5928,8 @@ Draw shortcuts = 繪製捷徑
 The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off. = 在沒有任何變化時，視訊執行緒會重用上一次繪製的工作。在負載較重的遊戲中可多出幾幀（GTA IV：2x 下約多 3 幀）。自動：在測試過的遊戲中開啟，其他遊戲中關閉。如果遊戲出現閃爍或物件缺失，請關閉。
 Reuses video work between draws for a few more frames. = 在繪製之間重用視訊工作，多出幾幀。
 On (recommended parts) = 開啟（建議部分）
+
+# Fix 297: the measured memexport profile as a player option (Emulation (advanced), general and per game).
+Video data batching = 視訊資料批次處理
+When a game reads data made by video very often and waits for it each time (games like Halo), the emulator measures this for about half a minute and then groups those reads: many more frames. Automatic: switched on by that measurement. Off: never by measuring (Halo: Reach and Halo 4 keep their tested setting). If a game shows missing or flickering objects after its first half minute, switch it off. = 當遊戲非常頻繁地讀取視訊產生的資料並且每次都要等待時(例如 Halo 這類遊戲),模擬器會測量約半分鐘,然後將這些讀取合併處理:影格數明顯提高。自動:由該測量開啟。關閉:從不因測量而開啟(Halo: Reach 和 Halo 4 保留其測試過的設定)。如果遊戲在最初半分鐘後出現物體缺失或閃爍,請關閉。
+Groups reads of data made by video when a game waits on them a lot. = 當遊戲頻繁等待視訊產生的資料時,合併這些讀取。
