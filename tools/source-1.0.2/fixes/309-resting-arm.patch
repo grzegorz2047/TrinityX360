@@ -1,0 +1,238 @@
+diff --git a/include/xbox360ps5/body_scale.hpp b/include/xbox360ps5/body_scale.hpp
+--- a/include/xbox360ps5/body_scale.hpp
++++ b/include/xbox360ps5/body_scale.hpp
+@@ -70,22 +70,32 @@ inline std::atomic<bool> hand_reach_from_pose{false};
+ // gives such titles the rule as it was, to compare (re-read every 2 s).
+ #define XBOX360PS5_FIX306C_ELBOW_GATE_SEAM 1  // fix 306c (the host checks look for it)
+ namespace elbow_gate {
+-// The switch's first word: "old" (any case).
+-inline bool ParseOld(std::string_view text) {
++// The switch's first word (any case). Fix 309: "old" brings back both rules of the line in a title
++// with the seam: 306c's near-shoulder rule and the resting arm counted as a reach down (fix 309,
++// resting_arm.hpp); "old-rule" the near-shoulder rule only, "old-arm" the resting arm only. Any
++// other word, or no file: neither.
++constexpr int kOldRule = 1, kOldArm = 2;
++inline int ParseMode(std::string_view text) {
+   size_t i = 0;
+   while (i < text.size() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n' ||
+                              text[i] == '\xEF' || text[i] == '\xBB' || text[i] == '\xBF'))
+     ++i;
+-  if (text.size() - i < 3) return false;
+-  auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? char(c - 'A' + 'a') : c; };
+-  if (lower(text[i]) != 'o' || lower(text[i + 1]) != 'l' || lower(text[i + 2]) != 'd') return false;
+-  const size_t end = i + 3;
+-  return end == text.size() || !((text[end] >= 'a' && text[end] <= 'z') || (text[end] >= 'A' && text[end] <= 'Z') ||
+-                                 (text[end] >= '0' && text[end] <= '9'));
++  std::string word;
++  for (; i < text.size(); ++i) {
++    char c = text[i];
++    if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
++    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_')) break;
++    word += c;
++  }
++  if (word == "old") return kOldRule | kOldArm;
++  if (word == "old-rule") return kOldRule;
++  if (word == "old-arm") return kOldArm;
++  return 0;
+ }
++inline bool ParseOld(std::string_view text) { return (ParseMode(text) & kOldRule) != 0; }
+ // For the host check: another file instead of the data folder's (nullptr: the console's).
+ inline std::atomic<const char*> path_override{nullptr};
+-inline bool ReadOld() {
++inline int ReadMode() {
+   const char* override_path = path_override.load(std::memory_order_acquire);
+ #ifdef XBOX360PS5_DATA_ROOT
+   const char* const console_path = XBOX360PS5_DATA_ROOT "/elbow-gate.txt";
+@@ -93,24 +103,26 @@ inline bool ReadOld() {
+   const char* const console_path = nullptr;
+ #endif
+   const char* path = override_path ? override_path : console_path;
+-  if (!path) return false;
++  if (!path) return 0;
+   const int fd = ::open(path, O_RDONLY);
+-  if (fd < 0) return false;
++  if (fd < 0) return 0;
+   char buffer[64];
+   const ssize_t got = ::read(fd, buffer, sizeof(buffer));
+   ::close(fd);
+-  return got > 0 && ParseOld(std::string_view(buffer, size_t(got)));
++  return got > 0 ? ParseMode(std::string_view(buffer, size_t(got))) : 0;
+ }
+ constexpr int64_t kRecheckMs = 2000;
+-inline std::atomic<bool> old{false};
++inline std::atomic<int> mode{0};
+ inline std::atomic<int64_t> checked_ms{INT64_MIN};
+-inline bool Old(int64_t now_ms) {
++inline int Mode(int64_t now_ms) {
+   int64_t last = checked_ms.load(std::memory_order_relaxed);
+-  if (last != INT64_MIN && now_ms - last < kRecheckMs) return old.load(std::memory_order_relaxed);
+-  if (!checked_ms.compare_exchange_strong(last, now_ms)) return old.load(std::memory_order_relaxed);
+-  old = ReadOld();
+-  return old.load();
++  if (last != INT64_MIN && now_ms - last < kRecheckMs) return mode.load(std::memory_order_relaxed);
++  if (!checked_ms.compare_exchange_strong(last, now_ms)) return mode.load(std::memory_order_relaxed);
++  mode = ReadMode();
++  return mode.load();
+ }
++inline bool Old(int64_t now_ms) { return (Mode(now_ms) & kOldRule) != 0; }
++inline bool OldArm(int64_t now_ms) { return (Mode(now_ms) & kOldArm) != 0; }  // fix 309
+ inline void Recheck() { checked_ms = INT64_MIN; }
+ }  // namespace elbow_gate
+ // The rule as it was (without the gate): a title with the seam while elbow-gate.txt says "old".
+diff --git a/include/xbox360ps5/resting_arm.hpp b/include/xbox360ps5/resting_arm.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/resting_arm.hpp
+@@ -0,0 +1,73 @@
++// SPDX-License-Identifier: MIT
++// Fix 309 (#95): in a title that measures its hand reach from our skeleton frames (Dragon Ball Z's
++// menus, the hand reach seam of xboxkrnl_pscam.cc), an arm resting by the body is not a reach down.
++//
++// The title measures each hand from a point about 0.20 m below and 0.16 m in front of our shoulder
++// joint (fitted on the 1.0.10-work-fix306b-307-308 recordings: its reach is our shoulder-to-hand
++// vector with y + 0.20 and z - 0.16, median error 0.02-0.05 m) and counts a direction once the
++// reach is at least 0.4 m and the direction's share at least 0.7071 (both read from its code). An
++// adult arm hanging by the body, scaled as body_scale.hpp scales it, ends 0.40-0.46 m from that
++// point, straight down: just over the threshold. In three 10 s menu recordings the resting left
++// arm was held "down" 8 times (the menu moved by itself while the right hand was held in the
++// middle); in the 17 Dragon Ball Z recordings since 1.0.5_candidate_1 every "down" the title held
++// (12 left, 3 right) was such a hand: at its hip's height (-0.10..+0.03 of the shoulder-to-hip
++// height above it), under its shoulder (at most 0.17 of it sideways), not reaching forward (at
++// most 0.26 of it in front). Such a reach down is kept just under the title's threshold where the
++// title reads it; the title's own thresholds, its 15-update hold and every other direction stay
++// as they are. A hand taken down and forward (more than kRestFront in front of its shoulder) or
++// down and out to the side (more than kRestSide) still counts. elbow-gate.txt in the data folder
++// with "old" or "old-arm" (body_scale.hpp, re-read every 2 s): the resting arm counts as before.
++#pragma once
++#include <cmath>
++#include <cstdint>
++#include <string>
++
++#include "xbox360ps5/body_scale.hpp"
++
++#define XBOX360PS5_FIX309_RESTING_ARM 1  // fix 309 (the host checks look for it)
++
++namespace xbox360ps5::motion {
++
++// pose.mjs joint order: the hips.
++constexpr int kLeftHip = 12, kRightHip = 16;
++// Shares of the arm's shoulder-to-hip height (the body's own size, so the phone's metres and the
++// normalised body give the same answer).
++constexpr float kRestAboveHip = 0.10f;  // the hand at most this above its hip
++constexpr float kRestSide = 0.30f;      // and at most this far sideways from its shoulder
++constexpr float kRestFront = 0.35f;     // and at most this far in front of it
++// A resting arm's reach down: this share of the title's threshold (under it).
++constexpr float kRestReachShare = 0.95f;
++
++inline bool ArmResting(const Frame& pose, bool right) {
++  if (!pose.tracked) return false;
++  const Joint& shoulder = pose.joints[right ? kRightArm[0] : kLeftArm[0]];
++  const Joint& hand = pose.joints[right ? kRightArm[3] : kLeftArm[3]];
++  const Joint& hip = pose.joints[right ? kRightHip : kLeftHip];
++  const float height = shoulder.y - hip.y;
++  if (!(height > 0.05f)) return false;
++  return hand.y - hip.y <= kRestAboveHip * height && std::fabs(hand.x - shoulder.x) <= kRestSide * height &&
++         hand.z - shoulder.z <= kRestFront * height;
++}
++
++// The reach the title gets for one hand (right: the title's first), from the reach it measured
++// (magnitude and direction, sensor axes) and its thresholds.
++inline float RestingReach(const Frame& pose, bool right, float magnitude, float x, float y, float z,
++                          float reach_needed, float direction_needed) {
++  if (!(magnitude >= reach_needed)) return magnitude;
++  const float length = std::sqrt(x * x + y * y + z * z);
++  if (!(length > 1e-4f) || y / length > -direction_needed) return magnitude;  // not a reach down
++  if (!ArmResting(pose, right)) return magnitude;
++  return reach_needed * kRestReachShare;
++}
++
++// The log line (xboxkrnl_pscam.cc), in a title with the seam: at its first body, when the switch
++// changes, and every 60 s with the reaches kept under the threshold since the last one.
++inline std::string RestingArmLine(bool old_arm, uint32_t kept) {
++  if (old_arm)
++    return "Virtual Kinect: elbow-gate.txt says old or old-arm: a hand resting by the hip counts as a "
++           "reach down as before (fix 309)";
++  return "Virtual Kinect: a hand resting by the hip stays under the title's reach (" + std::to_string(kept) +
++         " title updates since the last line; fix 309; elbow-gate.txt with old or old-arm: as before)";
++}
++
++}  // namespace xbox360ps5::motion
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc
+--- a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc
+@@ -40,6 +40,7 @@
+ #include "xbox360ps5/virtual_hands.hpp"
+ #include "xbox360ps5/kinect_hand_view.hpp"
+ #include "xbox360ps5/body_scale.hpp"
++#include "xbox360ps5/resting_arm.hpp"  // fix 309
+ #include "xbox360ps5/motion_place_log.hpp"  // fix 211
+ #include "xbox360ps5/motion_record.hpp"
+ #include "xbox360ps5/motion_emergency.hpp"  // fix 107
+@@ -954,6 +955,32 @@ std::atomic<uint64_t> g_latency_sum_us{0}, g_latency_count{0}, g_latency_max_us{
+ std::mutex g_shoulder_mutex;
+ float g_hand_shoulder[2] = {9, 9}, g_hand_shoulder_dz[2] = {0, 0};
+ 
++// Fix 309 (#95): the title measured its hand reach itself, from our skeleton frames (its hand
++// context available). A hand resting by the hip reaches just over its threshold straight down
++// (resting_arm.hpp); such a reach is lowered under the threshold here, where the title reads it,
++// unless elbow-gate.txt says old or old-arm. Counted for the log line.
++std::atomic<uint32_t> g_resting_kept{0};
++void KeepRestingArmsUnder(Memory* memory, uint32_t object) {
++  const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++                             std::chrono::steady_clock::now().time_since_epoch())
++                             .count();
++  if (xbox360ps5::motion::elbow_gate::OldArm(now_ms)) return;
++  const auto pose = xbox360ps5::motion::emergency_pose.Overlay(xbox360ps5::motion::NormalizedSnapshot());
++  if (!pose.tracked) return;
++  auto* output = memory->TranslateVirtual(object);
++  for (uint32_t n = 0; n < 2; ++n) {
++    const float magnitude = xe::load_and_swap<float>(output + 0x2710 + n * 4);
++    const float kept = xbox360ps5::motion::RestingReach(
++        pose, n == 0, magnitude, xe::load_and_swap<float>(output + 0x2720 + n * 16),
++        xe::load_and_swap<float>(output + 0x2724 + n * 16), xe::load_and_swap<float>(output + 0x2728 + n * 16),
++        g_reach_needed.load(), g_direction_needed.load());
++    if (kept != magnitude) {
++      xe::store_and_swap<float>(output + 0x2710 + n * 4, kept);
++      g_resting_kept.fetch_add(1, std::memory_order_relaxed);
++    }
++  }
++}
++
+ // Targeted estimated hand reach fallback. Keep the title's own direction
+ // thresholds, 15-update debounce, edge creation and menu consumers intact.
+ // This substitutes missing image-derived hand reach, not controller buttons.
+@@ -966,7 +993,10 @@ void EstimatedHandsHandler(cpu::ppc::PPCContext* context, KernelState* kernel) {
+       !IsGuestRangeMapped(memory, object + 0x1D80 + 0x5F8, 4, false) ||
+       !IsGuestRangeMapped(memory, object + 0x2710, 0x78, true)) return;
+   const auto* unavailable = memory->TranslateVirtual(object + 0x1D80 + 0x5F8);
+-  if (xe::load_and_swap<uint32_t>(unavailable) == 0) return;
++  if (xe::load_and_swap<uint32_t>(unavailable) == 0) {
++    KeepRestingArmsUnder(memory, object);  // fix 309
++    return;
++  }
+   // Fix 57: the normalised body (body_scale.hpp), as the skeleton frames have it (fix 107: with
+   // the emergency body while it is on).
+   auto pose = xbox360ps5::motion::emergency_pose.Overlay(xbox360ps5::motion::NormalizedSnapshot());
+@@ -1349,6 +1379,22 @@ X_HRESULT SkeletonGetNextFrame(KernelState* kernel_state, uint32_t wait_ms,
+       }
+     }
+   }
++  {
++    // Fix 309: resting arms (resting_arm.hpp), in a title with the seam: said at the first body,
++    // when elbow-gate.txt changes, and every 60 s with the reaches kept under the threshold.
++    static int logged_arm = -1;
++    static std::chrono::steady_clock::time_point arm_logged_at{};
++    if (pose.tracked && xbox360ps5::motion::hand_reach_from_pose.load(std::memory_order_relaxed)) {
++      const auto at = std::chrono::steady_clock::now();
++      const bool old_arm = xbox360ps5::motion::elbow_gate::OldArm(
++          std::chrono::duration_cast<std::chrono::milliseconds>(at.time_since_epoch()).count());
++      if (int(old_arm) != logged_arm || at - arm_logged_at >= std::chrono::seconds(60)) {
++        logged_arm = int(old_arm);
++        arm_logged_at = at;
++        XELOGW("{}", xbox360ps5::motion::RestingArmLine(old_arm, g_resting_kept.exchange(0)));
++      }
++    }
++  }
+   {
+     // Fix 305: arms in front of the body (arm_guard.hpp); said when it is turned on or off and
+     // every 60 s while the game has a body.
