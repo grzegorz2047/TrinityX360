@@ -34,7 +34,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/readback_slots.h b/.deps/xe
 diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/resolve_slot_count.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/resolve_slot_count.h
 --- a/.deps/xenia-canary/src/xenia/gpu/vulkan/resolve_slot_count.h
 +++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/resolve_slot_count.h
-@@ -38,10 +38,22 @@
+@@ -38,15 +38,29 @@
   * (LateTakesOwnCopy): never less than before fix 233, and without a wait when
   * the GPU keeps up (Halo: Reach drains the queue at its memexport readbacks).
   *
@@ -44,10 +44,12 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/resolve_slot_count.h b/.dep
 + * "slots short"). ChooseWrite's kept array follows (kChooseMax, was 16). A key
 + * whose previous frame had as many passes as the cap or more is still not
 + * raised that frame. "max N" in resolve-slots.txt keeps "auto" under a lower
-+ * cap: "max 8" is fix 233 choice for choice, for an A/B without the budget
-+ * side effects of a fixed number. Each key's resolves are counted in the 30 s
-+ * line (hits, of them older than the key's previous frame, slots short, own
-+ * copies, late own copies).
++ * cap: "max 8" is fix 233 choice for choice when the game starts under it, for
++ * an A/B without the budget side effects of a fixed number (switched to while
++ * the game runs, keys auto raised past 8 drop to 8 slots, emptied, and keep
++ * the bytes they reserved). Each key's resolves are counted in the 30 s line
++ * (hits, of them older than the key's previous frame, slots short, first of a
++ * pass, own copies, late own copies).
 + *
   * resolve-slots.txt in the title folder switches it while the game runs (read
   * again at most once a second, each change logged): "auto" (the default) or a
@@ -59,7 +61,13 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/resolve_slot_count.h b/.dep
   * understood decides. Lowering a key's slots in use empties all of its slots
   * (its next frame waits once, as its first did), so a resolve never gets an
   * older copy of its pass than the newest, nor one left above the slots in use
-@@ -58,6 +70,7 @@
+  * after they grow again. With "auto" the slots in use never go down (except
+- * from a larger number in the file). Emptying also drops a fix 142i queued own
++ * from a larger number in the file, or a lower "max N"). Emptying also drops a fix 142i queued own
+  * copy of the previous frame that the GPU has not made yet: that one resolve's
+  * data does not reach guest memory. It happens only when the file lowers the
+  * slots, a manual test step.
+@@ -58,6 +72,7 @@
  
  #include <algorithm>
  #include <cstdint>
@@ -67,7 +75,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/resolve_slot_count.h b/.dep
  #include <string>
  #include <string_view>
  
-@@ -68,40 +81,58 @@ namespace gpu {
+@@ -68,40 +83,58 @@ namespace gpu {
  namespace vulkan {
  namespace readback_slots {
  
@@ -136,7 +144,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/resolve_slot_count.h b/.dep
        ++not_understood;
      }
      word.clear();
-@@ -123,18 +154,20 @@ inline int ParseSlotSwitch(std::string_view text, SlotSwitch& out) {
+@@ -123,18 +156,20 @@ inline int ParseSlotSwitch(std::string_view text, SlotSwitch& out) {
        word += c;
      }
    }
@@ -162,7 +170,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/resolve_slot_count.h b/.dep
  }
  
  // Raises a key's slots (`limit`, kCount at first) to `wanted` when the extra buffers
-@@ -211,6 +244,35 @@ inline bool LateTakesOwnCopy(uint32_t most_passes, uint32_t in_use) {
+@@ -211,6 +246,35 @@ inline bool LateTakesOwnCopy(uint32_t most_passes, uint32_t in_use) {
    return in_use > kCount && most_passes >= kCount;
  }
  
@@ -182,16 +190,16 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/resolve_slot_count.h b/.dep
 +  return a.slots_short != b.slots_short ? a.slots_short > b.slots_short : a_in_use > b_in_use;
 +}
 +// One listed key: "02B22000/36864 23 slots (22 passes, last 22): 590 hits (0 older), 0 short,
-+// 26 own, 0 late own", with ", budget" after the passes when its last raise did not fit.
++// 0 first, 26 own, 0 late own", with ", budget" after the passes when its last raise did not fit.
 +inline std::string KeyItem(uint32_t address, uint32_t length, uint32_t in_use,
 +                           uint32_t most_passes, uint32_t last_passes, bool refused,
 +                           const KeyUse& u) {
 +  char text[200];
 +  std::snprintf(text, sizeof(text),
-+                "%08X/%u %u slots (%u passes, last %u%s): %u hits (%u older), %u short, %u own, "
-+                "%u late own",
++                "%08X/%u %u slots (%u passes, last %u%s): %u hits (%u older), %u short, %u first, "
++                "%u own, %u late own",
 +                address, length, in_use, most_passes, last_passes, refused ? ", budget" : "",
-+                u.hits, u.older, u.slots_short, u.own, u.late_own);
++                u.hits, u.older, u.slots_short, u.first, u.own, u.late_own);
 +  return text;
 +}
 +
@@ -245,7 +253,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
          XELOGW("Resolve readback slots, last {:.0f} s (fix 233, {}{}): {} fast resolves "
                 "({:.1f}/s); {} got an earlier copy of their pass, {} of them not made yet (left "
                 "out by fix 59 or queued by fix 142i); {} of keys over {} slots took their own copy "
-@@ -7634,31 +7639,40 @@ bool VulkanCommandProcessor::IssueCopy() {
+@@ -7634,31 +7639,41 @@ bool VulkanCommandProcessor::IssueCopy() {
                 wait_ms / s, frames ? wait_ms / double(frames) : 0.0, double(frames) / s,
                 f::waits[f::kShort], f::waits[f::kFirst], f::waits[f::kOwn],
                 f::waits[f::kLateOwn], f::queued, f::auto_grown, readback_slots::kCount);
@@ -288,23 +296,26 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
 +              buffer.most_passes, buffer.last_passes, buffer.slots_refused, buffer.use);
          }
 -        if (grown.size() > 8) grown_keys += "; " + std::to_string(grown.size() - 8) + " more";
-+        if (listed.size() > 8) grown_keys += "; " + std::to_string(listed.size() - 8) + " more";
-+        for (auto& [key, buffer] : readback_buffers_) buffer.use = readback_slots::KeyUse();
-         XELOGW("Resolve readback slots, last {:.0f} s (fix 233): {} keys over {} slots ({}); extra "
+-        XELOGW("Resolve readback slots, last {:.0f} s (fix 233): {} keys over {} slots ({}); extra "
 -               "buffers {} KiB of {} KiB; {} keys kept fewer slots than they want (the budget)",
 -               seconds, grown.size(), readback_slots::kCount,
-+               "buffers {} KiB of {} KiB; {} keys kept fewer slots than they want (the budget); "
-+               "at most {} slots a key, {} slots short in all (fix 299)",
-+               seconds, grown, readback_slots::kCount,
-                grown_keys.empty() ? "none" : grown_keys, readback_slot_reserved_ >> 10,
+-               grown_keys.empty() ? "none" : grown_keys, readback_slot_reserved_ >> 10,
 -               readback_slots::kExtraBudget >> 10, short_of_budget);
++        if (listed.size() > 8) grown_keys += "; " + std::to_string(listed.size() - 8) + " more";
++        for (auto& [key, buffer] : readback_buffers_) buffer.use = readback_slots::KeyUse();
++        XELOGW("Resolve readback slots, last {:.0f} s (fix 233): {} keys over {} slots; extra "
++               "buffers {} KiB of {} KiB; {} keys kept fewer slots than they want (the budget); "
++               "at most {} slots a key; {} keys over {} slots or short in the window ({}), {} "
++               "slots short in the keys held (fix 299)",
++               seconds, grown, readback_slots::kCount, readback_slot_reserved_ >> 10,
 +               readback_slots::kExtraBudget >> 10, short_of_budget,
 +               f::window_slots.automatic ? f::window_slots.cap : f::window_slots.fixed,
++               listed.size(), readback_slots::kCount, grown_keys.empty() ? "none" : grown_keys,
 +               short_in_all);
          f::window_start = now;
          f::window_frame = frame_current_;
          f::window_slots = f::slots;
-@@ -7695,6 +7709,7 @@ bool VulkanCommandProcessor::IssueCopy() {
+@@ -7695,6 +7710,7 @@ bool VulkanCommandProcessor::IssueCopy() {
      // Fix 91: this resolve's pass, the n-th resolve of the key in this frame; it gets the
      // previous frame's copy of the same pass (readback_slots.h), never another pass's.
      if (rb.pass_frame != frame_current_) {
@@ -312,7 +323,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
        rb.pass_frame = frame_current_;
        rb.last_passes = rb.pass;  // fix 233: the passes of its previous frame with resolves
        rb.pass = 0;
-@@ -7712,8 +7727,8 @@ bool VulkanCommandProcessor::IssueCopy() {
+@@ -7712,8 +7728,8 @@ bool VulkanCommandProcessor::IssueCopy() {
        }
      }
      // Fix 233: the key's slots for this frame, decided at its first resolve of the frame: one
@@ -323,7 +334,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
      if (pass == 1) {
        const uint64_t slot_bytes = AlignReadbackBufferSize(readback_length);
        bool refused = false;
-@@ -7930,6 +7945,26 @@ bool VulkanCommandProcessor::IssueCopy() {
+@@ -7930,6 +7946,26 @@ bool VulkanCommandProcessor::IssueCopy() {
          fix233_reason = fix233::kHit;
        }
        ++fix233::counts[fix233_reason];

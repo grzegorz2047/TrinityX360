@@ -364,12 +364,14 @@ void CheckParser() {
   bool same = true;
   for (uint32_t most = 1; most <= 40; ++most)
     for (uint32_t last = 0; last <= 40; ++last)
-      for (uint32_t in_use = 4; in_use <= 8; ++in_use) {
+      for (uint32_t in_use = 4; in_use <= rs::kMaxCount; ++in_use) {
         const uint32_t fix233 = last >= 8 ? std::clamp<uint32_t>(in_use, 4, 8)
                                           : std::clamp<uint32_t>(most + 1, 4, 8);
         same = same && rs::Wanted(max8, most, last, in_use) == fix233;
       }
-  Expect(same, "(g) Wanted under \"max 8\" is fix 233's for every input");
+  Expect(same, "(g) Wanted under \"max 8\" is fix 233's for every input, slots in use to 32");
+  Expect(rs::Wanted(max8, 22, 22, 23) == 8 && rs::Wanted(max8, 8, 8, 9) == 8,
+         "(g) switched to \"max 8\" while running: a key auto raised past 8 drops to 8");
   Expect(rs::Wanted(def, 22, 22, 4) == 23 && rs::Wanted(def, 40, 32, 9) == 9 &&
              rs::Wanted(def, 40, 31, 9) == 32,
          "(g) Wanted under auto: passes + 1 up to 32; a frame of 32 or more keeps the slots");
@@ -381,11 +383,12 @@ void CheckItem() {
   u.hits = 590;
   u.older = 3;
   u.slots_short = 1;
+  u.first = 4;
   u.own = 26;
   u.late_own = 2;
   const std::string item = rs::KeyItem(0x02B22000, 36864, 23, 22, 21, false, u);
-  Expect(item == "02B22000/36864 23 slots (22 passes, last 21): 590 hits (3 older), 1 short, 26 "
-                 "own, 2 late own",
+  Expect(item == "02B22000/36864 23 slots (22 passes, last 21): 590 hits (3 older), 1 short, 4 "
+                 "first, 26 own, 2 late own",
          "(h) the key's item: " + item);
   Expect(Has(rs::KeyItem(0x0BA83000, 1048576, 4, 11, 11, true, u), "(11 passes, last 11, budget)"),
          "(h) a key its raise did not fit");
@@ -397,7 +400,7 @@ void CheckItem() {
              rs::ListedBefore(23, none, 5, none),
          "(h) the most short first, then the most slots");
   rs::KeyUse big;
-  big.hits = big.older = big.slots_short = big.own = big.late_own = 4294967295u;
+  big.hits = big.older = big.slots_short = big.first = big.own = big.late_own = 4294967295u;
   Expect(rs::KeyItem(0xFFFFFFFF, 4294967295u, 32, 4294967295u, 4294967295u, true, big).size() < 200,
          "(h) the largest item fits its buffer");
 }
@@ -430,13 +433,25 @@ void CheckTree() {
   }
   Expect(Has(cp, "if (readback_slots::Listed(buffer.slots_in_use, buffer.use)) listed.push_back(key);") &&
              Has(cp, "return readback_slots::ListedBefore(x.slots_in_use, x.use, y.slots_in_use, y.use);") &&
-             Has(cp, "grown_keys += readback_slots::KeyItem("),
+             Has(cp, "grown_keys += readback_slots::KeyItem(\n"
+                     "              uint32_t(listed[n] >> 32), uint32_t(listed[n]), buffer.slots_in_use,\n"
+                     "              buffer.most_passes, buffer.last_passes, buffer.slots_refused, "
+                     "buffer.use);"),
          "(i) the 30 s line lists the keys with their use, in order");
   const size_t reset =
       cp.find("for (auto& [key, buffer] : readback_buffers_) buffer.use = readback_slots::KeyUse();");
-  const size_t line = cp.find("at most {} slots a key, {} slots short in all (fix 299)");
-  Expect(reset != std::string::npos && line != std::string::npos && reset < line,
-         "(i) each key's use reset with the window, then the line");
+  const size_t sum = cp.find("          short_in_all += buffer.use.slots_short;\n");
+  const size_t more =
+      cp.find("if (listed.size() > 8) grown_keys += \"; \" + std::to_string(listed.size() - 8) + \" more\";");
+  const size_t line = cp.find("at most {} slots a key; {} keys over {} slots or short in the window ({}), {} "
+                              "\"\n               \"slots short in the keys held (fix 299)\"");
+  Expect(sum != std::string::npos && more != std::string::npos && reset != std::string::npos &&
+             line != std::string::npos && sum < more && more < reset && reset < line,
+         "(i) each key's use summed and listed, then reset with the window, then the line");
+  Expect(Has(cp, "               f::window_slots.automatic ? f::window_slots.cap : f::window_slots.fixed,\n"
+                 "               listed.size(), readback_slots::kCount, grown_keys.empty() ? \"none\" : "
+                 "grown_keys,\n               short_in_all);"),
+         "(i) the line's cap, listed count, list and short sum in order");
   Expect(Has(cp, "rs::kCount, next.cap,") && Has(cp, "\"auto, max \" + std::to_string(f::window_slots.cap)"),
          "(i) the switch's line and the window's setting show the cap");
 }
