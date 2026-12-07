@@ -1,0 +1,86 @@
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h
+@@ -35,6 +35,9 @@
+ 
+ #include "xbox360ps5/halo_preset.hpp"  // fix 297
+ 
++// Fix 300: Call of Duty: Modern Warfare 3 (415608CB) gets mode 1 with 64 KiB chunks (PresetMode).
++#define XBOX360PS5_FIX300_MW3_ASYNC_PRESET 1
++
+ namespace xe {
+ namespace gpu {
+ namespace async_submit {
+@@ -87,6 +90,15 @@ inline int Parse(const std::string& text, Settings& settings) {
+ // 1.0.8-work-fix200 (2026-11-28): mode 1 cut the GPU command thread's own work by about 3.0 ms a
+ // frame at 1x and 2.7 ms at 2x (27.2-27.4 down to 24.6-24.7 ms, the picture fine there); no drains
+ // at either scale; mode 2 (128 KiB chunks on the GPU thread, no worker) gained nothing.
++// Fix 300: Call of Duty: Modern Warfare 3 (415608CB) too, with 64 KiB chunks (PresetChunk). Its
++// readbacks are presets.txt's memexport ones (about 250-450 a second in heavy scenes), which fix
++// 297's measured profile does not count (learned only) and fix 235's batching leaves alone, so
++// the measured profile can never reach it. Console, 1.0.10-work-line-gpu-time at 2x
++// (2026-12-07, research mw3): mode 1 with 64 KiB chunks took the memexport waits from 59-144 to
++// 19-41 ms/s and the game from 24-28 to 29 frames a second (lows 19-23 to 24-27), the picture
++// clean; the batching switched on with it batched nothing. Modern Warfare 2 (41560817), the same
++// engine, gained nothing from mode 1 and stays off.
++inline constexpr uint32_t kModernWarfare3 = 0x415608CB;
+ inline uint32_t PresetMode(uint32_t title_id) {
+   // Halo: Reach (fix 246, with fixes 235 and 243: 1.0.9-work-fix243/244) and Halo 4 (fix 297):
+   // the Halo preset (xbox360ps5/halo_preset.hpp).
+@@ -94,6 +106,7 @@ inline uint32_t PresetMode(uint32_t title_id) {
+   switch (title_id) {
+     case 0x545407F2:  // Grand Theft Auto IV
+     case 0x5454082B:  // Red Dead Redemption
++    case kModernWarfare3:  // Call of Duty: Modern Warfare 3 (fix 300)
+     case 0x454108E2:  // The Sims 3 (fix 215)
+       return kWorker;
+     default:
+@@ -127,12 +140,19 @@ inline uint32_t MeasuredMode(uint32_t mode, bool measured, bool* from_measured)
+ // fix 278 defers (`deferring`: on, from its own preset or a file, and not switched off for the
+ // run), else the cvar's. Halo: Reach gets 64 KiB, with fix 278's preset (memexport_wait_touch.hpp,
+ // fix 282): 22 to 30 frames a second at its heavy spot (1.0.10-work-fix281, async-chunk-2);
+-// with 278 off the chunk gained nothing (async-chunk-3), so it follows 278. `from_preset` says
+-// which.
++// with 278 off the chunk gained nothing (async-chunk-3), so it follows 278. Fix 300: Modern
++// Warfare 3 gets 64 KiB always (it has no fix 278 preset; its gain was measured at 64 KiB, the
++// frequent early submissions letting the GPU finish work before each readback). `from_preset`
++// says which.
+ inline constexpr uint32_t kDefaultChunkKib = 256;
+ inline uint32_t PresetChunk(uint32_t title_id, bool deferring) {
+   // Halo: Reach (fix 282) and Halo 4 (fix 297).
+-  return deferring && xbox360ps5::halo_preset::Applies(title_id) ? 64 : 0;
++  if (deferring && xbox360ps5::halo_preset::Applies(title_id)) return 64;
++  return title_id == kModernWarfare3 ? 64 : 0;  // fix 300
++}
++// For the log: why the preset's chunk applies.
++inline const char* PresetChunkWhy(uint32_t title_id) {
++  return title_id == kModernWarfare3 ? "(fix 300)" : "while fix 278 defers (fix 282)";
+ }
+ inline uint32_t ChunkFor(uint32_t cvar_chunk_kib, uint32_t title_id, bool deferring,
+                          bool* from_preset) {
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -2104,8 +2104,8 @@ void VulkanCommandProcessor::RefreshAsyncSubmitSettings() {
+   bool from_measured = false;
+   next.mode =
+       async_submit::MeasuredMode(next.mode, MemexportAutoApplies(title_id), &from_measured);
+-  // Fix 282: Halo: Reach's 64 KiB while fix 278 defers (its preset), unless the cvar or a
+-  // "chunk" line says otherwise.
++  // Fix 282: Halo: Reach's 64 KiB while fix 278 defers (its preset), Modern Warfare 3's always
++  // (fix 300), unless the cvar or a "chunk" line says otherwise.
+   bool chunk_from_preset = false;
+   next.chunk_kib = async_submit::ChunkFor(cvars::gpu_async_submit_chunk_kib, title_id, wt_on_,
+                                           &chunk_from_preset);
+@@ -2149,9 +2149,8 @@ void VulkanCommandProcessor::RefreshAsyncSubmitSettings() {
+               ? std::string(xbox360ps5::memexport_batch::kMeasuredName)  // fix 297
+               : std::string("the settings")) +
+              (chunk_from_preset
+-                  ? fmt::format("; chunk from the preset for title {:08X} while fix 278 defers "
+-                                "(fix 282)",
+-                                title_id)
++                  ? fmt::format("; chunk from the preset for title {:08X} {}", title_id,
++                                async_submit::PresetChunkWhy(title_id))  // fix 300
+                   : std::string()),
+          not_understood ? fmt::format(", {} lines not understood", not_understood) : std::string());
+ }

@@ -322,6 +322,7 @@ checks=(
   check-gpu-time.cpp               # fixes 290, 295
   check-halo-preset-297.cpp        # fix 297
   check-memexport-auto.cpp         # fix 297 (the measured profile)
+  check-mw3-async-preset.cpp       # fix 300 (MW3 async preset)
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -630,6 +631,7 @@ declare -A fix_of=(
   [check-gpu-time.cpp]="290 295"
   [check-halo-preset-297.cpp]=297
   [check-memexport-auto.cpp]=297
+  [check-mw3-async-preset.cpp]=300
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
 # line in build/fix-checks/<check>.includes for compile-one.sh.

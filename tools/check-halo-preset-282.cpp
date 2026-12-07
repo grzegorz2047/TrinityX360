@@ -216,7 +216,11 @@ void CheckTree() {
            "not_understood = async_submit::Parse(text, next);",
            "chunk_from_preset = chunk_from_preset && next.chunk_kib == chunk_before_file;",
            "if (async_settings_logged_ && next == async_settings_) {",
+#ifdef XBOX360PS5_FIX300_MW3_ASYNC_PRESET  // fix 300: the reason comes from PresetChunkWhy
+           "chunk from the preset for title {:08X} {}"},
+#else
            "chunk from the preset for title {:08X} while fix 278 defers"},
+#endif
           "the chunk: preset while 278 defers, before the file; the line names it");
   InOrder(Body(vk, "void VulkanCommandProcessor::MemexportWaitTouchRefresh() {"),
           {"bool on = wt_settings_.on;", "gate.latch.load(", "on = false;", "wt_on_ = on;"},
