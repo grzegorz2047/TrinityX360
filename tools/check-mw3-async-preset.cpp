@@ -3,8 +3,9 @@
 // submit worker) with 64 KiB chunks by fix 134e's preset (xenia/gpu/vulkan/async_submit.h,
 // PresetMode and PresetChunk). Its readbacks are presets.txt's memexport ones, which fix 297's
 // measured profile never counts, so lowering that profile's thresholds could not reach it. On the
-// console (2026-12-07, at 2x) mode 1 with 64 KiB chunks took its memexport waits from 59-144 to
-// 19-41 ms/s and the game from 24-28 to 29 frames a second.
+// console (2026-12-07, at 2x, one mission at 24-58 readbacks a second) mode 1 with 64 KiB chunks
+// gave 29.2-29.7 frames a second against 26.9-27.6 without it at a like load, memexport waits
+// 19-41 ms/s against 48-84.
 //  (a) PresetMode: Modern Warfare 3 mode 1; Modern Warfare 2 (41560817), MW3's neighbouring ids
 //      and a title without a preset 0; GTA IV, Red Dead, The Sims 3 and the Halo preset unchanged;
 //  (b) PresetChunk and ChunkFor: MW3 64 KiB whether fix 278 defers or not, from the preset at the
@@ -17,8 +18,9 @@
 //      handed off, never the swap's;
 //  (d) the tree: MW3's case in PresetMode, PresetChunk's line, the refresh using ChunkFor before
 //      the file and naming PresetChunkWhy in its line.
-// Without fix 300 (--skip-fix 300) it says so and passes. The tree part runs from the assembled
-// 1.0.2 tree's root (run-fix-checks.sh).
+// run-fix-checks.sh runs it only when fix 300 is in the build (--skip-fix 300 leaves it out); a
+// tree without the fix's macro says so and passes. The tree part runs from the assembled 1.0.2
+// tree's root.
 #undef NDEBUG
 #include <cstdint>
 #include <cstdio>
@@ -195,6 +197,7 @@ void CheckTree() {
       "async_submit::MeasuredMode(next.mode, MemexportAutoApplies(title_id), &from_measured);",
       "next.chunk_kib = async_submit::ChunkFor(cvars::gpu_async_submit_chunk_kib, title_id, wt_on_,",
       "not_understood = async_submit::Parse(text, next);",
+      "  if (from_file) {\n    from_preset = false;  // fix 134e: the file's lines, if any, decide",
       "chunk_from_preset = chunk_from_preset && next.chunk_kib == chunk_before_file;",
       "? fmt::format(\"; chunk from the preset for title {:08X} {}\", title_id,\n"
       "                                async_submit::PresetChunkWhy(title_id))  // fix 300"};

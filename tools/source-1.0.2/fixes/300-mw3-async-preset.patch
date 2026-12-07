@@ -11,7 +11,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h b/.deps/xeni
  namespace xe {
  namespace gpu {
  namespace async_submit {
-@@ -87,6 +90,15 @@ inline int Parse(const std::string& text, Settings& settings) {
+@@ -87,6 +90,17 @@ inline int Parse(const std::string& text, Settings& settings) {
  // 1.0.8-work-fix200 (2026-11-28): mode 1 cut the GPU command thread's own work by about 3.0 ms a
  // frame at 1x and 2.7 ms at 2x (27.2-27.4 down to 24.6-24.7 ms, the picture fine there); no drains
  // at either scale; mode 2 (128 KiB chunks on the GPU thread, no worker) gained nothing.
@@ -19,15 +19,17 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h b/.deps/xeni
 +// readbacks are presets.txt's memexport ones (about 250-450 a second in heavy scenes), which fix
 +// 297's measured profile does not count (learned only) and fix 235's batching leaves alone, so
 +// the measured profile can never reach it. Console, 1.0.10-work-line-gpu-time at 2x
-+// (2026-12-07, research mw3): mode 1 with 64 KiB chunks took the memexport waits from 59-144 to
-+// 19-41 ms/s and the game from 24-28 to 29 frames a second (lows 19-23 to 24-27), the picture
-+// clean; the batching switched on with it batched nothing. Modern Warfare 2 (41560817), the same
-+// engine, gained nothing from mode 1 and stays off.
++// (2026-12-07, research mw3), in one mission at 24-58 readbacks a second: mode 1 with 64 KiB
++// chunks gave 29.2-29.7 frames a second where windows without it at a like load (26-42 a second)
++// gave 26.9-27.6, its memexport waits 19-41 ms/s against 48-84, the picture clean; the batching
++// switched on with it batched nothing. Not measured with it: its heaviest scenes (180-450
++// readbacks a second, where the worker drains before each one), loading, menus and 1x. Modern
++// Warfare 2 (41560817), the same engine, gained nothing from mode 1 and stays off.
 +inline constexpr uint32_t kModernWarfare3 = 0x415608CB;
  inline uint32_t PresetMode(uint32_t title_id) {
    // Halo: Reach (fix 246, with fixes 235 and 243: 1.0.9-work-fix243/244) and Halo 4 (fix 297):
    // the Halo preset (xbox360ps5/halo_preset.hpp).
-@@ -94,6 +106,7 @@ inline uint32_t PresetMode(uint32_t title_id) {
+@@ -94,6 +108,7 @@ inline uint32_t PresetMode(uint32_t title_id) {
    switch (title_id) {
      case 0x545407F2:  // Grand Theft Auto IV
      case 0x5454082B:  // Red Dead Redemption
@@ -35,7 +37,7 @@ diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h b/.deps/xeni
      case 0x454108E2:  // The Sims 3 (fix 215)
        return kWorker;
      default:
-@@ -127,12 +140,19 @@ inline uint32_t MeasuredMode(uint32_t mode, bool measured, bool* from_measured)
+@@ -127,12 +142,19 @@ inline uint32_t MeasuredMode(uint32_t mode, bool measured, bool* from_measured)
  // fix 278 defers (`deferring`: on, from its own preset or a file, and not switched off for the
  // run), else the cvar's. Halo: Reach gets 64 KiB, with fix 278's preset (memexport_wait_touch.hpp,
  // fix 282): 22 to 30 frames a second at its heavy spot (1.0.10-work-fix281, async-chunk-2);
