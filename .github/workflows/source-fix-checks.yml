@@ -303,6 +303,7 @@ on:
       - 'tools/check-draw-targets-skip.cpp'
       - 'tools/check-noop-draw.cpp'
       - 'tools/check-thread-reclaim.cpp'
+      - 'tools/check-skeleton-resample.cpp'
       - 'tools/check-memexport-touch-probe.cpp'
       - 'tools/check-memexport-wait-touch.cpp'
       - 'tools/check-memexport-hazard-upload.cpp'
