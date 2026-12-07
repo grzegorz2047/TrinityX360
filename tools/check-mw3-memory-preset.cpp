@@ -2,8 +2,9 @@
 // Fix 301: Call of Duty: Modern Warfare 3 (415608CB) gets "Optimized video memory" (memory_boost)
 // by the launcher's built-in presets, as fix 95 gave it to Modern Warfare 2 (the same engine:
 // 26.5 frames a second without it, 30.9 to 33.5 with it and fix 87). Without it MW3's GPU thread
-// re-protects the vertex and index data the game rewrites every frame: 302 ms/s marking valid,
-// 7,689 protections a second, 174 ms/s waiting for the global lock (2026-12-07, 2x). With it the
+// re-protects the vertex and index data the game rewrites every frame: with no switch files
+// (2026-12-07, 2x, research/mw3/mw3.log) 210-260 ms/s marking valid, 5,400-6,700 protections a
+// second, 111-127 ms/s waiting for the global lock. With it the
 // existing memory paths apply: units rewritten every frame compared by content once per part of
 // the ring (fixes 36, 87, 102, 111) and a write invalidating 16 KiB around it, not 256 KiB.
 // The assembled tree (run from its root by run-fix-checks.sh):
@@ -12,10 +13,12 @@
 //      Modern Warfare 2's row is unchanged;
 //  (b) the player's own choice for the game still wins (presets below own), memory_boost may be
 //      set per game, and it is a start option, so a game launched from the launcher with the
-//      general setting off starts again with it (StartOptionsDiffer);
+//      general setting off starts again with it (StartOptionsDiffer, called by the game's start
+//      after its own settings are worked out);
 //  (c) memory_boost switches the memory paths (gpu_diag::enabled), and those paths are in the
-//      tree: the 16 KiB window under gpu_diag::enabled, the unwatched units under it, fix 87's
-//      once-per-part check and fix 111's lock-free answer.
+//      tree: the window under gpu_diag::enabled, 16 KiB by default ("Memory update window"
+//      defaults to its first choice), the unwatched units under it with "Optimize dynamic
+//      buffers" on by default, and fix 87's once-per-part check.
 #undef NDEBUG
 #include <cstdio>
 #include <fstream>
@@ -103,6 +106,17 @@ void CheckPlayer(const std::string& launcher) {
          "(b) memory_boost: a start option, off by default, may be set per game");
   Expect(Has(launcher, "if (option.when == OptionWhen::start && a.*option.field != b.*option.field) return true;"),
          "(b) a start option that differs for the game starts the emulator again");
+  const std::string game_main = Read("src/canary_game_main.cpp");
+  const size_t own = game_main.find(
+      "        overrides = xbox360ps5::LoadGameOverrides(settings_title);\n"
+      "        settings = xbox360ps5::ForGame(global, settings_title, overrides);");
+  const size_t differ = game_main.find(
+      "        if (may_restart && xbox360ps5::StartOptionsDiffer(settings, started)) {", own);
+  const size_t restart = game_main.find("          restart_into_game();", differ);
+  Expect(own != std::string::npos && differ != std::string::npos && restart != std::string::npos &&
+             restart - differ < 300,
+         "(b) the game's start works out its settings with the preset, then restarts into it when a "
+         "start option differs");
 }
 
 // (c)
@@ -113,11 +127,23 @@ void CheckPaths() {
   const std::string launcher = Read("src/launcher.cpp");
   Expect(Has(launcher, "static constexpr uint32_t kWindows[] = {0x4000, 0x10000, 0};") &&
              Has(launcher, "gpu_diag::invalidation_window = kWindows[memory_window % 3];"),
-         "(c) the memory update window: 16 KiB by default");
+         "(c) the memory update window: its first choice is 16 KiB");
+  std::smatch m;
+  const std::regex window(R"re(\{"memory_window", &S::memory_window, (\d+), W::(\w+), (\d+), (true|false),)re");
+  Expect(std::regex_search(launcher, m, window) && m[3] == "0",
+         "(c) the memory update window defaults to its first choice, 16 KiB");
+  const std::regex dynamic(R"re(\{"dynamic_buffers", &S::dynamic_buffers, (\d+), W::(\w+), (\d+), (true|false),)re");
+  Expect(std::regex_search(launcher, m, dynamic) && m[3] == "1" &&
+             Has(launcher, "gpu_diag::unwatched_pages = dynamic_buffers != 0;"),
+         "(c) Optimize dynamic buffers is on by default and switches the unwatched units");
   const std::string sm = Read(".deps/xenia-canary/src/xenia/gpu/shared_memory.cc");
   const size_t gate = sm.find("    if (xbox360ps5::gpu_diag::enabled.load(std::memory_order_relaxed)) {\n"
                               "      // Limit speculative invalidation to a window around the actual write");
   Expect(gate != std::string::npos, "(c) the window around a write applies with memory_boost");
+  Expect(Has(sm, "bool SharedMemory::UnwatchedPagesEnabled() const {\n"
+                 "  return xbox360ps5::gpu_diag::enabled.load(std::memory_order_relaxed) &&\n"
+                 "         xbox360ps5::gpu_diag::unwatched_pages.load(std::memory_order_relaxed);"),
+         "(c) the unwatched units apply with memory_boost and dynamic buffers");
   Expect(Has(sm, "unit_chunk_[unit] == chunk"), "(c) fix 87's once-per-part check is in the tree");
   const std::string frame_cost = Read("include/xbox360ps5/frame_cost.hpp");
   Expect(Has(frame_cost, "inline uint32_t command_chunk_epoch = 1;"), "(c) fix 87's part stamp is in the tree");

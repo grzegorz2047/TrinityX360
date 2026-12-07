@@ -1,16 +1,17 @@
 diff --git a/src/launcher.cpp b/src/launcher.cpp
 --- a/src/launcher.cpp
 +++ b/src/launcher.cpp
-@@ -906,6 +906,16 @@ GameOverrides GamePreset(const std::string& title_id) {
+@@ -906,6 +906,17 @@ GameOverrides GamePreset(const std::string& title_id) {
        // 24 to 30 with it. The player's own choice for the game still wins.
        {"41560817", {{"memory_boost", 1}}},
        {"5454082B", {{"memory_boost", 1}}},
 +      // Fix 301: and Modern Warfare 3 (415608CB), the same engine as Modern Warfare 2. Without
 +      // it its GPU thread re-protects the vertex and index data the game rewrites every frame:
-+      // on 1.0.10-work-line-gpu-time at 2x (2026-12-07, research mw3) "marking valid" took
-+      // 302 ms/s (7,689 protections a second on view A0000000), the global lock 174 ms/s of
-+      // waiting, and a write invalidated the whole 256 KiB block around it, so blocks with no
-+      // writes of their own were re-protected about 145 times a second. With it, such data is
++      // on 1.0.10-work-line-gpu-time at 2x with no switch files (2026-12-07, research mw3,
++      // mw3.log) "marking valid" took 210-260 ms/s in gameplay (5,400-6,700 protections a second
++      // on view A0000000), the GPU thread waited 111-127 ms/s for the global lock, and a write
++      // invalidated the whole 256 KiB block around it, so blocks with no writes of their own
++      // were re-protected up to 122 times a second. With it, such data is
 +      // compared by content once per part of the ring (fixes 36, 87, 102, 111) and a write
 +      // invalidates 16 KiB around it ("Memory update window"). Its presets.txt values
 +      // (memexport, readback Fast, no promotion) still apply on top.
