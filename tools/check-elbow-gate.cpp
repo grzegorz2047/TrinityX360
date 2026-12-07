@@ -1,4 +1,5 @@
-// Fix 306 (#95): the near-shoulder rule of body_scale.hpp only with the elbow raised.
+// Fix 306 (#95): the near-shoulder rule of body_scale.hpp only with the elbow raised; fix 306b:
+// unless the title reads its hand reach from our pose (hand_reach_from_pose, the seam).
 //
 //   check-elbow-gate               run from an assembled tree's root:
 //    1. a hand cursor held in front of its shoulder (elbow 0.20 m below it, forearm at the camera,
@@ -11,10 +12,16 @@
 //       middle): the hand in front of its shoulder and not hidden in the body of the depth
 //       picture (before fix 306: 0.25-0.44 m back onto the chest); 24 of Dragon Ball Z's hands
 //       on the shoulders (1.0.5_candidate_1..3): still turned back to the shoulder;
-//    3. the tree: body_scale.hpp gates the rule by the elbow's height.
-//   check-elbow-gate <file.xmr> ...  real recordings (motion-*.xmr), with the 303 easing too:
-//       per file the raised hand's game frames hidden in the body of the depth picture, in front
-//       of it, shallow, off the body (a report; fails only on a file that does not read).
+//    3. fix 306b, a title with the hand reach seam (Dragon Ball Z): the rule as on the line; the
+//       hand cursor pose and 8 frames of Dragon Ball Z's push from the shoulder, wound up with
+//       the elbows down (1.0.5_candidate_8), turn back to the shoulder (without the seam those
+//       wound-up hands stay 0.3-0.46 m in front, past the title's 0.4 m reach);
+//    4. the tree: body_scale.hpp gates the rule by the elbow's height unless the seam is bound;
+//       xboxkrnl_pscam.cc clears the flag when it binds and sets it with the seam, the log lines.
+//   check-elbow-gate [--seam] <file.xmr> ...  real recordings (motion-*.xmr), with the 303
+//       easing too: per file the raised hand's game frames hidden in the body of the depth
+//       picture, in front of it, shallow, off the body; --seam as in a title with the seam (a
+//       report; fails only on a file that does not read).
 #undef NDEBUG
 #include <algorithm>
 #include <chrono>
@@ -212,6 +219,19 @@ const SampleFrame kShouldersDbz[] = {
     {1, {{-0.069f, 0.002f, 0.067f, 1.00f}, {-0.066f, 0.246f, 0.118f, 1.00f}, {-0.064f, 0.490f, 0.169f, 1.00f}, {-0.064f, 0.660f, 0.197f, 1.00f}, {0.103f, 0.484f, 0.147f, 1.00f}, {0.257f, 0.430f, 0.289f, 1.00f}, {0.165f, 0.500f, 0.474f, 0.99f}, {0.112f, 0.515f, 0.505f, 0.94f}, {-0.230f, 0.496f, 0.191f, 1.00f}, {-0.378f, 0.476f, 0.376f, 1.00f}, {-0.268f, 0.524f, 0.569f, 0.98f}, {-0.206f, 0.531f, 0.597f, 0.92f}}},
 };
 
+// Dragon Ball Z, the push from the shoulder wound up, hands by the shoulders with the elbows
+// down (1.0.5_candidate_8): 8 frames of one recording.
+const SampleFrame kWindUpDbz[] = {
+    {1, {{0.004f, -0.039f, -0.159f, 1.00f}, {0.007f, 0.196f, -0.167f, 1.00f}, {0.010f, 0.432f, -0.181f, 1.00f}, {0.039f, 0.598f, -0.140f, 1.00f}, {0.158f, 0.421f, -0.222f, 1.00f}, {0.154f, 0.226f, -0.124f, 0.95f}, {0.140f, 0.391f, 0.005f, 0.97f}, {0.130f, 0.433f, 0.030f, 0.94f}, {-0.138f, 0.444f, -0.143f, 1.00f}, {-0.128f, 0.254f, 0.014f, 0.95f}, {-0.063f, 0.382f, 0.169f, 0.97f}, {-0.046f, 0.423f, 0.198f, 0.94f}}},
+    {1, {{0.035f, -0.027f, -0.162f, 1.00f}, {0.050f, 0.212f, -0.170f, 1.00f}, {0.064f, 0.452f, -0.177f, 1.00f}, {0.077f, 0.627f, -0.142f, 1.00f}, {0.209f, 0.437f, -0.205f, 1.00f}, {0.225f, 0.250f, -0.088f, 0.98f}, {0.221f, 0.406f, 0.028f, 0.99f}, {0.211f, 0.446f, 0.050f, 0.98f}, {-0.081f, 0.467f, -0.150f, 1.00f}, {-0.106f, 0.308f, 0.044f, 0.97f}, {-0.054f, 0.425f, 0.199f, 0.98f}, {-0.034f, 0.462f, 0.227f, 0.97f}}},
+    {1, {{0.008f, -0.004f, -0.182f, 0.99f}, {-0.073f, 0.214f, -0.173f, 0.99f}, {-0.152f, 0.432f, -0.165f, 1.00f}, {-0.263f, 0.526f, -0.112f, 1.00f}, {-0.030f, 0.512f, -0.129f, 1.00f}, {0.062f, 0.335f, -0.011f, 0.99f}, {-0.087f, 0.347f, 0.089f, 0.99f}, {-0.134f, 0.349f, 0.109f, 0.96f}, {-0.270f, 0.352f, -0.201f, 1.00f}, {-0.176f, 0.173f, -0.047f, 0.82f}, {-0.255f, 0.282f, 0.115f, 0.93f}, {-0.268f, 0.317f, 0.146f, 0.89f}}},
+    {0, {{-0.072f, -0.011f, -0.166f, 0.99f}, {0.011f, 0.204f, -0.197f, 0.99f}, {0.095f, 0.420f, -0.229f, 1.00f}, {0.214f, 0.511f, -0.192f, 1.00f}, {0.203f, 0.335f, -0.281f, 1.00f}, {0.134f, 0.161f, -0.162f, 0.92f}, {0.221f, 0.282f, -0.035f, 0.96f}, {0.238f, 0.319f, -0.009f, 0.92f}, {-0.013f, 0.503f, -0.177f, 1.00f}, {-0.089f, 0.356f, 0.010f, 0.96f}, {0.096f, 0.384f, 0.110f, 0.98f}, {0.155f, 0.392f, 0.122f, 0.96f}}},
+    {1, {{-0.005f, -0.029f, -0.186f, 1.00f}, {-0.006f, 0.208f, -0.198f, 1.00f}, {-0.007f, 0.446f, -0.211f, 1.00f}, {-0.013f, 0.620f, -0.180f, 1.00f}, {0.139f, 0.439f, -0.238f, 1.00f}, {0.145f, 0.255f, -0.108f, 0.97f}, {0.109f, 0.411f, 0.022f, 0.99f}, {0.096f, 0.449f, 0.049f, 0.97f}, {-0.153f, 0.453f, -0.182f, 1.00f}, {-0.145f, 0.277f, 0.002f, 0.95f}, {-0.093f, 0.400f, 0.154f, 0.97f}, {-0.076f, 0.436f, 0.184f, 0.94f}}},
+    {1, {{-0.005f, -0.023f, -0.223f, 1.00f}, {-0.002f, 0.213f, -0.238f, 1.00f}, {0.001f, 0.449f, -0.252f, 1.00f}, {-0.016f, 0.623f, -0.218f, 1.00f}, {0.149f, 0.442f, -0.263f, 1.00f}, {0.151f, 0.252f, -0.142f, 0.98f}, {0.129f, 0.420f, -0.012f, 0.99f}, {0.120f, 0.464f, 0.014f, 0.98f}, {-0.146f, 0.455f, -0.240f, 1.00f}, {-0.162f, 0.278f, -0.069f, 0.93f}, {-0.151f, 0.400f, 0.094f, 0.97f}, {-0.143f, 0.435f, 0.128f, 0.94f}}},
+    {1, {{-0.003f, -0.044f, -0.291f, 1.00f}, {0.003f, 0.189f, -0.308f, 1.00f}, {0.009f, 0.422f, -0.325f, 1.00f}, {-0.002f, 0.593f, -0.298f, 1.00f}, {0.155f, 0.413f, -0.337f, 1.00f}, {0.157f, 0.241f, -0.196f, 0.98f}, {0.128f, 0.414f, -0.052f, 0.99f}, {0.115f, 0.456f, -0.025f, 0.97f}, {-0.137f, 0.431f, -0.314f, 1.00f}, {-0.152f, 0.276f, -0.134f, 0.93f}, {-0.125f, 0.412f, 0.014f, 0.95f}, {-0.107f, 0.450f, 0.044f, 0.91f}}},
+    {1, {{-0.002f, -0.119f, -0.502f, 1.00f}, {0.003f, 0.107f, -0.535f, 1.00f}, {0.008f, 0.333f, -0.569f, 1.00f}, {0.000f, 0.501f, -0.549f, 1.00f}, {0.155f, 0.325f, -0.576f, 1.00f}, {0.160f, 0.181f, -0.403f, 0.98f}, {0.114f, 0.339f, -0.248f, 0.99f}, {0.093f, 0.375f, -0.223f, 0.97f}, {-0.138f, 0.341f, -0.562f, 1.00f}, {-0.166f, 0.212f, -0.375f, 0.92f}, {-0.128f, 0.346f, -0.242f, 0.95f}, {-0.105f, 0.384f, -0.213f, 0.90f}}},
+};
+
 m::Frame FromSample(const SampleFrame& s) {
   m::Frame f = Standing();
   // the legs hang below the phone's hips
@@ -249,7 +269,41 @@ void CheckSamples() {
   CHECK(turned >= dbz - 1);
 }
 
-// 3. The tree.
+// 3. Fix 306b: a title that reads its hand reach from our pose keeps the rule as it was.
+void CheckSeam() {
+  m::hand_reach_from_pose = true;
+  const m::Frame cursor = Held(Cursor());
+  std::printf("  with the seam: hand cursor %+.2f m, hands on the shoulders %+.2f m\n", Forward(cursor, kRightHand),
+              Forward(Held(OnShoulder()), kRightHand));
+  CHECK(Forward(cursor, kRightHand) < 0.0f);
+  CHECK(Forward(Held(OnShoulder()), kRightHand) < 0.0f);
+  CHECK(Forward(Held(OnShoulder(0.09f)), kRightHand) < 0.0f);
+  int seam_turned = 0;
+  for (const auto& s : kWindUpDbz) {
+    const size_t hand = s.right ? kRightHand : kLeftHand;
+    const m::Frame out = Held(FromSample(s));
+    seam_turned += m::Distance(out.joints[hand], out.joints[hand - 3]) < 0.15f;
+  }
+  m::hand_reach_from_pose = false;
+  int open = 0;
+  float least = 10;
+  for (const auto& s : kWindUpDbz) {
+    const size_t hand = s.right ? kRightHand : kLeftHand;
+    const m::Frame out = Held(FromSample(s));
+    least = std::min(least, m::Distance(out.joints[hand], out.joints[hand - 3]));
+    open += Forward(out, hand) > 0.25f;
+  }
+  const int wind = int(std::size(kWindUpDbz));
+  std::printf("  Dragon Ball Z push wound up (%d frames): at the shoulder with the seam %d; without it in front %d "
+              "(nearest %.2f m)\n", wind, seam_turned, open, least);
+  CHECK(wind == 8);
+  CHECK(seam_turned == wind);
+  CHECK(open == wind);  // why the seam keeps the rule
+  // a title without the seam after one with it: the gate again
+  CHECK(Forward(Held(Cursor()), kRightHand) > 0.35f);
+}
+
+// 4. The tree.
 std::string ReadText(const char* path) {
   std::ifstream in(path, std::ios::binary);
   std::stringstream s;
@@ -264,13 +318,31 @@ void CheckTree() {
     return;
   }
   CHECK(body.find("ElbowDegrees(shoulder, elbow, wrist) < kBentElbowDegrees &&\n"
-                  "        shoulder.y - elbow.y <= kRaisedElbowDrop * size) {") != std::string::npos);
+                  "        (hand_reach_from_pose.load(std::memory_order_relaxed) ||\n"
+                  "         shoulder.y - elbow.y <= kRaisedElbowDrop * size)) {") != std::string::npos);
+  const std::string cam = ReadText(".deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc");
+  const size_t bind = cam.find("void BindEstimatedHands(");
+  const size_t clear = cam.find("xbox360ps5::motion::hand_reach_from_pose = false;", bind);
+  const size_t none = cam.find("no hand reach seam in this executable", bind);
+  const size_t set = cam.find("xbox360ps5::motion::hand_reach_from_pose = true;", bind);
+  const size_t bound = cam.find("estimated hand reach fallback bound at", bind);
+  CHECK(bind != std::string::npos && clear != std::string::npos && none != std::string::npos &&
+        set != std::string::npos && bound != std::string::npos);
+  CHECK(clear < none && none < set && set < bound);
+  // set only once the seam is in place, after the last early return
+  CHECK(cam.find("return;", set) > bound);
+  CHECK(cam.find("phone gave it (fix 306b)") != std::string::npos);
+  CHECK(cam.find("taken to the shoulder as before (fix 306b)") != std::string::npos);
 }
 
 // Real recordings: as the console gives them, the 303 easing included.
 int ReportFiles(int argc, char** argv) {
   int bad = 0;
   for (int n = 1; n < argc; ++n) {
+    if (std::string(argv[n]) == "--seam") {
+      m::hand_reach_from_pose = true;
+      continue;
+    }
     std::ifstream in(argv[n], std::ios::binary);
     std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     const auto records = m::LoadRecording(bytes.data(), bytes.size());
@@ -317,6 +389,7 @@ int main(int argc, char** argv) {
   if (argc > 1) return ReportFiles(argc, argv);
   CheckPoses();
   CheckSamples();
+  CheckSeam();
   CheckTree();
   if (failures) {
     std::printf("%d failure(s)\n", failures);

@@ -1,7 +1,48 @@
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc
+--- a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc
+@@ -1029,6 +1029,8 @@ void BindEstimatedHands(KernelState* kernel, cpu::XexModule* xex) {
+   Memory* memory = kernel->memory();
+   auto* processor = kernel->processor();
+   if (processor->GetModule(name)) return;
++  // Fix 306b: set again below once the seam is bound (body_scale.hpp's near-shoulder rule).
++  xbox360ps5::motion::hand_reach_from_pose = false;
+   // Fix 57: Dragon Ball Z's seam ("lis r11,X" before the game reads its hand reach at
+   // 0x2710(r30)) is looked for in the executable: 821B4E24 in the image 1.0.2 was
+   // traced in, 821B4DAC on the Europe disc. Other Kinect games have none.
+@@ -1044,6 +1046,8 @@ void BindEstimatedHands(KernelState* kernel, cpu::XexModule* xex) {
+   if (!site) {
+     XELOGW("Virtual Kinect: no hand reach seam in this executable ({} candidates); the "
+            "title's own hand reach is kept", seam.matches);
++    XELOGW("Virtual Kinect: a hand held by its shoulder with the elbow down keeps the depth the "
++           "phone gave it (fix 306b)");
+     return;
+   }
+   if (!IsGuestRangeMapped(memory, site, 4, false) ||
+@@ -1104,8 +1108,11 @@ void BindEstimatedHands(KernelState* kernel, cpu::XexModule* xex) {
+   }
+   // The raw module lives with the processor, including after camera stop.
+   // Its disabled handler clears reach and still emulates the original lis.
++  xbox360ps5::motion::hand_reach_from_pose = true;  // fix 306b
+   XELOGW("Virtual Kinect: estimated hand reach fallback bound at {:08X} via {:08X}; native menu debounce retained",
+          site, shim);
++  XELOGW("Virtual Kinect: the title reads its hand reach from the estimated pose; a hand by its "
++         "shoulder with the elbow bent is taken to the shoulder as before (fix 306b)");
+   (void)xex;
+ }
+ 
 diff --git a/include/xbox360ps5/body_scale.hpp b/include/xbox360ps5/body_scale.hpp
 --- a/include/xbox360ps5/body_scale.hpp
 +++ b/include/xbox360ps5/body_scale.hpp
-@@ -35,6 +35,15 @@ constexpr float kMinimumBoneShare = 0.9f;
+@@ -19,6 +19,7 @@
+ // calibration). Joints the phone did not see keep their confidence; nothing is invented.
+ #pragma once
+ #include <algorithm>
++#include <atomic>
+ #include <cmath>
+ #include <cstdint>
+ #include <mutex>
+@@ -35,6 +36,23 @@ constexpr float kMinimumBoneShare = 0.9f;
  constexpr float kLargestBodyScale = 2.0f, kSmallestBodyScale = 0.8f;
  // 1.0.5_candidate_2: a bent arm whose hand is by its shoulder in the picture (an adult's metres).
  constexpr float kNearShoulderFlat = 0.12f, kBentElbowDegrees = 125.0f;
@@ -14,15 +55,24 @@ diff --git a/include/xbox360ps5/body_scale.hpp b/include/xbox360ps5/body_scale.h
 +// shoulders" recordings of 1.0.5_candidate_1..3 the elbows were at shoulder height (median
 +// 0.04 m below to 0.03 m above), and 96-99 % of those frames keep the rule.
 +constexpr float kRaisedElbowDrop = 0.08f;
++// Fix 306b: ... except in a title that reads its hand reach from our pose (the hand reach seam
++// bound by BindEstimatedHands in xboxkrnl_pscam.cc, Dragon Ball Z): there the rule stays as it
++// was. Its push from the shoulder starts with the hand at the shoulder and the elbow down, which
++// the phone gives as it gives a menu cursor: in a Dragon Ball Z recording of 1.0.5_candidate_8
++// the gate put the wound-up hands 0.30-0.46 m in front of the shoulders, past the title's 0.4 m
++// reach, instead of 0.04-0.08 m from them. Titles that find the hand themselves (no seam: Kinect
++// Sports) get the gate. Set when the seam is bound, cleared when a title binds without it.
++inline std::atomic<bool> hand_reach_from_pose{false};
  // 1.0.5_candidate_3: the body's depth is re-centred on the bridge's body distance (Z = 0 at
  // 2.5 m) over about five seconds. The phone page calibrates the distance from the body's size
  // in its first second, as if the player stood at its "distance" setting; started near the phone,
-@@ -197,12 +206,15 @@ inline Frame NormalizeBody(const BodyScaleState& state, const Frame& pose, float
+@@ -197,12 +215,17 @@ inline Frame NormalizeBody(const BodyScaleState& state, const Frame& pose, float
      // comes back to the shoulder). With the hand by its shoulder in the picture and the elbow
      // bent, the forearm (and the hand) take the depth sign that puts the hand nearer the
      // shoulder. A straight arm at the camera (a punch) is not bent and keeps its depth.
 +    // Fix 306: only with the elbow raised (kRaisedElbowDrop); a hand cursor held in front of the
-+    // shoulder, elbow down, keeps the depth the phone gave it.
++    // shoulder, elbow down, keeps the depth the phone gave it. Fix 306b: always in a title that
++    // reads its hand reach from our pose (hand_reach_from_pose).
      const Joint& shoulder = out.joints[arm[0]];
      Joint& elbow = out.joints[arm[1]];
      Joint& wrist = out.joints[arm[2]];
@@ -30,7 +80,8 @@ diff --git a/include/xbox360ps5/body_scale.hpp b/include/xbox360ps5/body_scale.h
      const float flat_to_shoulder = std::hypot(hand.x - shoulder.x, hand.y - shoulder.y);
 -    if (flat_to_shoulder < kNearShoulderFlat * size && ElbowDegrees(shoulder, elbow, wrist) < kBentElbowDegrees) {
 +    if (flat_to_shoulder < kNearShoulderFlat * size && ElbowDegrees(shoulder, elbow, wrist) < kBentElbowDegrees &&
-+        shoulder.y - elbow.y <= kRaisedElbowDrop * size) {
++        (hand_reach_from_pose.load(std::memory_order_relaxed) ||
++         shoulder.y - elbow.y <= kRaisedElbowDrop * size)) {
        Joint wrist_flipped = wrist, hand_flipped = hand;
        wrist_flipped.z = elbow.z - (wrist.z - elbow.z);
        hand_flipped.z = wrist_flipped.z - (hand.z - wrist.z);
