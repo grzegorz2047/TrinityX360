@@ -1,0 +1,25 @@
+diff --git a/include/xbox360ps5/resolution_scale.hpp b/include/xbox360ps5/resolution_scale.hpp
+--- a/include/xbox360ps5/resolution_scale.hpp
++++ b/include/xbox360ps5/resolution_scale.hpp
+@@ -456,6 +456,7 @@ inline std::vector<NativeClass> ParseNativeClasses(const std::string& text) {
+   }
+   return classes;
+ }
++#define XBOX360PS5_HALO4_FRAME_CLASS 1  // fix 302 (the host checks look for it)
+ inline std::vector<NativeClass> CompiledNativeClasses(const std::string& title_id) {
+   std::string id;
+   for (char ch : title_id) id += char(std::toupper(static_cast<unsigned char>(ch)));
+@@ -475,6 +476,13 @@ inline std::vector<NativeClass> CompiledNativeClasses(const std::string& title_i
+   // 1.0.6-work-fix156q2 and the same render targets, down to the small passes at EDRAM bases 2 to 16
+   // and 360 to 408, so they come from the Kinect library every Kinect title links, not one engine.
+   if (id == "4D4A07F0") return ParseNativeClasses("80x1 160x1 320x1");
++  // Fix 302: Halo 4: its 1280-pixel 1xMSAA frame. At 2x the floor of the ship's corridors was black
++  // (1.0.10-work-fix298b-299b, 2026-12-07): the resolves of that frame's lower rows (EDRAM bases
++  // 1056 to 1376 inside the frame at 720) came out empty from about row 550 down, all 0 from row 672
++  // (fix 91's counts: 02AD2000 30372 non-zero bytes at 1x, 0 at 2x). With this class at 1x the floor
++  // is drawn and the counts match 1x (02AFA000 31881), at 23.7-23.9 frames a second (20.9 all at 2x);
++  // its 4xMSAA passes and the rest stay at 2x. A resolution-scale file for the game still wins.
++  if (id == "4D530919") return ParseNativeClasses("1280x1");
+   // Fix 162f: any other Kinect title gets the Kinect library's camera classes.
+   if (KinectTitle(id)) return ParseNativeClasses(kKinectCameraClasses);
+   return {};
