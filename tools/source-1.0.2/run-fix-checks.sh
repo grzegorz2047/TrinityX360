@@ -325,6 +325,7 @@ checks=(
   check-resolve-slots-32.cpp       # fix 299
   check-mw3-async-preset.cpp       # fix 300 (MW3 async preset)
   check-mw3-memory-preset.cpp      # fix 301 (MW3 memory preset)
+  check-scale-preset.cpp           # fix 304 (a preset's 1x, Halo 4)
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -343,6 +344,7 @@ declare -A arguments=(
   [check-ui-lang-overlay.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-game-info.cpp]="$repo/tools/source-1.0.2/fixtures/gameinfo-excerpt.txt"
   [check-resolution-scale.cpp]="$repo/assets/presets.txt"
+  [check-scale-preset.cpp]="$repo/assets/presets.txt"
   [check-guest-crash.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-phone-qr-panel.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-measure-10s.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -636,6 +638,7 @@ declare -A fix_of=(
   [check-resolve-slots-32.cpp]=299
   [check-mw3-async-preset.cpp]=300
   [check-mw3-memory-preset.cpp]=301
+  [check-scale-preset.cpp]=304
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
 # line in build/fix-checks/<check>.includes for compile-one.sh.
