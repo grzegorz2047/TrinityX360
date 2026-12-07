@@ -140,6 +140,8 @@ on:
       - 'tools/check-arming-one-lock.cpp'
       - 'tools/check-default-app-relaunch.cpp'
       - 'tools/check-console-image-tools.py'
+      - 'tools/check-ci-cache-tools.py'
+      - 'tools/ci/**'
       - 'tools/stage-reloaded-candidate.py'
       - 'tools/upload-console-image.sh'
       - 'tools/check-draw-lock-deferred.cpp'
@@ -365,11 +367,18 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 16  # the nearest ancestors key the compiler cache (tools/ci/ccache_keys.py)
 
       # The console test image tools (staging from a build artifact, the FTP upload to the
       # pendrive) against a fake package, artifact and FTP; no tree needed.
       - name: Console image tool checks
         run: python3 -I tools/check-console-image-tools.py
+
+      # The compiler cache keys, the save decision and the cache pruner (tools/ci), and the
+      # workflows that use them (with the copies of main's build-branch.yml and cache-prune.yml).
+      - name: CI cache tool checks
+        run: python3 -I tools/check-ci-cache-tools.py
 
       - name: Ensure ccache and lld-18
         run: |
@@ -395,28 +404,67 @@ jobs:
           key: src102-drops-${{ hashFiles('tools/source-1.0.2/assemble.py') }}
           restore-keys: src102-drops-
 
+      - name: Host check compiler cache keys
+        id: cc_keys
+        run: |
+          if [[ -f tools/ci/ccache_keys.py ]]; then
+            python3 -I tools/ci/ccache_keys.py keys --prefix fix-checks-ccache- --run-id ${{ github.run_id }}-${{ github.run_attempt }}
+          else  # a tree from before tools/ci (an older line or tag): this commit's runs, then the newest
+            sha=$(git rev-parse HEAD)
+            { echo "sha=$sha"; echo "key=fix-checks-ccache-$sha-${{ github.run_id }}-${{ github.run_attempt }}"; echo "restore-keys=fix-checks-ccache-$sha-"; echo "fallback=fix-checks-ccache-"; } >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Restore host check compiler cache
+        id: cc_restore
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/ccache
-          key: fix-checks-ccache-${{ github.run_id }}
-          restore-keys: fix-checks-ccache-
+          key: ${{ steps.cc_keys.outputs.key }}
+          restore-keys: ${{ steps.cc_keys.outputs.restore-keys }}
+
+      # Only when neither this commit's nor an ancestor's cache is in this branch's or main's scope.
+      - name: Restore the newest host check compiler cache
+        id: cc_restore_any
+        if: steps.cc_restore.outputs.cache-matched-key == ''
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ccache
+          key: ${{ steps.cc_keys.outputs.key }}
+          restore-keys: ${{ steps.cc_keys.outputs.fallback }}
 
       - name: Assemble the 1.0.2 source tree
         run: python3 -I tools/source-1.0.2/assemble.py --out build/src102 --cache .deps/src102-cache
 
       - name: Host checks of the fixes
+        id: host_checks
         run: |
           export CCACHE_DIR=$HOME/.cache/ccache CCACHE_MAXSIZE=2G CCACHE_BASEDIR=$GITHUB_WORKSPACE
           export CCACHE_COMPILERCHECK=content CCACHE_SLOPPINESS=time_macros
           clang++-18 --version | head -1
           export TXSM_SAMBA_REQUIRED=1  # fixes 250-251: the helper's Samba check must run here
+          ccache -z || true
           bash tools/source-1.0.2/run-fix-checks.sh build/src102
           ccache -s || true
 
-      - name: Save host check compiler cache
+      - name: Host check compiler cache statistics
+        id: cc_stats
         if: always()
+        run: |
+          export CCACHE_DIR=$HOME/.cache/ccache
+          ccache --print-stats > "$RUNNER_TEMP/ccache-stats.txt" 2>/dev/null || ccache -s > "$RUNNER_TEMP/ccache-stats.txt" || true
+          if [[ -f tools/ci/ccache_keys.py ]]; then
+            python3 -I tools/ci/ccache_keys.py save --prefix fix-checks-ccache- \
+              --sha '${{ steps.cc_keys.outputs.sha }}' \
+              --matched-key '${{ steps.cc_restore.outputs.cache-matched-key || steps.cc_restore_any.outputs.cache-matched-key }}' \
+              --stats "$RUNNER_TEMP/ccache-stats.txt"
+          else
+            echo "save=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Not when the compile never ran (the counters would be the restored cache's).
+      - name: Save host check compiler cache
+        if: always() && steps.cc_stats.outputs.save != 'false' && contains(fromJSON('["success", "failure", "cancelled"]'), steps.host_checks.outcome)
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/ccache
-          key: fix-checks-ccache-${{ github.run_id }}
+          key: ${{ steps.cc_keys.outputs.key || format('fix-checks-ccache-{0}-{1}', github.run_id, github.run_attempt) }}

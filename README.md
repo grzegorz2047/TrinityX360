@@ -373,9 +373,12 @@ bash tools/source-1.0.2/build.sh build/src102 build/src102-out   # -> build/src1
 **In GitHub Actions:**
 - `source-fix-checks.yml` runs the host checks on pushes to `source-1.0.2-patches` and the
   `fix/*` branches that change the fixes or their checks.
-- `build-source-1.0.2.yml` (by hand: `gh workflow run build-source-1.0.2.yml --repo
-  grzegorz2047/TrinityX360 --ref source-1.0.2-patches`) runs the host checks, then builds a
-  test `eboot.bin`. Its artifact `eboot-1.0.2-from-source-NOT-FOR-RELEASE` is for console tests
+- `build-source-1.0.2.yml` runs the host checks, then builds a test `eboot.bin`. Start it
+  through main, so its compiler cache lands where the next branch can restore it:
+  `gh workflow run build-branch.yml --repo grzegorz2047/TrinityX360 --ref main -f ref=<branch>`
+  (`build-branch.yml` on main calls the current line's `build-source-1.0.2.yml`; only a branch
+  that changes that workflow itself is built with `gh workflow run build-source-1.0.2.yml --ref
+  <branch>`). Its artifact `eboot-1.0.2-from-source-NOT-FOR-RELEASE` is for console tests
   only; test builds are labelled **TrinityX360 vX.Y.Z_candidate_N** on the home screen
   (`tools/source-1.0.2/BUILD_VERSION`).
 - `release-source.yml` runs on a push to `release/source-X.Y.Z`: a release build (version label

@@ -129,10 +129,14 @@ bash tools/source-1.0.2/run-fix-checks.sh "$TREE"        # CXX_HOST / PYTHON_HOS
 
 ```bash
 git push -u origin fix/<slug>                                   # runs source-fix-checks.yml (host checks)
+# The eboot build runs on main (build-branch.yml), so its caches land in main's scope and the next
+# branch cut from this one restores them (tools/ci/ccache_keys.py keys them by commit).
+gh workflow run build-branch.yml --repo $REPO --ref main -f ref=fix/<slug>
+gh workflow run build-branch.yml --repo $REPO --ref main -f ref=fix/<slug> -f skip_fixes=35,59   # bisect build
+gh run list --repo $REPO --workflow build-branch.yml --limit 5 \
+   --json databaseId,displayTitle,status,conclusion,createdAt   # displayTitle: "Build fix/<slug>"
+# Only a branch that changes build-source-1.0.2.yml itself builds on its own ref (cold cache):
 gh workflow run build-source-1.0.2.yml --repo $REPO --ref fix/<slug>
-gh workflow run build-source-1.0.2.yml --repo $REPO --ref fix/<slug> -f skip_fixes=35,59   # bisect build
-gh run list --repo $REPO --workflow build-source-1.0.2.yml --branch fix/<slug> --limit 3 \
-   --json databaseId,status,conclusion,headSha,createdAt
 gh run watch <run-id> --repo $REPO --interval 120 > /dev/null; gh run view <run-id> --repo $REPO --json conclusion --jq .conclusion
 gh run view <run-id> --repo $REPO --log-failed | tail -80
 gh run download <run-id> --repo $REPO -n eboot-1.0.2-from-source-NOT-FOR-RELEASE -D <work-dir>/art-<label>
