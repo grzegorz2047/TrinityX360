@@ -489,6 +489,7 @@ also listed here.
 | 304 (`304-scale-from-preset`) | Halo 4 now runs at 1x unless the player picks a resolution scale for it: at 2x its corridor floor went black and its opening cutscene lost textures. Any game's recommended settings can now ask for 1x this way, and the log says whether the scale came from the game's own setting, its recommended setting or the general one. | host-checked (`tools/check-scale-preset.cpp`) |
 | 305 (`305-arm-guard`) | issue #95: with the phone camera as Kinect, arms reached at the camera no longer flip behind the body, and a hand the phone cannot see well (often one in front of the body) no longer jumps around: it moves calmly until the phone sees it again. `arm-guard.txt` with the word `off` in the data folder turns it off. |
 | 307 (`307-pose-model-close`) | issue #114: the phone camera page keeps only the pose model it uses; changing the quality closes the old one first. Phones (Safari) no longer reload the page after a few quality changes. |
+| 308 (`308-phone-tilt`) | issue #114: "Phone tilt correction" on the phone camera page, off by default: with a phone on the floor or tilted up or down, the phone's motion sensor straightens the body the console gets (taken at calibration and at each re-centre), so it no longer leans or rises as the player steps closer. |
 
 ## Comparison with the official executable
 
