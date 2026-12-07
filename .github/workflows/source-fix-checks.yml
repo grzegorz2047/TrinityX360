@@ -232,6 +232,7 @@ on:
       - 'tools/check-resolve-trace.cpp'
       - 'tools/check-phone-link.cpp'
       - 'tools/check-phone-pose-steady.mjs'
+      - 'tools/check-pose-model-close.mjs'
       - 'tools/check-kinect-camera-picture.mjs'
       - 'tools/check-xbox-fitness.cpp'
       - 'tools/check-half-pixel-host.cpp'

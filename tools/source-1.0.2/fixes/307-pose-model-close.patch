@@ -1,0 +1,75 @@
+diff --git a/port/phone_camera_page.hpp b/port/phone_camera_page.hpp
+--- a/port/phone_camera_page.hpp
++++ b/port/phone_camera_page.hpp
+@@ -18,6 +18,9 @@
+ // slot, a stalled one given up after 600 ms) and one failed request no longer sends the page to
+ // 'lost' (pairing.mjs: PoseSender, LinkHealth, keepsSession); the page's counts go to the console
+ // in its 2 s report ("link") for the game log.
++// Fix 307 (#114): one pose model at a time. A quality change closes the model before the next is
++// loaded, instead of keeping every PoseLandmarker loaded (lite, full, heavy each with its WebGL or
++// WASM memory: Safari reloaded the tab on phones).
+ #pragma once
+ 
+ namespace xbox360ps5::phone_camera {
+@@ -151,7 +154,7 @@ recenter.onclick = () => { tracker.resetCalibration('recentre'); gestures.reset(
+ cameraChoice.onchange = quality.onchange = remember;
+ sides.onchange = () => { tracker.setMirror(sides.value === 'mirror'); gestures.reset(); remember(); };
+ 
+-let stream, models = new Map(), engine = '', frame, latest = null, active = false, busy = false, paired = false, nextSend = 0, wakeLock = null;
++let stream, engine = '', frame, latest = null, active = false, busy = false, paired = false, nextSend = 0, wakeLock = null;
+ // Fix 169: the pose frames on their way (pairing.mjs, PoseSender) and the link's health (LinkHealth).
+ const poses = new PoseSender(), consoleLink = new LinkHealth();
+ let lostAt = -Infinity;  // when the page last took the console as lost
+@@ -509,8 +512,17 @@ async function sendPose(pose, queuedSession = null) {
+     else if (next && paired && next.target === motionSession) void sendPose(next.pose);
+   }
+ }
++// fix 307 begin
++// Fix 307 (#114): the one pose model loaded, {name, model, delegate}. Another quality closes it
++// first. The quality choice is locked while the camera runs and detect() calls the model without
++// waiting in between, so no frame is in the model when it closes.
++let poseModel = null;
+ async function loadModel(name) {
+-  if (models.has(name)) return models.get(name);
++  if (poseModel?.name === name) return poseModel;
++  if (active) throw Error('the pose model cannot change while the camera runs');
++  const previous = poseModel;
++  poseModel = null;
++  try { previous?.model.close(); } catch {}
+   const {PoseLandmarker, FilesetResolver} = await import(VISION + '/vision_bundle.mjs');
+   const files = await FilesetResolver.forVisionTasks(VISION + '/wasm');
+   const url = `https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_${name}/float16/1/pose_landmarker_${name}.task`;
+@@ -520,13 +532,13 @@ async function loadModel(name) {
+     try {
+       const model = await PoseLandmarker.createFromOptions(files, {baseOptions: {modelAssetPath: url, delegate},
+         runningMode: 'VIDEO', numPoses: 1, minPoseDetectionConfidence: .5, minPosePresenceConfidence: .5, minTrackingConfidence: .5});
+-      const loaded = {model, delegate};
+-      models.set(name, loaded);
+-      return loaded;
++      poseModel = {name, model, delegate};
++      return poseModel;
+     } catch (e) { lastError = e; }
+   }
+   throw lastError;
+ }
++// fix 307 end
+ 
+ async function keepAwake() {
+   try { wakeLock = await navigator.wakeLock?.request('screen'); } catch { wakeLock = null; }
+@@ -572,7 +584,8 @@ async function detect(now) {
+   }
+   if (video.readyState < 2 || video.currentTime === lastVideoTime) return null;
+   lastVideoTime = video.currentTime;
+-  const result = models.get(quality.value).model.detectForVideo(video, now);
++  if (!poseModel) return null;  // fix 307
++  const result = poseModel.model.detectForVideo(video, now);
+   return {world: result.worldLandmarks[0], image: result.landmarks[0], width: video.videoWidth, height: video.videoHeight};
+ }
+ 
+@@ -1179,5 +1192,5 @@ export function summaryValues(report) {
+   });
+ }
+ )LATENCYJS";
+-inline constexpr char kPageVersion[] = "96d9e7bef74acb99";
++inline constexpr char kPageVersion[] = "8aab6f23d982b5e8";
+ }  // namespace xbox360ps5::phone_camera
