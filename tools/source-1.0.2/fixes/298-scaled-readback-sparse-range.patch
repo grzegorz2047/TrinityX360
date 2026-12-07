@@ -1,0 +1,260 @@
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/scaled_resolve_range.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/scaled_resolve_range.h
+new file mode 100644
+--- /dev/null
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/scaled_resolve_range.h
+@@ -0,0 +1,91 @@
++/**
++ * Xbox360PS5, fix 298: the readback of a resolution-scaled resolve with sparse scaled resolve
++ * buffers.
++ *
++ * At a resolution scale above 1x a resolve writes the scaled resolve buffer, and IssueCopy reads
++ * it back (a compute downscale to 1x, then the readback buffer, then guest memory) only when the
++ * written extent lies in the scaled range the resolve made current. The sparse path of
++ * VulkanTextureCache::MakeScaledResolveRangeCurrent chose the 2 GiB window but never recorded the
++ * range (D3D12 records it), so the range stayed empty and every scaled resolve readback was
++ * skipped: the CPU read stale guest memory where the game expected its resolved pixels (Halo 4's
++ * black patches at 2x). The PS5 always uses the sparse path. Fix 298 records the range next to
++ * the window; this header holds the arithmetic and the test IssueCopy uses, and the 30 s line
++ * that shows on the console what happened to the scaled resolves read back.
++ */
++
++#ifndef XENIA_GPU_VULKAN_SCALED_RESOLVE_RANGE_H_
++#define XENIA_GPU_VULKAN_SCALED_RESOLVE_RANGE_H_
++
++#include <cstdint>
++#include <cstdio>
++#include <string>
++
++#define XBOX360PS5_FIX298_SCALED_READBACK_RANGE 1
++
++namespace xe {
++namespace gpu {
++namespace vulkan {
++namespace scaled_resolve_range {
++
++// A range of the scaled physical address space (unscaled address times the scale area).
++struct Range {
++  uint64_t start = 0;
++  uint64_t length = 0;
++};
++
++// The scaled range of an unscaled one, its length rounded up to 1 << length_alignment_log2, as
++// MakeScaledResolveRangeCurrent computes it.
++inline Range Scale(uint32_t start_unscaled, uint32_t length_unscaled, uint32_t scale_area,
++                   uint32_t length_alignment_log2) {
++  const uint64_t mask = (uint64_t(1) << length_alignment_log2) - 1;
++  Range range;
++  range.start = uint64_t(start_unscaled) * scale_area;
++  range.length = (uint64_t(length_unscaled) * scale_area + mask) & ~mask;
++  return range;
++}
++
++// Whether [start, start + length) lies in the current range; an empty current range (none made
++// current, or fix 298 left out) contains nothing.
++inline bool Contains(const Range& current, uint64_t start, uint64_t length) {
++  return current.length && start >= current.start && length <= current.length &&
++         start - current.start <= current.length - length;
++}
++
++// Why IssueCopy did not read a scaled resolve back.
++enum Skip : uint8_t { kOutside, kWide, kUnaligned, kUnderTile, kNoBuffer, kSkips };
++
++// One window of scaled resolves read back: those IssueCopy looked at, those downscaled, those
++// copied to guest memory (and their bytes at 1x), those fix 142i queued for later delivery, and
++// the ones skipped, by reason.
++struct Counts {
++  uint64_t scaled = 0;
++  uint64_t downscaled = 0;
++  uint64_t delivered = 0;
++  uint64_t delivered_bytes = 0;
++  uint64_t queued = 0;
++  uint64_t skipped[kSkips] = {};
++};
++
++inline std::string Line(uint32_t scale_x, uint32_t scale_y, double seconds, const Counts& c) {
++  char text[512];
++  std::snprintf(text, sizeof(text),
++                "Resolve readback at %ux%u, last %.0f s (fix 298): %llu scaled resolves to read "
++                "back, %llu downscaled, %llu copied to guest memory (%.1f MiB at 1x), %llu queued; "
++                "skipped: %llu outside the current scaled range, %llu at 128 bpp, %llu unaligned, "
++                "%llu under one tile, %llu without a buffer",
++                scale_x, scale_y, seconds, (unsigned long long)c.scaled,
++                (unsigned long long)c.downscaled, (unsigned long long)c.delivered,
++                double(c.delivered_bytes) / (1024.0 * 1024.0), (unsigned long long)c.queued,
++                (unsigned long long)c.skipped[kOutside], (unsigned long long)c.skipped[kWide],
++                (unsigned long long)c.skipped[kUnaligned],
++                (unsigned long long)c.skipped[kUnderTile],
++                (unsigned long long)c.skipped[kNoBuffer]);
++  return text;
++}
++
++}  // namespace scaled_resolve_range
++}  // namespace vulkan
++}  // namespace gpu
++}  // namespace xe
++
++#endif  // XENIA_GPU_VULKAN_SCALED_RESOLVE_RANGE_H_
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_texture_cache.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_texture_cache.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_texture_cache.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_texture_cache.h
+@@ -193,7 +193,8 @@ class VulkanTextureCache final : public TextureCache {
+   }
+ 
+   // The range specified in the last successful MakeScaledResolveRangeCurrent
+-  // call, in the scaled physical memory address space.
++  // call, in the scaled physical memory address space: with sparse buffers the
++  // range itself (fix 298; empty before it), otherwise the whole buffer holding it.
+   uint64_t GetCurrentScaledResolveRangeStartScaled() const {
+     return scaled_resolve_current_range_start_scaled_;
+   }
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_texture_cache.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_texture_cache.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_texture_cache.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_texture_cache.cc
+@@ -26,6 +26,7 @@
+ #include "xenia/gpu/texture_info.h"
+ #include "xenia/gpu/texture_util.h"
+ #include "xenia/gpu/vulkan/deferred_command_buffer.h"
++#include "xenia/gpu/vulkan/scaled_resolve_range.h"  // Xbox360PS5 (fix 298)
+ #include "xenia/gpu/vulkan/vulkan_command_processor.h"
+ #include "xenia/ui/vulkan/ui_samplers.h"
+ #include "xbox360ps5/app_identity.hpp"  // fix 46: the title's folder
+@@ -4202,6 +4203,13 @@ bool VulkanTextureCache::MakeScaledResolveRangeCurrentSparse(
+   }
+ 
+   scaled_resolve_current_buffer_index_ = chosen_buffer;
++  // Fix 298: the range made current, as D3D12 records it; the readback of a scaled resolve
++  // (IssueCopy) reads only an extent inside it. Before, the sparse path left the range empty and
++  // every scaled resolve readback was skipped.
++  const scaled_resolve_range::Range current = scaled_resolve_range::Scale(
++      start_unscaled, length_unscaled, draw_resolution_scale_area, length_scaled_alignment_log2);
++  scaled_resolve_current_range_start_scaled_ = current.start;
++  scaled_resolve_current_range_length_scaled_ = current.length;
+   return true;
+ }
+ 
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -62,6 +62,7 @@
+ #include "xenia/gpu/vulkan/vulkan_shared_memory.h"
+ #include "xenia/gpu/vulkan/reader_wait.h"  // Xbox360PS5 (fix 157)
+ #include "xenia/gpu/vulkan/readback_deliver_preset.h"  // Xbox360PS5 (fix 184)
++#include "xenia/gpu/vulkan/scaled_resolve_range.h"  // Xbox360PS5 (fix 298)
+ #include <thread>
+ #include "xenia/gpu/xenos.h"
+ #include "xenia/gpu/xenos_zpd_report.h"
+@@ -484,6 +485,26 @@ void Refresh(uint64_t frame, uint64_t reserved) {
+   logged = true;
+ }
+ }  // namespace fix233
++// Xbox360PS5, fix 298 (xenia/gpu/vulkan/scaled_resolve_range.h): the scaled resolves IssueCopy
++// reads back at a resolution scale above 1x, counted every 30 s: downscaled, copied to guest
++// memory, queued (fix 142i), or skipped (by reason). Before fix 298 the sparse scaled resolve
++// path left the current range empty, so every one was skipped as outside it.
++namespace fix298 {
++namespace srr = xe::gpu::vulkan::scaled_resolve_range;
++srr::Counts counts;
++std::chrono::steady_clock::time_point window_start{};
++// At each scaled resolve to read back, before it is counted: the line of the window that ended.
++void Window(uint32_t scale_x, uint32_t scale_y) {
++  const auto now = std::chrono::steady_clock::now();
++  if (window_start == std::chrono::steady_clock::time_point{}) window_start = now;
++  const double seconds = std::chrono::duration<double>(now - window_start).count();
++  if (seconds < 30.0) return;
++  if (counts.scaled) XELOGW("{}", srr::Line(scale_x, scale_y, seconds, counts));
++  counts = srr::Counts();
++  window_start = now;
++}
++void Skip(srr::Skip reason) { ++counts.skipped[reason]; }
++}  // namespace fix298
+ // Xbox360PS5, fix 234 (xenia/gpu/memexport_cpu.h): the CPU's part of a memexport readback (map,
+ // invalidate, compare and store, unmap) made cheaper with the same bytes reaching guest memory:
+ // the readback buffer kept mapped, only the bytes read invalidated (none on coherent memory),
+@@ -7438,6 +7459,9 @@ bool VulkanCommandProcessor::IssueCopy() {
+     VkDeviceSize downscale_source_bind_offset = 0;
+     uint32_t downscale_source_offset_remainder = 0;
+     if (is_scaled) {
++      fix298::Window(texture_cache_->draw_resolution_scale_x(),
++                     texture_cache_->draw_resolution_scale_y());  // fix 298
++      ++fix298::counts.scaled;
+       // The same destination format and texel size derivation that
+       // GetResolveInfo calculated the written extent with.
+       downscale_pixel_size_log2 =
+@@ -7448,6 +7472,7 @@ bool VulkanCommandProcessor::IssueCopy() {
+         XELOGGPU(
+             "Skipping readback of a resolution-scaled resolve to a 128bpp "
+             "destination - not supported by the downscale shader");
++        fix298::Skip(fix298::srr::kWide);  // fix 298
+         return true;
+       }
+       // The scaled addressing is periodic per guest group - the written
+@@ -7460,11 +7485,13 @@ bool VulkanCommandProcessor::IssueCopy() {
+             "the destination is not aligned to the scaled addressing group "
+             "size",
+             written_address);
++        fix298::Skip(fix298::srr::kUnaligned);  // fix 298
+         return true;
+       }
+       downscale_tile_size_1x = (32 * 32) << downscale_pixel_size_log2;
+       downscale_tile_count = written_length / downscale_tile_size_1x;
+       if (!downscale_tile_count) {
++        fix298::Skip(fix298::srr::kUnderTile);  // fix 298
+         return true;
+       }
+       if (written_length % downscale_tile_size_1x) {
+@@ -7485,22 +7512,21 @@ bool VulkanCommandProcessor::IssueCopy() {
+       uint64_t scaled_length = uint64_t(readback_length) * scale_area;
+       downscale_tile_size_scaled =
+           VkDeviceSize(downscale_tile_size_1x) * scale_area;
+-      uint64_t range_start_scaled =
+-          texture_cache_->GetCurrentScaledResolveRangeStartScaled();
+-      uint64_t range_length_scaled =
+-          texture_cache_->GetCurrentScaledResolveRangeLengthScaled();
+-      if (!range_length_scaled || scaled_start < range_start_scaled ||
+-          scaled_start + scaled_length >
+-              range_start_scaled + range_length_scaled) {
++      fix298::srr::Range current_range;  // fix 298: recorded by the sparse path too
++      current_range.start = texture_cache_->GetCurrentScaledResolveRangeStartScaled();
++      current_range.length = texture_cache_->GetCurrentScaledResolveRangeLengthScaled();
++      if (!fix298::srr::Contains(current_range, scaled_start, scaled_length)) {
+         XELOGGPU(
+             "Skipping readback of a resolution-scaled resolve to 0x{:08X} - "
+             "the written extent is not within the current scaled resolve "
+             "range",
+             written_address);
++        fix298::Skip(fix298::srr::kOutside);  // fix 298
+         return true;
+       }
+       downscale_source_buffer = texture_cache_->GetCurrentScaledResolveBuffer();
+       if (downscale_source_buffer == VK_NULL_HANDLE) {
++        fix298::Skip(fix298::srr::kNoBuffer);  // fix 298
+         return true;
+       }
+       uint64_t source_offset =
+@@ -8111,6 +8137,7 @@ bool VulkanCommandProcessor::IssueCopy() {
+ 
+         done_tiles += chunk_tiles;
+       }
++      ++fix298::counts.downscaled;  // fix 298
+ 
+       // Repeated resolves may reuse this slot in the same frame. Order its
+       // previous transfer writes before overwriting it (also across submits).
+@@ -8195,6 +8222,7 @@ bool VulkanCommandProcessor::IssueCopy() {
+         memory_->EnablePhysicalMemoryAccessCallbacks(
+             written_address, readback_length, false, true);  // fix 142i
+         if (fix233_reason > fix233::kHit) ++fix233::queued;  // fix 233
++        if (is_scaled) ++fix298::counts.queued;  // fix 298
+         return true;
+       }
+ #endif
+@@ -8286,6 +8314,10 @@ bool VulkanCommandProcessor::IssueCopy() {
+         } else {
+           memory::vastcpy(memory_->TranslatePhysical(written_address),
+                           static_cast<uint8_t*>(mapped_data), readback_length);
++          if (is_scaled) {  // fix 298
++            ++fix298::counts.delivered;
++            fix298::counts.delivered_bytes += readback_length;
++          }
+ #if XE_PLATFORM_PS5
+           if (fix142i::enabled || !fix142i::pending.empty()) {
+             // Fix 142i: a queued older copy of the key must not overwrite this one.
