@@ -18,6 +18,7 @@
 # (PS5X360Reloaded before), and its title id (PPSA83600, next to the official PPSA50011).
 # tools/check-kinect-page.mjs (fix 56: the phone camera page and its pairing state) runs with node,
 # and so does tools/check-phone-pose-steady.mjs (fix 169: its pose frames and its link).
+# tools/check-phone-tilt.mjs (fix 308: the phone tilt correction) runs with node.
 # check-game-info.cpp reads a committed excerpt of the official package's assets/gameinfo.txt, and
 # the whole file too when PS5X360_GAMEINFO names it (fix 43). check-guest-crash.cpp (fix 45) runs
 # threads that time XmaDecoder's pause handshake (100 ms as a rule and 1 s at most with the fix; 1.0.2's
@@ -1067,6 +1068,16 @@ elif node "$repo/tools/check-phone-pose-steady.mjs" "$tree"; then
   echo "pass check-phone-pose-steady.mjs"
 else
   echo "FAIL check-phone-pose-steady.mjs"
+  status=1
+fi
+# Fix 308 (issue #114): the phone page's tilt correction from the motion sensor, with node.
+echo "=== check-phone-tilt.mjs"
+if [[ " $skipped_fixes " == *" 308 "* ]]; then
+  echo "skip check-phone-tilt.mjs (fix 308 left out of this build)"
+elif node "$repo/tools/check-phone-tilt.mjs" "$tree"; then
+  echo "pass check-phone-tilt.mjs"
+else
+  echo "FAIL check-phone-tilt.mjs"
   status=1
 fi
 # Fixes 250-251 (issue #89): the network-share helper end to end (Linux, Samba; it skips without
