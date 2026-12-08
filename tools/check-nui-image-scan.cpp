@@ -280,6 +280,10 @@ void CheckBodyScale() {
     // its hand reach from our pose, as Dragon Ball Z does.
     m::hand_reach_from_pose = true;
 #endif
+#ifdef XBOX360PS5_FIX306C_ELBOW_GATE_SEAM
+    // Fix 306c: and there only while elbow-gate.txt says old (the rule as it was).
+    m::seam_old_rule = true;
+#endif
     m::Frame charge = Body(1.0f, false);
     charge.joints[9] = {-0.22f, 0.32f, 0.15f, 0.9f};   // elbow forward and down
     charge.joints[10] = {-0.19f, 0.45f, 0.33f, 0.9f};  // the wrist forward again (the error)
@@ -291,6 +295,9 @@ void CheckBodyScale() {
     CHECK(back.joints[9].z > back.joints[8].z + 0.1f);  // the elbow stays forward
 #ifdef XBOX360PS5_FIX306_ELBOW_GATE
     m::hand_reach_from_pose = false;
+#endif
+#ifdef XBOX360PS5_FIX306C_ELBOW_GATE_SEAM
+    m::seam_old_rule = false;
 #endif
   }
   // Depth re-centred on 2.5 m (1.0.5_candidate_3): a page calibration that put the player at
