@@ -319,6 +319,7 @@ checks=(
   check-memexport-combined.cpp     # fix 282
   check-memexport-decoder-table.cpp # fix 282
   check-memexport-stop.cpp         # fix 282
+  check-content-inboxes.cpp        # fix 283
   check-halo-preset-284.cpp        # fix 284
   check-memexport-lazy-clock.cpp   # fix 285
   check-gta4-memo-preset.cpp       # fix 291
@@ -639,6 +640,7 @@ declare -A fix_of=(
   [check-memexport-combined.cpp]=282
   [check-memexport-decoder-table.cpp]=282
   [check-memexport-stop.cpp]=282
+  [check-content-inboxes.cpp]=283
   [check-halo-preset-284.cpp]=284
   [check-memexport-lazy-clock.cpp]=285
   [check-gta4-memo-preset.cpp]=291
