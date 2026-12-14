@@ -32,7 +32,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: fix/1.0.10-integration1
+          ref: fix/1.0.11-integration1
           sparse-checkout: tools/ci
       - name: Prune
         env:

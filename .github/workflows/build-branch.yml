@@ -81,7 +81,7 @@ jobs:
 
   build:
     needs: resolve
-    uses: grzegorz2047/TrinityX360/.github/workflows/build-source-1.0.2.yml@fix/1.0.10-integration1
+    uses: grzegorz2047/TrinityX360/.github/workflows/build-source-1.0.2.yml@fix/1.0.11-integration1
     with:
       checkout_ref: ${{ needs.resolve.outputs.sha }}
       skip_fixes: ${{ inputs.skip_fixes }}
