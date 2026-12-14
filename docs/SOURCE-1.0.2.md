@@ -496,6 +496,8 @@ also listed here.
 | 309 (`309-resting-arm`) | issue #95: in Dragon Ball Z's menus an arm resting by the body no longer counts as a reach down, so the selection no longer moves by itself while the other hand is held out; a hand taken down and forward or out to the side still moves it down. `elbow-gate.txt` in the data folder: `old` brings back the 1.0.10 line's behaviour for both 306c and 309, `old-rule` only 306c's, `old-arm` only 309's (for comparison). |
 | 307 (`307-pose-model-close`) | issue #114: the phone camera page keeps only the pose model it uses; changing the quality closes the old one first. Phones (Safari) no longer reload the page after a few quality changes. |
 | 308 (`308-phone-tilt`) | issue #114: "Phone tilt correction" on the phone camera page, off by default: with a phone on the floor or tilted up or down, the phone's motion sensor straightens the body the console gets (taken at calibration and at each re-centre), so it no longer leans or rises as the player steps closer. |
+| 311 (`311-kinect-two-phones`) | issue #111: two Kinect players with two phones. A second phone that pairs with the console while the first one sends is player 2: the game gets a second body beside player 1, as a guest (no profile), with its own tracking IDs, and the depth picture shows both. A phone keeps its player while its camera sends; one phone alone is always player 1, as before; a third phone is refused. |
+| 312 (`312-kinect-phone-player-label`) | issue #111: the phone page says "Player 1" or "Player 2", reminds two players to aim each phone at its own player only (player 2 to the left of player 1), and tells a third phone it is not used. |
 
 ## Comparison with the official executable
 

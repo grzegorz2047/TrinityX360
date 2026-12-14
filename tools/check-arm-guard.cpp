@@ -264,8 +264,11 @@ void CheckNormalizedSnapshot() {
   CHECK(m::ArmGuardLine(report).find("Virtual Kinect: arms in front of the body (fix 305) on: 2 packets, 2 arms "
                                      "pointing backwards put in front, ") == 0);
   // arm-guard.txt says off: the arm comes as the phone sent it (a new phone session: taken at once).
+  // Fix 311: reset motion::SetEnabled so the new phone session replaces player 1 instead of taking player 2.
   { std::ofstream(path) << "off\n"; }
   g::Recheck();
+  m::SetEnabled(false);
+  m::SetEnabled(true);
   m::ResetBodyScale();
   CHECK(m::Receive(Xmp1(Pointing(-0.30f, 0.05f, 1, 10))) == m::Result::accepted);
   const m::Frame off = m::NormalizedSnapshot();
