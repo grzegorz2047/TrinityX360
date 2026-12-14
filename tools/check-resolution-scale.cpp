@@ -467,7 +467,8 @@ void CheckLauncher() {
          "no built-in preset sets a scale");
   const std::string presets = Read(presets_path);
   Expect(!presets.empty(), "assets/presets.txt read (" + presets_path + ")");
-  Expect(!Has(presets, "draw_scale"), "no presets.txt entry sets a scale");
+  // Fix 304: a preset may ask for 1x (draw_scale=0), never for 2x or Automatic.
+  Expect(!Has(presets, "draw_scale=1") && !Has(presets, "draw_scale=2"), "no presets.txt entry asks for 2x or Automatic");
   {
     // Fix 117e: Tekken Tag Tournament 2's section.
     const size_t tekken = presets.find("\n[4E4D0859]\n");

@@ -1,0 +1,203 @@
+diff --git a/include/xbox360ps5/memexport_wait_touch.hpp b/include/xbox360ps5/memexport_wait_touch.hpp
+--- a/include/xbox360ps5/memexport_wait_touch.hpp
++++ b/include/xbox360ps5/memexport_wait_touch.hpp
+@@ -184,6 +184,57 @@ inline Settings LoadSwitch(const char* path, std::string* from) {
+   return s;
+ }
+ 
++// ---- Fix 282: the game preset ----------------------------------------------------------------
++// Without memexport-wait-touch.txt, a title with a preset gets its words; every other title (and
++// no title yet, 0) gets the defaults above (off). The file, when present, decides alone (an empty
++// file or "off" is the switch-off), and the defaults of the words stay as they are for any file.
++//
++// Halo: Reach (4D53085B), with fix 235's preset (fix 246, kick-idle) and fix 134's chunk of 64 KiB
++// while this defers (async_submit.h, ChunkFor). Console runs on 1.0.10-work-fix281, standing at
++// the heavy spot (2026-12-05): with these words and 64 KiB chunks the slow state went from about
++// 22 to a steady 30 frames a second and back to 23 at 256 KiB (async-chunk-2); 30 held in the
++// 30-state at 64 KiB (32 KiB lost about 2); the chunk alone with this switch off gained nothing
++// (async-chunk-3: 235 closes about 5 times a frame at COHER). The high limits keep fix 278e's
++// early-close budget out of the way (at `pass-limit 4096` the early closes came back, 20 fps);
++// `hazard upload` (fix 281) keeps fix 235's pre-flight from closing once a frame.
++#define XBOX360PS5_FIX282_HALO_PRESET 1
++inline constexpr uint32_t kHaloReachTitle = 0x4D53085B;
++inline constexpr const char kHaloReachWords[] =
++    "on write-pass all hot pass pass-limit 100000 page-limit 100000 hazard upload";
++inline const char* PresetWords(uint32_t title_id) {
++  return title_id == kHaloReachTitle ? kHaloReachWords : nullptr;
++}
++inline const char* PresetName(uint32_t title_id) {
++  return title_id == kHaloReachTitle ? "the preset for Halo: Reach (4D53085B, fix 282)" : nullptr;
++}
++inline Settings PresetFor(uint32_t title_id) {
++  const char* const words = PresetWords(title_id);
++  return words ? Parse(words, std::strlen(words)) : Settings();
++}
++// What the refresh uses: the file when it exists, else the title's preset, else the defaults.
++inline Settings Choose(bool file_present, const char* file_text, size_t file_size,
++                       const char* file_path, uint32_t title_id, std::string* from) {
++  if (file_present) {
++    if (from) *from = file_path;
++    return Parse(file_text, file_size);
++  }
++  if (const char* name = PresetName(title_id)) {
++    if (from) *from = name;
++    return PresetFor(title_id);
++  }
++  if (from) *from = "the default (no file)";
++  return Settings();
++}
++inline Settings LoadSwitchFor(const char* path, uint32_t title_id, std::string* from) {
++  if (FILE* file = std::fopen(path, "rb")) {
++    char text[512] = {};
++    const size_t got = std::fread(text, 1, sizeof(text) - 1, file);
++    std::fclose(file);
++    return Choose(true, text, got, path, title_id, from);
++  }
++  return Choose(false, nullptr, 0, path, title_id, from);
++}
++
+ // The sync points that may defer: those after which the guest only learns of progress. Not
+ // interrupts (guest code then runs on the GPU thread, which cannot wait for itself), not CP
+ // reads or resolves over pending bytes (the GPU thread reads or writes them itself), not the
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h
+@@ -109,6 +109,29 @@ inline uint32_t ModeFor(uint32_t cvar_mode, uint32_t title_id, bool* from_preset
+   return preset;
+ }
+ 
++// Fix 282: the chunk in force without a "chunk" line in async-submit.txt (Parse, after this, wins
++// over both): the cvar's when it is not at its default (256 KiB), else the game's preset while
++// fix 278 defers (`deferring`: on, from its own preset or a file, and not switched off for the
++// run), else the cvar's. Halo: Reach gets 64 KiB, with fix 278's preset (memexport_wait_touch.hpp,
++// fix 282): 22 to 30 frames a second at its heavy spot (1.0.10-work-fix281, async-chunk-2);
++// with 278 off the chunk gained nothing (async-chunk-3), so it follows 278. `from_preset` says
++// which.
++inline constexpr uint32_t kDefaultChunkKib = 256;
++inline uint32_t PresetChunk(uint32_t title_id, bool deferring) {
++  return deferring && title_id == 0x4D53085B ? 64 : 0;  // Halo: Reach (fix 282)
++}
++inline uint32_t ChunkFor(uint32_t cvar_chunk_kib, uint32_t title_id, bool deferring,
++                         bool* from_preset) {
++  *from_preset = false;
++  if (cvar_chunk_kib == kDefaultChunkKib) {
++    if (const uint32_t preset = PresetChunk(title_id, deferring)) {
++      *from_preset = true;
++      return preset;
++    }
++  }
++  return cvar_chunk_kib < 16 ? 16 : cvar_chunk_kib;
++}
++
+ // At the start of a draw: whether the submission ends here, as a chunk.
+ inline bool ChunkDue(uint32_t mode, size_t stream_bytes, uint32_t chunk_kib) {
+   return mode != kOff && chunk_kib && stream_bytes >= size_t(chunk_kib) * 1024;
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+@@ -626,6 +626,8 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   static bool MemexportPassHook(xe::Exception* ex, uint32_t guest_virtual, bool is_write);
+   void MemexportWaitTouchServe(bool idle_point);
+   void MemexportWaitTouchRefresh();
++  // Fix 282: at the context's shutdown, a deferred period closes and 278's hooks go.
++  void MemexportWaitTouchStop();
+   // Fix 281 (xbox360ps5/memexport_hazard_upload.hpp): at the pre-flight, with the hazard set:
+   // true when every hazard unit was resolved by an upload (no close needed).
+   bool MemexportHazardUpload();
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -2083,7 +2083,12 @@ void VulkanCommandProcessor::RefreshAsyncSubmitSettings() {
+   bool from_preset = false;
+   const uint32_t title_id = kernel_state_ ? kernel_state_->title_id() : 0;
+   next.mode = async_submit::ModeFor(cvars::gpu_async_submit, title_id, &from_preset);
+-  next.chunk_kib = std::max<uint32_t>(cvars::gpu_async_submit_chunk_kib, 16);
++  // Fix 282: Halo: Reach's 64 KiB while fix 278 defers (its preset), unless the cvar or a
++  // "chunk" line says otherwise.
++  bool chunk_from_preset = false;
++  next.chunk_kib = async_submit::ChunkFor(cvars::gpu_async_submit_chunk_kib, title_id, wt_on_,
++                                          &chunk_from_preset);
++  const uint32_t chunk_before_file = next.chunk_kib;
+   const char* const path = XBOX360PS5_DATA_ROOT "/async-submit.txt";
+   int not_understood = 0;
+   bool from_file = false;
+@@ -2099,6 +2104,7 @@ void VulkanCommandProcessor::RefreshAsyncSubmitSettings() {
+   if (from_file) {
+     from_preset = false;  // fix 134e: the file's lines, if any, decide
+   }
++  chunk_from_preset = chunk_from_preset && next.chunk_kib == chunk_before_file;  // fix 282
+   if (async_settings_logged_ && next == async_settings_) {
+     return;
+   }
+@@ -2115,9 +2121,14 @@ void VulkanCommandProcessor::RefreshAsyncSubmitSettings() {
+          : next.mode == async_submit::kChunkOnly ? "chunks submitted on the GPU thread"
+                                                  : "off",
+          next.chunk_kib, next.resolves ? "handed off" : "kept on the GPU thread",
+-         from_file      ? path
+-         : from_preset  ? fmt::format("the preset for title {:08X} (fix 134e)", title_id)
+-                        : std::string("the settings"),
++         (from_file      ? std::string(path)
++          : from_preset  ? fmt::format("the preset for title {:08X} (fix 134e)", title_id)
++                         : std::string("the settings")) +
++             (chunk_from_preset
++                  ? fmt::format("; chunk from the preset for title {:08X} while fix 278 defers "
++                                "(fix 282)",
++                                title_id)
++                  : std::string()),
+          not_understood ? fmt::format(", {} lines not understood", not_understood) : std::string());
+ }
+ 
+@@ -2296,6 +2307,9 @@ void VulkanCommandProcessor::StopAsyncSubmit() {
+ }
+ 
+ void VulkanCommandProcessor::ShutdownContext() {
++#if XE_PLATFORM_PS5
++  MemexportWaitTouchStop();  // fix 282: before the worker stops (the close may submit)
++#endif
+   StopAsyncSubmit();  // fix 134
+   AwaitAllQueueOperationsCompletion();
+ #if XE_PLATFORM_PS5
+@@ -9381,8 +9395,10 @@ void VulkanCommandProcessor::MemexportWaitTouchRefresh() {
+   wt_checked_ = now;
+   wt::Gate& gate = wt::Global();
+   std::string from;
+-  const wt::Settings next =
+-      wt::LoadSwitch(XBOX360PS5_DATA_ROOT "/memexport-wait-touch.txt", &from);
++  // Fix 282: without the file, the running title's preset (Halo: Reach), else off.
++  const wt::Settings next = wt::LoadSwitchFor(XBOX360PS5_DATA_ROOT "/memexport-wait-touch.txt",
++                                              kernel_state_ ? kernel_state_->title_id() : 0,
++                                              &from);
+   if (!wt_logged_ || next != wt_file_settings_) {
+     wt_file_settings_ = next;
+     wt_settings_ = next;
+@@ -9654,6 +9670,30 @@ void VulkanCommandProcessor::MemexportTouchRefresh() {
+   mt_summary_ = now;
+ }
+ 
++// Fix 282: at the context's shutdown, on the GPU thread before the submit worker stops: the
++// pass hook goes first (no access is emulated any more), a period still open (deferred or not)
++// closes as at any lifecycle close (its bytes delivered, waiting threads let go), then the touch
++// hook and the pointers the pass hook used go too. A watch still armed is then an ordinary
++// one-shot watch: the next access drops it and goes on, nothing waits. With the device lost
++// (no close), a deferral still open ends here as a failed close ends it: no thread waits on.
++void VulkanCommandProcessor::MemexportWaitTouchStop() {
++  namespace mt = xbox360ps5::memexport_touch;
++  namespace mb = xbox360ps5::memexport_batch;
++  namespace wt = xbox360ps5::wait_on_touch;
++  mt::pass_hook.store(nullptr, std::memory_order_relaxed);
++  wt_on_ = false;
++  hz_on_ = false;
++  if (!mb_batch_.empty() && !device_lost_) {
++    FlushMemexportBatch(mb::kLifecycle);
++  }
++  if (wt::Global().deferred.load(std::memory_order_seq_cst)) {
++    wt::Closed(wt::Global());
++  }
++  mt::hook.store(nullptr, std::memory_order_relaxed);
++  wt_pass_memory = nullptr;
++  wt_code_cache = nullptr;
++}
++
+ void VulkanCommandProcessor::MemexportBatchRefresh() {
+   namespace mb = xbox360ps5::memexport_batch;
+   const auto now = std::chrono::steady_clock::now();

@@ -1,0 +1,45 @@
+name: Prune the compiler caches
+
+# Keeps the repository's Actions caches under GitHub's 10 GB, where it would otherwise evict the
+# least recently used ones, main's build caches among them (tools/ci/prune_caches.py: main keeps
+# its newest compiler caches per prefix, other refs their newest one; the RADV driver, source drops
+# and Vulkan SDK tools are never deleted). Runs after every build and host-check run, and on demand.
+# A copy lives in the line at tools/ci/main-workflows/cache-prune.yml; the pruner is checked out
+# from the line (change the ref below with build-branch.yml's on a new version line); put this file
+# on main only after the line has tools/ci/prune_caches.py (until then the step only says so).
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows:
+      - "Build a branch in main's cache scope"
+      - Host checks of the 1.0.2 source fixes
+      - Rebuild v1.0.2 from source drops (not for release)
+      - Warm the build caches for the current line
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: cache-prune
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fix/1.0.10-integration1
+          sparse-checkout: tools/ci
+      - name: Prune
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ ! -f tools/ci/prune_caches.py ]]; then
+            echo "::notice::the line has no tools/ci/prune_caches.py yet; nothing pruned"
+            exit 0
+          fi
+          python3 -I tools/ci/prune_caches.py --repo "$GITHUB_REPOSITORY"

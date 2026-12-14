@@ -23,7 +23,7 @@
 ## After the push
 
 - [ ] Host checks run (`source-fix-checks.yml`) green.
-- [ ] `gh workflow run build-source-1.0.2.yml --ref fix/<slug>`, with the run id reported.
+- [ ] `gh workflow run build-branch.yml --ref main -f ref=fix/<slug>`, with the run id reported.
 - [ ] Green? Then hand it to the coordinator for a console test. Red? Fix it. No label.
 - [ ] Report: branch, commit, label, run id, checks covering it, what to test and how, what is CI-only or untested.
 

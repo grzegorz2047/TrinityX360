@@ -1,0 +1,582 @@
+diff --git a/include/xbox360ps5/halo_preset.hpp b/include/xbox360ps5/halo_preset.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/halo_preset.hpp
+@@ -0,0 +1,37 @@
++// SPDX-License-Identifier: MIT
++// Fix 297 (tools/source-1.0.2/fixes/297-halo4-preset.patch): the Halo titles that share one preset.
++//
++// Halo: Reach (4D53085B) gets, without any switch file, fix 134's submit worker (mode 1) with
++// 64 KiB chunks while fix 278 defers (fixes 246 and 282, async_submit.h), fix 235's memexport
++// batching with fix 243's kick gate (fix 246, memexport_batch.hpp), fix 278's wait on the first
++// touch with its high limits and fix 281's hazard upload (fix 282, memexport_wait_touch.hpp), fix
++// 91i's "occasional off" (fix 284, readback_keys.hpp) and the draw memo's state, targets and noop
++// (fix 284, draw_memo.hpp).
++//
++// Halo 4 (4D530919) is the same engine family and stalls the same way: about 2300 memexport
++// readbacks a second and about 420 ms/s of the GPU thread waiting for the GPU at 17-19 frames a
++// second. With the same five settings as switch files (console, 1.0.10-work-line-gpu-time,
++// 2026-12-07, research halo4): 2x 17-19 -> 26.9 fps (minimum 26), memexport readbacks 2300 -> 27 a
++// second; 1x 16.8 -> 26.4 fps (minimum 26); steady, no crash, back to the old numbers when the files
++// were deleted; the picture clean at 1x (the scale Automatic gives it, fix 163's verdict). So it
++// gets the same preset. Each switch file, when present, still decides alone, as for Halo: Reach.
++// Nothing else changes (the resolution scale, presets.txt's readback keys).
++//
++// No Xenia headers, so host checks build it (tools/check-halo-preset-297.cpp).
++#pragma once
++
++#include <cstdint>
++
++#define XBOX360PS5_FIX297_HALO4_PRESET 1
++
++namespace xbox360ps5::halo_preset {
++
++inline constexpr uint32_t kHaloReach = 0x4D53085B;
++inline constexpr uint32_t kHalo4 = 0x4D530919;
++
++// Whether a title gets the Halo preset (0, no title yet, never does).
++inline constexpr bool Applies(uint32_t title_id) {
++  return title_id == kHaloReach || title_id == kHalo4;
++}
++
++}  // namespace xbox360ps5::halo_preset
+diff --git a/include/xbox360ps5/memexport_auto.hpp b/include/xbox360ps5/memexport_auto.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/memexport_auto.hpp
+@@ -0,0 +1,156 @@
++// SPDX-License-Identifier: MIT
++// Fix 297 (tools/source-1.0.2/fixes/297-halo4-preset.patch): the measured memexport profile, a
++// first heuristic. A game whose exported video data (memexport) is read back at once very often,
++// with long waits for the GPU each time, gets memexport batching with the idle kick gate (fixes
++// 235, 243: one readback per sync period instead of one per exporting draw) and async submission
++// mode 1 (fix 134), live, once its pattern held for kWindowsNeeded windows of kWindowSeconds in a
++// row. Halo: Reach and Halo 4 show it (no batching: 2179-2499 learned readbacks a second, 287-540
++// ms/s waiting for them; their title presets, xbox360ps5/halo_preset.hpp, stay the tested seeds).
++// Fable II (about 1004/s, 359 ms/s), Battlefield 3 (292-315/s), Kinect Adventures (118/s), Black
++// Ops 2 (115/s), GTA IV and Minecraft (no exporting draws) stay below the thresholds.
++//
++// Only the generic parts are measured into: the batch (with its pre-flight, verify and latch,
++// fix 235) and the submit worker (already the preset of GTA IV, Red Dead and The Sims 3). Fix
++// 278's wait-on-touch words, the readback rule "occasional off" and the draw memo stay with the
++// title presets: they were tuned on Halo.
++//
++// The order, per switch: a switch file (memexport-batch.txt, async-submit.txt) decides alone; else
++// the title's preset; else the measured verdict, unless the player set "Video data batching" to
++// Off for the game (or for every game); else off. The verdict holds for the rest of the run (with
++// batching on the readbacks it measures are gone, so it is never measured off again); a title
++// change starts over. It is not stored: the next start measures again (about 30 s of the heavy
++// pattern). Counters: memexport_loss's learned readbacks and frame_cost's memexport readback wait
++// time, both always on and cumulative. No Xenia headers: tools/check-memexport-auto.cpp drives it.
++#pragma once
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <string>
++
++#define XBOX360PS5_FIX297_MEMEXPORT_AUTO 1
++
++namespace xbox360ps5::memexport_auto {
++
++inline constexpr double kWindowSeconds = 10.0;
++inline constexpr uint32_t kWindowsNeeded = 3;  // in a row: 30 s of the pattern
++// Both in a window: learned memexport readbacks a second (each a wait for the GPU) and the time
++// waited for them. Halo's lowest heavy windows are about 2200/s and 290 ms/s; Fable II, the
++// highest other game seen, about 1000/s.
++inline constexpr double kMinReadbacksPerSecond = 1500.0;
++inline constexpr double kMinWaitMsPerSecond = 200.0;
++
++// The player's option "Video data batching" (Emulation (advanced), general and per game, live):
++// Automatic (the default) lets the verdict apply; Off keeps the measured profile away (switch files
++// and the title presets still apply). Stored by Settings::Apply, read by the GPU thread.
++enum PlayerChoice : int { kPlayerAutomatic = 0, kPlayerOff = 1 };
++inline std::atomic<int> player_choice{kPlayerAutomatic};
++inline void StorePlayer(int choice) {
++  player_choice.store(choice == kPlayerOff ? kPlayerOff : kPlayerAutomatic,
++                      std::memory_order_relaxed);
++}
++inline int LoadPlayer() { return player_choice.load(std::memory_order_relaxed); }
++
++// The cumulative counters at one moment.
++struct Counters {
++  uint64_t readbacks = 0;  // memexport_loss counters.read_learned
++  uint64_t wait_ns = 0;    // frame_cost totals.wait_ns[kMemexport]
++};
++struct Window {
++  double seconds = 0;
++  double readbacks_per_s = 0;
++  double wait_ms_per_s = 0;
++};
++inline bool Heavy(const Window& w) {
++  return w.readbacks_per_s >= kMinReadbacksPerSecond && w.wait_ms_per_s >= kMinWaitMsPerSecond;
++}
++// The rates between two samples (a counter that went back counts as no change).
++inline Window Rates(const Counters& from, const Counters& to, double seconds) {
++  Window w;
++  w.seconds = seconds;
++  if (seconds <= 0) return w;
++  const uint64_t readbacks = to.readbacks >= from.readbacks ? to.readbacks - from.readbacks : 0;
++  const uint64_t wait_ns = to.wait_ns >= from.wait_ns ? to.wait_ns - from.wait_ns : 0;
++  w.readbacks_per_s = double(readbacks) / seconds;
++  w.wait_ms_per_s = double(wait_ns) / 1e6 / seconds;
++  return w;
++}
++
++class Detector {
++ public:
++  enum Event { kNone = 0, kStarted, kWindowHeavy, kOn };
++  // A sample of the running title's counters at `at_s` seconds (any steady clock). Title 0 (no
++  // game yet) measures nothing. Returns what happened, for the log.
++  Event Feed(uint32_t title_id, const Counters& now, double at_s) {
++    if (title_id != title_) {
++      *this = Detector();
++      title_ = title_id;
++      if (!title_id) return kNone;
++      start_ = now;
++      start_s_ = at_s;
++      return kStarted;
++    }
++    if (!title_id || on_) return kNone;
++    const double span = at_s - start_s_;
++    if (span < kWindowSeconds) return kNone;
++    const Window w = Rates(start_, now, span);
++    start_ = now;
++    start_s_ = at_s;
++    last_ = w;
++    ++windows_;
++    if (!Heavy(w)) {
++      streak_ = 0;
++      return kNone;
++    }
++    heavy_[streak_ % kWindowsNeeded] = w;
++    if (++streak_ < kWindowsNeeded) return kWindowHeavy;
++    on_ = true;
++    on_at_s_ = at_s;
++    return kOn;
++  }
++  bool on() const { return on_; }
++  uint32_t title() const { return title_; }
++  // Whether the verdict applies to `title_id` now (the player's choice aside).
++  bool OnFor(uint32_t title_id) const { return on_ && title_id && title_id == title_; }
++  uint32_t streak() const { return streak_; }
++  uint32_t windows() const { return windows_; }
++  const Window& last() const { return last_; }
++  // The verdict's line, with the windows it came from.
++  std::string VerdictLine(bool applied) const {
++    char text[512];
++    std::snprintf(
++        text, sizeof(text),
++        "Memexport auto profile (fix 297): title %08X shows the heavy memexport pattern at %.0f s: "
++        "%u windows of %.0f s in a row with %.0f, %.0f, %.0f learned readbacks/s and %.0f, %.0f, "
++        "%.0f ms/s waiting for them (thresholds %.0f/s and %.0f ms/s); %s",
++        title_, on_at_s_, kWindowsNeeded, kWindowSeconds, heavy_[0].readbacks_per_s,
++        heavy_[1].readbacks_per_s, heavy_[2].readbacks_per_s, heavy_[0].wait_ms_per_s,
++        heavy_[1].wait_ms_per_s, heavy_[2].wait_ms_per_s, kMinReadbacksPerSecond,
++        kMinWaitMsPerSecond,
++        applied ? "memexport batching with kick-idle and async submit mode 1 from now on, where no "
++                  "switch file or title preset decides (\"Video data batching\" Off stops it)"
++                : "not applied: \"Video data batching\" is Off for this game");
++    return text;
++  }
++  std::string StartLine() const {
++    char text[256];
++    std::snprintf(text, sizeof(text),
++                  "Memexport auto profile (fix 297): measuring title %08X (on after %u windows of "
++                  "%.0f s in a row with at least %.0f learned readbacks/s and %.0f ms/s waiting)",
++                  title_, kWindowsNeeded, kWindowSeconds, kMinReadbacksPerSecond,
++                  kMinWaitMsPerSecond);
++    return text;
++  }
++
++ private:
++  uint32_t title_ = 0;
++  bool on_ = false;
++  double on_at_s_ = 0;
++  Counters start_;
++  double start_s_ = 0;
++  uint32_t streak_ = 0, windows_ = 0;
++  Window last_;
++  Window heavy_[kWindowsNeeded];
++};
++static_assert(kWindowsNeeded == 3, "VerdictLine lists three windows");
++
++}  // namespace xbox360ps5::memexport_auto
+diff --git a/include/xbox360ps5/memexport_batch.hpp b/include/xbox360ps5/memexport_batch.hpp
+--- a/include/xbox360ps5/memexport_batch.hpp
++++ b/include/xbox360ps5/memexport_batch.hpp
+@@ -46,6 +46,7 @@
+ #include <vector>
+ 
+ #include "xenia/gpu/memexport_cpu.h"  // fix 234: ApplyExportsFast, its stores
++#include "xbox360ps5/halo_preset.hpp"  // fix 297
+ 
+ namespace xbox360ps5 {
+ namespace memexport_batch {
+@@ -193,21 +194,34 @@ inline Settings Parse(const char* text, size_t size) {
+ // other title (and no title yet, 0): off. The file, when present, decides alone.
+ #define XBOX360PS5_FIX246_HALO_PRESET 1
+ inline constexpr uint32_t kHaloReachTitle = 0x4D53085B;
++// Fix 297: Halo 4 (4D530919) too (xbox360ps5/halo_preset.hpp).
+ inline Settings PresetFor(uint32_t title_id) {
+   Settings s;
+-  if (title_id == kHaloReachTitle) {
++  if (halo_preset::Applies(title_id)) {
+     s.on = true;
+     s.kick_idle = true;
+   }
+   return s;
+ }
+ inline const char* PresetName(uint32_t title_id) {
+-  return title_id == kHaloReachTitle ? "the preset for Halo: Reach (4D53085B)" : nullptr;
++  return title_id == kHaloReachTitle         ? "the preset for Halo: Reach (4D53085B)"
++         : title_id == halo_preset::kHalo4   ? "the preset for Halo 4 (4D530919, fix 297)"
++                                             : nullptr;
++}
++// Fix 297 (xbox360ps5/memexport_auto.hpp): the settings of the measured profile, for a title
++// without a preset whose heavy memexport pattern was measured (and the player's "Video data
++// batching" not Off): on with fix 243's kick gate, as the Halo presets.
++inline constexpr const char kMeasuredName[] = "the measured profile (fix 297)";
++inline Settings MeasuredSettings() {
++  Settings s;
++  s.on = true;
++  s.kick_idle = true;
++  return s;
+ }
+-// Which settings apply: the file's when it exists (file_text non-null), else the title's preset.
+-// `from` names the source for the switch line.
++// Which settings apply: the file's when it exists (file_text non-null), else the title's preset,
++// else (fix 297) the measured profile when `measured`. `from` names the source for the switch line.
+ inline Settings Choose(const char* file_text, size_t file_size, const char* file_path,
+-                       uint32_t title_id, std::string& from) {
++                       uint32_t title_id, std::string& from, bool measured = false) {
+   if (file_text) {
+     from = file_path;
+     return Parse(file_text, file_size);
+@@ -216,6 +230,10 @@ inline Settings Choose(const char* file_text, size_t file_size, const char* file
+     from = name;
+     return PresetFor(title_id);
+   }
++  if (measured) {
++    from = kMeasuredName;
++    return MeasuredSettings();
++  }
+   from = "the default (no file)";
+   return Settings();
+ }
+diff --git a/include/xbox360ps5/memexport_wait_touch.hpp b/include/xbox360ps5/memexport_wait_touch.hpp
+--- a/include/xbox360ps5/memexport_wait_touch.hpp
++++ b/include/xbox360ps5/memexport_wait_touch.hpp
+@@ -41,6 +41,7 @@
+ #include <vector>
+ 
+ #include "xbox360ps5/memexport_batch.hpp"
++#include "xbox360ps5/halo_preset.hpp"  // fix 297
+ 
+ namespace xbox360ps5::wait_on_touch {
+ 
+@@ -201,11 +202,14 @@ inline Settings LoadSwitch(const char* path, std::string* from) {
+ inline constexpr uint32_t kHaloReachTitle = 0x4D53085B;
+ inline constexpr const char kHaloReachWords[] =
+     "on write-pass all hot pass pass-limit 100000 page-limit 100000 hazard upload";
++// Fix 297: Halo 4 (4D530919) gets the same words (xbox360ps5/halo_preset.hpp).
+ inline const char* PresetWords(uint32_t title_id) {
+-  return title_id == kHaloReachTitle ? kHaloReachWords : nullptr;
++  return halo_preset::Applies(title_id) ? kHaloReachWords : nullptr;
+ }
+ inline const char* PresetName(uint32_t title_id) {
+-  return title_id == kHaloReachTitle ? "the preset for Halo: Reach (4D53085B, fix 282)" : nullptr;
++  return title_id == kHaloReachTitle         ? "the preset for Halo: Reach (4D53085B, fix 282)"
++         : title_id == halo_preset::kHalo4   ? "the preset for Halo 4 (4D530919, fix 297)"
++                                             : nullptr;
+ }
+ inline Settings PresetFor(uint32_t title_id) {
+   const char* const words = PresetWords(title_id);
+diff --git a/include/xbox360ps5/readback_keys.hpp b/include/xbox360ps5/readback_keys.hpp
+--- a/include/xbox360ps5/readback_keys.hpp
++++ b/include/xbox360ps5/readback_keys.hpp
+@@ -17,6 +17,7 @@
+ #include <sstream>
+ #include <string>
+ #include <vector>
++#include "xbox360ps5/halo_preset.hpp"  // fix 297
+ 
+ namespace xbox360ps5::readback_keys {
+ 
+@@ -182,12 +183,15 @@ inline const char* Name(Mode mode) {
+ // defaults. The file, when present, decides alone ("occasional own" in it restores fix 91k's rule).
+ #define XBOX360PS5_FIX284_READBACK_PRESET 1
+ inline constexpr uint32_t kHaloReachTitle = 0x4D53085B;
++// Fix 297: Halo 4 (4D530919) too (xbox360ps5/halo_preset.hpp).
+ inline const char* PresetName(uint32_t title_id) {
+-  return title_id == kHaloReachTitle ? "the preset for title 4D53085B (fix 284)" : nullptr;
++  return title_id == kHaloReachTitle         ? "the preset for title 4D53085B (fix 284)"
++         : title_id == halo_preset::kHalo4   ? "the preset for title 4D530919 (fix 297)"
++                                             : nullptr;
+ }
+ inline Rules PresetFor(uint32_t title_id) {
+   Rules rules;
+-  if (title_id == kHaloReachTitle) rules.occasional_own = false;
++  if (halo_preset::Applies(title_id)) rules.occasional_own = false;
+   return rules;
+ }
+ // Which rules apply: the file's text when a file was found, else the title's preset. `preset`
+diff --git a/include/xbox360ps5/draw_memo.hpp b/include/xbox360ps5/draw_memo.hpp
+--- a/include/xbox360ps5/draw_memo.hpp
++++ b/include/xbox360ps5/draw_memo.hpp
+@@ -38,6 +38,7 @@
+ #include <string>
+ #include <type_traits>
+ #include <vector>
++#include "xbox360ps5/halo_preset.hpp"  // fix 297
+ 
+ namespace xbox360ps5 {
+ namespace draw_memo {
+@@ -132,14 +133,16 @@ inline constexpr uint32_t kHaloReachTitle = 0x4D53085B;
+ #define XBOX360PS5_FIX291_GTA4_MEMO_PRESET 1
+ inline constexpr uint32_t kGtaIvTitle = 0x545407F2;
+ inline constexpr uint32_t kGtaIvPieces = kState | kTargets | kNoop;
++// Fix 297: Halo 4 (4D530919) gets Halo: Reach's pieces (xbox360ps5/halo_preset.hpp).
+ inline const char* PresetName(uint32_t title_id) {
+-  return title_id == kHaloReachTitle ? "the preset for title 4D53085B (fix 284)"
+-         : title_id == kGtaIvTitle   ? "the preset for title 545407F2 (fix 291)"
+-                                     : nullptr;
++  return title_id == kHaloReachTitle                 ? "the preset for title 4D53085B (fix 284)"
++         : title_id == halo_preset::kHalo4           ? "the preset for title 4D530919 (fix 297)"
++         : title_id == kGtaIvTitle                   ? "the preset for title 545407F2 (fix 291)"
++                                                     : nullptr;
+ }
+ inline Settings PresetFor(uint32_t title_id) {
+   Settings s;
+-  if (title_id == kHaloReachTitle) s.pieces = kState | kTargets | kNoop;
++  if (halo_preset::Applies(title_id)) s.pieces = kState | kTargets | kNoop;  // fixes 284, 297
+   if (title_id == kGtaIvTitle) s.pieces = kGtaIvPieces;  // fix 291
+   return s;
+ }
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/async_submit.h
+@@ -33,6 +33,8 @@
+ #include <sstream>
+ #include <string>
+ 
++#include "xbox360ps5/halo_preset.hpp"  // fix 297
++
+ namespace xe {
+ namespace gpu {
+ namespace async_submit {
+@@ -86,10 +88,12 @@ inline int Parse(const std::string& text, Settings& settings) {
+ // frame at 1x and 2.7 ms at 2x (27.2-27.4 down to 24.6-24.7 ms, the picture fine there); no drains
+ // at either scale; mode 2 (128 KiB chunks on the GPU thread, no worker) gained nothing.
+ inline uint32_t PresetMode(uint32_t title_id) {
++  // Halo: Reach (fix 246, with fixes 235 and 243: 1.0.9-work-fix243/244) and Halo 4 (fix 297):
++  // the Halo preset (xbox360ps5/halo_preset.hpp).
++  if (xbox360ps5::halo_preset::Applies(title_id)) return kWorker;
+   switch (title_id) {
+     case 0x545407F2:  // Grand Theft Auto IV
+     case 0x5454082B:  // Red Dead Redemption
+-    case 0x4D53085B:  // Halo: Reach (fix 246, with fixes 235 and 243: 1.0.9-work-fix243/244)
+     case 0x454108E2:  // The Sims 3 (fix 215)
+       return kWorker;
+     default:
+@@ -109,6 +113,15 @@ inline uint32_t ModeFor(uint32_t cvar_mode, uint32_t title_id, bool* from_preset
+   return preset;
+ }
+ 
++// Fix 297 (xbox360ps5/memexport_auto.hpp): the measured profile's mode. `mode` is ModeFor's
++// result: when it is off (the cvar at 0 and no preset) and the title's heavy memexport pattern was
++// measured (`measured`, the player's choice included), the submit worker. A "mode" line in
++// async-submit.txt still wins (Parse, after this). `from_measured` says which.
++inline uint32_t MeasuredMode(uint32_t mode, bool measured, bool* from_measured) {
++  *from_measured = mode == kOff && measured;
++  return *from_measured ? uint32_t(kWorker) : mode;
++}
++
+ // Fix 282: the chunk in force without a "chunk" line in async-submit.txt (Parse, after this, wins
+ // over both): the cvar's when it is not at its default (256 KiB), else the game's preset while
+ // fix 278 defers (`deferring`: on, from its own preset or a file, and not switched off for the
+@@ -118,7 +131,8 @@ inline uint32_t ModeFor(uint32_t cvar_mode, uint32_t title_id, bool* from_preset
+ // which.
+ inline constexpr uint32_t kDefaultChunkKib = 256;
+ inline uint32_t PresetChunk(uint32_t title_id, bool deferring) {
+-  return deferring && title_id == 0x4D53085B ? 64 : 0;  // Halo: Reach (fix 282)
++  // Halo: Reach (fix 282) and Halo 4 (fix 297).
++  return deferring && xbox360ps5::halo_preset::Applies(title_id) ? 64 : 0;
+ }
+ inline uint32_t ChunkFor(uint32_t cvar_chunk_kib, uint32_t title_id, bool deferring,
+                          bool* from_preset) {
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+@@ -65,6 +65,7 @@
+ #include "xbox360ps5/gpu_time.hpp"  // fix 290
+ #endif
+ #include "xbox360ps5/draw_memo.hpp"  // fix 268
++#include "xbox360ps5/memexport_auto.hpp"  // fix 297
+ 
+ namespace xe {
+ namespace gpu {
+@@ -1376,6 +1377,14 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   std::chrono::steady_clock::time_point mt_checked_, mt_summary_, mt_since_;
+   // Fix 278 (GPU thread): wait on the first touch.
+   bool wt_on_ = false;
++  // Fix 297 (xbox360ps5/memexport_auto.hpp, GPU thread): the measured memexport profile, fed by
++  // MemexportBatchRefresh; it applies (batching with kick-idle, async mode 1) where no switch file
++  // or title preset decides and the player's "Video data batching" is not Off.
++  xbox360ps5::memexport_auto::Detector mx_auto_;
++  bool MemexportAutoApplies(uint32_t title_id) const {
++    return mx_auto_.OnFor(title_id) && xbox360ps5::memexport_auto::LoadPlayer() !=
++                                           xbox360ps5::memexport_auto::kPlayerOff;
++  }
+   bool wt_logged_ = false;
+   bool wt_latch_logged_ = false;
+   xbox360ps5::wait_on_touch::Settings wt_file_settings_, wt_settings_;
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -2099,6 +2099,11 @@ void VulkanCommandProcessor::RefreshAsyncSubmitSettings() {
+   bool from_preset = false;
+   const uint32_t title_id = kernel_state_ ? kernel_state_->title_id() : 0;
+   next.mode = async_submit::ModeFor(cvars::gpu_async_submit, title_id, &from_preset);
++  // Fix 297 (memexport_auto.hpp): the measured profile's mode 1 when neither the cvar nor a
++  // preset decides; the file's "mode" line still wins.
++  bool from_measured = false;
++  next.mode =
++      async_submit::MeasuredMode(next.mode, MemexportAutoApplies(title_id), &from_measured);
+   // Fix 282: Halo: Reach's 64 KiB while fix 278 defers (its preset), unless the cvar or a
+   // "chunk" line says otherwise.
+   bool chunk_from_preset = false;
+@@ -2119,6 +2124,7 @@ void VulkanCommandProcessor::RefreshAsyncSubmitSettings() {
+   }
+   if (from_file) {
+     from_preset = false;  // fix 134e: the file's lines, if any, decide
++    from_measured = false;  // fix 297
+   }
+   chunk_from_preset = chunk_from_preset && next.chunk_kib == chunk_before_file;  // fix 282
+   if (async_settings_logged_ && next == async_settings_) {
+@@ -2139,7 +2145,9 @@ void VulkanCommandProcessor::RefreshAsyncSubmitSettings() {
+          next.chunk_kib, next.resolves ? "handed off" : "kept on the GPU thread",
+          (from_file      ? std::string(path)
+           : from_preset  ? fmt::format("the preset for title {:08X} (fix 134e)", title_id)
+-                         : std::string("the settings")) +
++          : from_measured
++              ? std::string(xbox360ps5::memexport_batch::kMeasuredName)  // fix 297
++              : std::string("the settings")) +
+              (chunk_from_preset
+                   ? fmt::format("; chunk from the preset for title {:08X} while fix 278 defers "
+                                 "(fix 282)",
+@@ -10048,13 +10056,33 @@ void VulkanCommandProcessor::MemexportBatchRefresh() {
+   // Fix 246: without the file, the running title's preset (Halo: Reach: on, kick-idle on);
+   // a latch (fix 235) still keeps batching off for the run whatever the source.
+   const uint32_t mb_title = kernel_state_ ? kernel_state_->title_id() : 0;
++  // Fix 297 (memexport_auto.hpp): the running title's learned memexport readbacks and the time
++  // waited for them, measured in windows; its verdict comes after the file and the title's preset
++  // (Choose), unless the player's "Video data batching" is Off. A title with a preset logs nothing.
++  {
++    namespace ma = xbox360ps5::memexport_auto;
++    namespace fc = xbox360ps5::frame_cost;
++    const ma::Counters counters{
++        xbox360ps5::memexport_loss::counters.read_learned.load(std::memory_order_relaxed),
++        fc::totals.wait_ns[fc::kMemexport].load(std::memory_order_relaxed)};
++    const ma::Detector::Event event = mx_auto_.Feed(
++        mb_title, counters, std::chrono::duration<double>(now - mb_start_).count());
++    if (!mb::PresetName(mb_title)) {
++      if (event == ma::Detector::kStarted) {
++        XELOGW("{}", mx_auto_.StartLine());
++      } else if (event == ma::Detector::kOn) {
++        XELOGW("{}", mx_auto_.VerdictLine(ma::LoadPlayer() != ma::kPlayerOff));
++      }
++    }
++  }
++  const bool mb_measured = MemexportAutoApplies(mb_title);  // fix 297
+   if (FILE* file = std::fopen(path, "rb")) {
+     char text[1024] = {};
+     const size_t got = std::fread(text, 1, sizeof(text) - 1, file);
+     std::fclose(file);
+-    next = mb::Choose(text, got, path, mb_title, from);
++    next = mb::Choose(text, got, path, mb_title, from, mb_measured);
+   } else {
+-    next = mb::Choose(nullptr, 0, path, mb_title, from);
++    next = mb::Choose(nullptr, 0, path, mb_title, from, mb_measured);
+   }
+   const double at_s =
+       std::chrono::duration<double>(now - mb_start_).count();
+diff --git a/include/xbox360ps5/launcher.hpp b/include/xbox360ps5/launcher.hpp
+--- a/include/xbox360ps5/launcher.hpp
++++ b/include/xbox360ps5/launcher.hpp
+@@ -102,6 +102,9 @@ struct Settings {
+   int occlusion = 0;            // 0 fast, 1 fake, 2 fast-alt, 3 strict.
+   int readback = 0;             // 0 none, 1 fast, 2 full.
+   int memexport = 0;
++  // Fix 297: the measured memexport profile (memexport_auto.hpp): 0 Automatic (by measuring),
++  // 1 Off (never by measuring; switch files and title presets still apply). Live, per game.
++  int export_batching = 0;
+   int async_shaders = 1;
+   int clear_pages = 0;
+   int released_memory = 0;      // Draws may read guest memory the game has released.
+diff --git a/src/launcher.cpp b/src/launcher.cpp
+--- a/src/launcher.cpp
++++ b/src/launcher.cpp
+@@ -33,6 +33,7 @@
+ #include "xbox360ps5/present_limit.hpp"  // fix 146
+ #include "xbox360ps5/video_mode.hpp"  // fix 140
+ #include "xbox360ps5/draw_memo.hpp"  // fix 292: the player's draw memo choice
++#include "xbox360ps5/memexport_auto.hpp"  // fix 297: the player's measured-profile choice
+ #include "xenia/base/cvar.h"
+ #include "xenia/base/logging.h"
+ #include <algorithm>
+@@ -716,6 +717,11 @@ const std::vector<Option>& Options() {
+        {"Off||feminine", "Fast", "Full (slow)"}},
+       {"memexport", &S::memexport, 1, W::live, 0, true, "Readback of data made by video",
+        "A few games read on the processor data that video writes. It slows the game down; switch it on only if characters or particles are missing.", off_on},
++      // Fix 297: the measured memexport profile (memexport_auto.hpp): batching with kick-idle and
++      // async submission for a game measured with the heavy memexport pattern. Off keeps it away.
++      {"export_batching", &S::export_batching, 1, W::live, 0, true, "Video data batching",
++       "When a game reads data made by video very often and waits for it each time (games like Halo), the emulator measures this for about half a minute and then groups those reads: many more frames. Automatic: switched on by that measurement. Off: never by measuring (Halo: Reach and Halo 4 keep their tested setting). If a game shows missing or flickering objects after its first half minute, switch it off.",
++       {"Automatic", "Off"}},
+       {"async_shaders", &S::async_shaders, 1, W::live, 1, true, "Background shaders",
+        "On: the game does not stop while a new effect is prepared, but the effect may appear a moment later. Experimental: even fewer stops on a first run; objects whose shader is not ready yet appear late instead of as black patches. Off: waits for every effect to be ready, with hitches the first time.",
+        // Binary release patch group 12: a third choice, the experimental mode (the core's
+@@ -1042,6 +1048,8 @@ void Settings::Load() {
+     else if (key == "present_limit" && (value < 0 || value > 4)) {}
+     // Fix 292: an unknown draw memo choice stays Automatic.
+     else if (key == "draw_memo" && (value < 0 || value > 2)) {}
++    // Fix 297: an unknown video data batching choice stays Automatic.
++    else if (key == "export_batching" && (value < 0 || value > 1)) {}
+     else if (const Option* option = FindOption(key))
+       this->*option->field = std::clamp(value, 0, int(option->choices.size()) - 1);
+   }
+@@ -1104,6 +1112,7 @@ void Settings::Apply() const {
+   cvars::render_target_path_vulkan = FsiAtStart() ? "fsi" : "";
+   gpu_diag::read_released_pages = released_memory != 0;
+   xbox360ps5::draw_memo::StorePlayer(draw_memo, draw_memo_own != 0);  // fix 292: read by the GPU thread
++  xbox360ps5::memexport_auto::StorePlayer(export_batching);  // fix 297: read by the GPU thread
+   xe::hid::cvars::vibration = vibration != 0;
+   // Fix 208 (issue #42): scaled radial deadzone, right-stick curve/anti-deadzone, hair triggers
+   // and L1/R1 <-> L2/R2 swap run in DualSenseInput::Submit so Xenia's raw zero-clamp does not
+diff --git a/include/xbox360ps5/option_groups.hpp b/include/xbox360ps5/option_groups.hpp
+--- a/include/xbox360ps5/option_groups.hpp
++++ b/include/xbox360ps5/option_groups.hpp
+@@ -94,6 +94,7 @@ inline constexpr Entry kEntries[] = {
+     {"draw_memo", Group::emulation, nullptr, nullptr},  // fix 292
+     {"readback", Group::emulation, nullptr, nullptr},
+     {"memexport", Group::emulation, nullptr, nullptr},
++    {"export_batching", Group::emulation, nullptr, nullptr},  // fix 297
+     {"async_shaders", Group::emulation, nullptr, nullptr},
+     {"clear_pages", Group::emulation, nullptr, nullptr},
+     {"released_memory", Group::emulation, nullptr, nullptr},
+@@ -213,6 +214,7 @@ inline constexpr TreeEntry kTree[] = {
+     {kMemoryReadback, "released_memory"},
+     {kShadersThreads, "async_shaders"}, {kShadersThreads, "pipeline_threads"}, {kShadersThreads, "threaded_driver"},
+     {kShadersThreads, "draw_memo"},  // fix 292
++    {kShadersThreads, "export_batching"},  // fix 297
+     {kProcessor, "fast_locks"}, {kProcessor, "guest_yield"}, {kProcessor, "fast_dot"}, {kProcessor, "no_promotion"},
+     {kProcessor, "zero_page"},
+ };
+@@ -297,6 +299,7 @@ inline constexpr Brief kBriefs[] = {
+     {"readback", "Lets the game read back what it drew. Some effects need it; it is slower."},
+     {"draw_memo", "Reuses video work between draws for a few more frames."},  // fix 292
+     {"memexport", "Lets the game read data made by video. Fixes missing objects; it is slower."},
++    {"export_batching", "Groups reads of data made by video when a game waits on them a lot."},  // fix 297
+     {"async_shaders", "Prepares new effects in the background: fewer stops, effects may appear late."},
+     {"clear_pages", "A fix for Team Ninja games where characters disappear. It is slower."},
+     {"released_memory", "Draws from memory the game already gave back, so nothing goes missing."},

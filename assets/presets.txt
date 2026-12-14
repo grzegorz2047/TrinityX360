@@ -804,9 +804,13 @@ fast_dot=1
 readback=1
 
 # Halo 4 - https://github.com/xenia-canary/game-compatibility/issues/216 (labels: gpu-readback)
+# Fix 304: 1x resolution scale (draw_scale=0) unless the player sets the game's own. At 2x on
+# 1.0.10 its floor went black and its opening cutscene lost textures or broke into blocks; the
+# render target classes that kept 2x clean left the picture at 1280x720, so 2x gained nothing.
 [4D530919]
 no_promotion=1
 readback=1
+draw_scale=0
 
 # Halo: Combat Evolved Anniversary - https://github.com/xenia-canary/game-compatibility/issues/552
 [4D5309B1]

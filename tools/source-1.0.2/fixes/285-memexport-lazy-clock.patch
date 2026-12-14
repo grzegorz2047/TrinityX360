@@ -1,0 +1,86 @@
+diff --git a/include/xbox360ps5/memexport_batch.hpp b/include/xbox360ps5/memexport_batch.hpp
+--- a/include/xbox360ps5/memexport_batch.hpp
++++ b/include/xbox360ps5/memexport_batch.hpp
+@@ -632,6 +632,42 @@ inline bool AgeDue(const Settings& s, uint64_t first_ns, uint64_t now_ns) {
+   return s.max_age_ms && first_ns && now_ns - first_ns >= uint64_t(s.max_age_ms) * 1000000;
+ }
+ 
++// Fix 285: the clock read only when a decision depends on it. While a batch is pending, the
++// pre-flight (AgeDue) and the draw prologue (KickDue, fix 243's gate) ran on every draw, each
++// reading steady_clock first (Halo: Reach's heavy spot: about 5400 draws a frame). The forms
++// below give exactly the answers of AgeDue, KickDue and KickGateStep, with `clock` (a callable
++// returning NowNs) called only when the answer depends on the time:
++//   AgeDueLazy: only with an age cap ("max-age-ms", 0 by default) and a period open;
++//   KickDue with a clock: only while the submission has exports, fewer than "kick", with
++//     "kick-us" set (no exports yet, or the count reached: no clock);
++//   GateNeedsClock: KickGateStep looks at the time only when a kick is due with "kick-idle on".
++// The draw prologue shares one reading between its decisions, as before.
++#define XBOX360PS5_FIX285_LAZY_CLOCK 1
++inline bool AgeNeedsClock(const Settings& s, uint64_t first_ns) {
++  return s.max_age_ms && first_ns;
++}
++template <typename Clock>
++inline bool AgeDueLazy(const Settings& s, uint64_t first_ns, Clock&& clock) {
++  return AgeNeedsClock(s, first_ns) && AgeDue(s, first_ns, clock());
++}
++inline bool KickNeedsClock(const Settings& s, bool batch_non_empty,
++                           uint32_t exports_in_submission) {
++  if (!batch_non_empty) return false;
++  if (s.kick && exports_in_submission >= s.kick) return false;
++  return s.kick_us && exports_in_submission;
++}
++// KickDue with the time since the submission's end read through `clock` (submission_end_ns is
++// when the last submission ended; the difference is taken as KickDue's caller took it).
++template <typename Clock>
++inline bool KickDue(const Settings& s, bool batch_non_empty, uint32_t exports_in_submission,
++                    uint64_t submission_end_ns, Clock&& clock) {
++  if (!KickNeedsClock(s, batch_non_empty, exports_in_submission)) {
++    return batch_non_empty && s.kick && exports_in_submission >= s.kick;
++  }
++  return KickDue(s, true, exports_in_submission, clock() - submission_end_ns);
++}
++inline bool GateNeedsClock(const Settings& s, bool kick_due) { return kick_due && s.kick_idle; }
++
+ // ---------------------------------------------------------------------------------------------
+ // Verify: today's per-export merges replayed on a snapshot of guest memory taken when each piece
+ // became pending; CPU writes (the guest's bytes that changed since, in dirty units) applied last.
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -5566,8 +5566,8 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+                mb_batch_.Overlaps(index_buffer_info->guest_base & 0x1FFFFFFF,
+                                   uint32_t(index_buffer_info->length))) {
+       preflight = mb::kPreflightIndex;
+-    } else if (mb::AgeDue(mb_settings_, mb_batch_.first_ns(),
+-                          xbox360ps5::frame_cost::NowNs())) {
++    } else if (mb::AgeDueLazy(mb_settings_, mb_batch_.first_ns(),  // fix 285: no age cap, no clock
++                              [] { return xbox360ps5::frame_cost::NowNs(); })) {
+       preflight = mb::kPreflightCap;
+     } else if (!memexport_ranges_.empty()) {
+       // This draw's export decision as far as it can be told before its uploads (fix 30,
+@@ -8806,10 +8806,23 @@ void VulkanCommandProcessor::MemexportBatchBeforeDraw(
+   if (mb_batch_.empty() || !submission_open_) {
+     return;
+   }
+-  const uint64_t now = xbox360ps5::frame_cost::NowNs();
++  // Fix 285: the clock is read only when the kick's time test or the gate needs it, at most
++  // once a draw (the same answers as reading it first).
++  uint64_t now = 0;
++  bool now_read = false;
++  auto clock = [&]() -> uint64_t {
++    if (!now_read) {
++      now = xbox360ps5::frame_cost::NowNs();
++      now_read = true;
++    }
++    return now;
++  };
+   const bool kick_due = mb::KickDue(mb_settings_, true, mb_exports_in_submission_,
+-                                    now - mb_submission_end_ns_) &&
++                                    mb_submission_end_ns_, clock) &&
+                         CanEndSubmissionImmediately();
++  if (mb::GateNeedsClock(mb_settings_, kick_due)) {
++    clock();
++  }
+   // Fix 243: with "kick-idle on" the kick waits until the GPU ran the earlier submissions
+   // (asking at most every 100 us); ending a submission behind running work blocks this thread
+   // in vkQueueSubmit.

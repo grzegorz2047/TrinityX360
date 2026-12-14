@@ -66,6 +66,16 @@ std::string Read(const std::string& path) {
 namespace rs = xe::gpu::vulkan::readback_slots;
 constexpr uint32_t kLength = 49152;
 
+// "auto" as fix 233 made it, at most 8 slots a key: since fix 299 (cap 32, check-resolve-slots-32)
+// that is "max 8" in resolve-slots.txt, choice for choice.
+rs::SlotSwitch Auto233() {
+  rs::SlotSwitch s;
+#if defined(XBOX360PS5_FIX299_RESOLVE_SLOTS_32)
+  s.cap = rs::kLegacyMaxCount;
+#endif
+  return s;
+}
+
 // One key's state, as ReadbackBuffer keeps it (fix 35/91/233 fields).
 struct Key {
   uint64_t submissions[rs::kMaxCount] = {};
@@ -170,7 +180,7 @@ Stats Run(uint32_t keys, uint32_t passes, const rs::SlotSwitch* sw, uint64_t fra
 }
 
 void CheckSimulation() {
-  const rs::SlotSwitch automatic;
+  const rs::SlotSwitch automatic = Auto233();
   rs::SlotSwitch four;
   four.automatic = false;
   four.fixed = 4;
@@ -265,7 +275,7 @@ void CheckSimulation() {
 }
 
 void CheckBudget() {
-  const rs::SlotSwitch automatic;
+  const rs::SlotSwitch automatic = Auto233();
   // A 3.3 MiB key with 7 passes wants 4 extra slots (13 MiB): two fit in 32 MiB, the third not.
   const uint64_t big = 3391488;
   uint64_t reserved = 0;
@@ -282,7 +292,8 @@ void CheckBudget() {
   Expect(rs::Grant(5, 5, 100, r, 1000, refused) == 5 && r == 100, "no raise when enough");
   Expect(rs::Grant(5, 8, 400, r, 1000, refused) == 5 && r == 100 && refused, "all or nothing");
   Expect(rs::Grant(5, 4, 100, r, 1000, refused) == 5 && r == 100 && !refused, "never shrinks");
-  Expect(rs::Grant(4, 12, 1, r, 1000, refused) == rs::kMaxCount, "at most kMaxCount");
+  Expect(rs::Grant(4, rs::kMaxCount + 4, 1, r, 1000, refused) == rs::kMaxCount,
+         "at most kMaxCount");
   Expect(rs::Reserved(5, 100) == 100 && rs::Reserved(4, 100) == 0 && rs::Reserved(8, 3) == 12,
          "the bytes given back with a key");
   Expect(rs::InUse(8, 5) == 5 && rs::InUse(5, 8) == 5 && rs::InUse(2, 4) == 4, "slots in use");
@@ -405,7 +416,7 @@ LagStats RunLag(uint32_t passes, const rs::SlotSwitch* sw, uint32_t lag, bool ru
 }
 
 void CheckLate() {
-  const rs::SlotSwitch automatic;
+  const rs::SlotSwitch automatic = Auto233();
   rs::SlotSwitch four;
   four.automatic = false;
   four.fixed = 4;
@@ -449,7 +460,7 @@ void CheckLate() {
 }
 
 void CheckLiveSwitch() {
-  rs::SlotSwitch automatic, four;
+  rs::SlotSwitch automatic = Auto233(), four;
   four.automatic = false;
   four.fixed = 4;
   Key a, b;
@@ -492,7 +503,8 @@ void CheckParser() {
   Expect(parse("4\r\n", def).fixed == 4 && parse("  6  ", def).fixed == 6, "CRLF and blanks");
   Expect(parse("auto", fixed6).automatic, "\"auto\"");
   Expect(parse("AUTO\r\n", fixed6).automatic, "case does not matter");
-  Expect(parse("2", def).fixed == 4 && parse("99", def).fixed == 8, "clamped to 4..8");
+  Expect(parse("2", def).fixed == 4 && parse("99", def).fixed == rs::kMaxCount,
+         "clamped to 4..kMaxCount");
   Expect(parse("# 4\nauto # was 4", fixed6).automatic, "comments");
   Expect(parse("5\nauto\n7", def).fixed == 7, "the last word decides");
   Expect(parse("", fixed6) == fixed6 && parse("# nothing\n", fixed6) == fixed6, "empty keeps");
@@ -500,7 +512,8 @@ void CheckParser() {
   Expect(odd.automatic && bad == 2, "words not understood are counted and skipped");
   Expect(parse("12345", fixed6, &bad) == fixed6 && bad == 1, "a long number is not understood");
   Expect(rs::Wanted(fixed6, 1) == 6 && rs::Wanted(def, 1) == 4 && rs::Wanted(def, 4) == 5 &&
-             rs::Wanted(def, 20) == 8,
+             rs::Wanted(Auto233(), 20) == 8 &&
+             rs::Wanted(def, 20) == std::min<uint32_t>(21, rs::kMaxCount),
          "Wanted");
   Expect(rs::MissReason(4, 4) == rs::Miss::kSlotsShort &&
              rs::MissReason(3, 4) == rs::Miss::kFirstOfPass &&

@@ -1,0 +1,14 @@
+diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
+--- a/src/canary_game_main.cpp
++++ b/src/canary_game_main.cpp
+@@ -4768,7 +4768,9 @@ int main(int argc, char** argv) {
+                     global.Save();
+                   }
+                   if (option.field == &xbox360ps5::Settings::touchpad_menu) trigger_was = true;
+-                  XELOGW("Guide: {} set to {} at {:.1f} FPS, kept for {}", option.key, option.choices[size_t(value)], fps,
++                  // Fix 292c: the choice without its "||context" ("Off||plural" -> "Off"), as the interface shows it in English.
++                  XELOGW("Guide: {} set to {} at {:.1f} FPS, kept for {}", option.key,
++                         xbox360ps5::SourceUiText(option.choices[size_t(value)]), fps,
+                          for_game ? settings_title : std::string("every game"));
+                   // Fix 149: an Emulation (advanced) option changes how the game runs: the warning over the list.
+                   if (option.category == xbox360ps5::option_groups::kEmulation) {

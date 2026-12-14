@@ -1,0 +1,208 @@
+diff --git a/include/xbox360ps5/draw_memo.hpp b/include/xbox360ps5/draw_memo.hpp
+--- a/include/xbox360ps5/draw_memo.hpp
++++ b/include/xbox360ps5/draw_memo.hpp
+@@ -21,7 +21,8 @@
+ //
+ // The switch: draw-memo.txt in the title folder, read at most once a second; absent = all off.
+ // Words: "state" (this fix), "textures" (fix 269), "targets" (fix 270), "noop" (fix 271),
+-// "all"/"on"/"1" (every piece this build has, textures too), "off"/"0".
++// "all"/"on"/"1" (every piece this build has, textures too), "off"/"0". Without the file, the
++// player's option (fix 292) and then the title's preset (fixes 284, 291) decide.
+ // Every 30 s, while a piece is on, a line counts hits, misses and generation moves.
+ // No Xenia headers: tools/check-draw-memo.cpp drives it.
+ #pragma once
+@@ -29,6 +30,7 @@
+ #define XBOX360PS5_DRAW_MEMO_TEXTURES 1  // fix 269
+ #define XBOX360PS5_DRAW_MEMO_TARGETS 1  // fix 270
+ #define XBOX360PS5_DRAW_MEMO_NOOP 1  // fix 271
++#include <atomic>  // fix 292
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstdio>
+@@ -142,6 +144,72 @@ inline Settings PresetFor(uint32_t title_id) {
+   return s;
+ }
+ 
++// Fix 292: the player's choice, the option "Draw shortcuts" on the Emulation (advanced) page
++// (general and per game): Automatic (the default: the title's preset when it has one, else off),
++// Off, or On with the recommended pieces, state, targets and noop. Never textures: in GTA IV fix
++// 269 cost about +90 ms/s of texture time and was a net loss. Settings::Apply stores the choice
++// here, also while a game runs (the guide and the web page apply a change at once), and
++// DrawMemoRefresh reads it at most once a second, so a change takes effect live. The order:
++// draw-memo.txt (the test switch) first, then the player's choice, then the title's preset, then
++// off.
++#define XBOX360PS5_FIX292_DRAW_MEMO_OPTION 1
++enum PlayerChoice : int { kPlayerAutomatic = 0, kPlayerOff = 1, kPlayerOn = 2 };
++inline constexpr uint32_t kRecommendedPieces = kState | kTargets | kNoop;
++struct PlayerSetting {
++  int choice = kPlayerAutomatic;
++  bool own = false;  // the game's own value (or its preset), not the general one
++};
++// The choice in the low byte and "the game's own" in bit 8, in one word, so the GPU thread never
++// sees half of a change.
++inline std::atomic<int> player_setting{0};
++inline int PackPlayer(int choice, bool own) { return (choice & 0xFF) | (own ? 0x100 : 0); }
++inline PlayerSetting UnpackPlayer(int packed) {
++  PlayerSetting p;
++  p.choice = packed & 0xFF;
++  p.own = (packed & 0x100) != 0;
++  return p;
++}
++inline void StorePlayer(int choice, bool own) {
++  player_setting.store(PackPlayer(choice, own), std::memory_order_relaxed);
++}
++inline PlayerSetting LoadPlayer() {
++  return UnpackPlayer(player_setting.load(std::memory_order_relaxed));
++}
++// The source the line names, or nullptr for Automatic (and any unknown value): then the title's
++// preset decides. String literals, so DrawMemoRefresh can compare sources by pointer.
++inline const char* PlayerSourceName(const PlayerSetting& p) {
++  if (p.choice == kPlayerOff) return p.own ? "the game's setting (Off)" : "the general setting (Off)";
++  if (p.choice == kPlayerOn)
++    return p.own ? "the game's setting (On, recommended parts)"
++                 : "the general setting (On, recommended parts)";
++  return nullptr;
++}
++inline Settings PlayerPieces(const PlayerSetting& p) {
++  Settings s;
++  if (p.choice == kPlayerOn) s.pieces = kRecommendedPieces;
++  return s;
++}
++// The whole order in one place (DrawMemoRefresh follows it branch by branch; the host check
++// tools/check-draw-memo-option.cpp drives this and reads the tree's order).
++inline Settings Choose(bool file_found, const char* file_text, size_t file_size,
++                       const char* file_path, const PlayerSetting& player, uint32_t title_id,
++                       const char** from) {
++  if (file_found) {
++    *from = file_path;
++    return Parse(file_text, file_size);
++  }
++  if (const char* name = PlayerSourceName(player)) {
++    *from = name;
++    return PlayerPieces(player);
++  }
++  if (const char* preset = PresetName(title_id)) {
++    *from = preset;
++    return PresetFor(title_id);
++  }
++  *from = "the default (no file)";
++  return Settings();
++}
++
+ inline std::string Describe(const Settings& s, const char* from, double at_s) {
+   std::string on, off;
+   for (const PieceWord& p : PieceWords()) {
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -8860,12 +8860,18 @@ void VulkanCommandProcessor::DrawMemoRefresh() {
+   dm::Settings next;
+   const char* from = "the default (no file)";
+   const uint32_t title_id = kernel_state_ ? kernel_state_->title_id() : 0;  // fix 284
++  // Fix 292: the player's choice (the "Draw shortcuts" option, stored by Settings::Apply, also
++  // while the game runs) comes after the file and before the title's preset (dm::Choose's order).
++  const dm::PlayerSetting player = dm::LoadPlayer();  // fix 292
+   if (FILE* file = std::fopen(path, "rb")) {
+     char text[512] = {};
+     const size_t got = std::fread(text, 1, sizeof(text) - 1, file);
+     std::fclose(file);
+     next = dm::Parse(text, got);
+     from = path;
++  } else if (const char* chosen = dm::PlayerSourceName(player)) {
++    next = dm::PlayerPieces(player);  // fix 292: Off, or On with state, targets and noop
++    from = chosen;
+   } else if (const char* preset = dm::PresetName(title_id)) {
+     next = dm::PresetFor(title_id);  // fix 284: without a file, the title's preset
+     from = preset;
+diff --git a/include/xbox360ps5/launcher.hpp b/include/xbox360ps5/launcher.hpp
+--- a/include/xbox360ps5/launcher.hpp
++++ b/include/xbox360ps5/launcher.hpp
+@@ -105,6 +105,11 @@ struct Settings {
+   int async_shaders = 1;
+   int clear_pages = 0;
+   int released_memory = 0;      // Draws may read guest memory the game has released.
++  // Fix 292: the draw memo (draw_memo.hpp): 0 Automatic (the title's preset, else off), 1 Off,
++  // 2 On (state, targets, noop). Live, per game. draw_memo_own is not an option: ForGame sets it
++  // when the game's own value (or its preset's) is in force, for the source the log line names.
++  int draw_memo = 0;
++  int draw_memo_own = 0;
+   int guest_yield = 0;          // The guest's pause instruction gives the CPU away.
+   int threaded_driver = 0;      // The driver records commands on a worker thread (a test).
+   int pipeline_threads = 0;     // Threads that compile pipelines: 0 automatic, then 2, 4, 6.
+diff --git a/src/launcher.cpp b/src/launcher.cpp
+--- a/src/launcher.cpp
++++ b/src/launcher.cpp
+@@ -32,6 +32,7 @@
+ #include "xbox360ps5/stick_tuning.hpp"  // fix 208: the DualSense dead zones, curve and triggers
+ #include "xbox360ps5/present_limit.hpp"  // fix 146
+ #include "xbox360ps5/video_mode.hpp"  // fix 140
++#include "xbox360ps5/draw_memo.hpp"  // fix 292: the player's draw memo choice
+ #include "xenia/base/cvar.h"
+ #include "xenia/base/logging.h"
+ #include <algorithm>
+@@ -705,6 +706,11 @@ const std::vector<Option>& Options() {
+       {"occlusion", &S::occlusion, 1, W::start, 0, true, "Visibility queries",
+        "How the emulator answers when a game asks whether an object is visible (sun glare, hidden objects). Fast: asks video without waiting. Fake: answers without asking, lighter, some effects may be wrong. Strict: waits for the answer, slower.",
+        {"Fast", "Fake (lighter)", "Fast, alternative", "Strict (slower)"}},
++      // Fix 292: the draw memo for the player (fixes 268, 270 and 271; never 269's texture
++      // bindings). Automatic keeps the title's preset (fixes 284, 291); draw-memo.txt still wins.
++      {"draw_memo", &S::draw_memo, 1, W::live, 0, true, "Draw shortcuts",
++       "The video thread reuses its work from the previous draw while nothing has changed. It can give a few more frames in busy games (GTA IV: about 3 more at 2x). Automatic: on for the games it was tested with, off for the others. If a game shows flickering or missing objects, switch it off.",
++       {"Automatic", "Off||plural", "On (recommended parts)"}},
+       {"readback", &S::readback, 1, W::live, 0, true, "Image readback by the game",
+        "Some games read the drawn picture back (save thumbnails, some effects). Off is fastest. Use Fast or Full only if a game shows black pictures or missing effects.",
+        {"Off||feminine", "Fast", "Full (slow)"}},
+@@ -924,6 +930,9 @@ GameOverrides GamePreset(const std::string& title_id) {
+ }
+ Settings ForGame(const Settings& general, const std::string& title_id, const GameOverrides& own) {
+   auto effective = WithOverrides(WithOverrides(general, GamePreset(title_id)), own);
++  // Fix 292: whether the draw memo choice is the game's own (or its preset's), for the log line.
++  effective.draw_memo_own =
++      own.count("draw_memo") || GamePreset(title_id).count("draw_memo") ? 1 : 0;
+   // Fix 163: Automatic is 2x, or 1x for a game 2x did not suit (its verdict); the launcher (no
+   // game) is at 2x, so a game with a verdict starts again at 1x (a start option).
+   effective.draw_scale = xbox360ps5::auto_scale::Resolve(
+@@ -1031,6 +1040,8 @@ void Settings::Load() {
+     else if (key == "scanlines" && (value < 0 || value > 2)) {}
+     // Fix 146: an unknown frame rate limit is Automatic too.
+     else if (key == "present_limit" && (value < 0 || value > 4)) {}
++    // Fix 292: an unknown draw memo choice stays Automatic.
++    else if (key == "draw_memo" && (value < 0 || value > 2)) {}
+     else if (const Option* option = FindOption(key))
+       this->*option->field = std::clamp(value, 0, int(option->choices.size()) - 1);
+   }
+@@ -1092,6 +1103,7 @@ void Settings::Apply() const {
+   // fragment shader interlock; the pipeline storage then keeps its .fbo name.
+   cvars::render_target_path_vulkan = FsiAtStart() ? "fsi" : "";
+   gpu_diag::read_released_pages = released_memory != 0;
++  xbox360ps5::draw_memo::StorePlayer(draw_memo, draw_memo_own != 0);  // fix 292: read by the GPU thread
+   xe::hid::cvars::vibration = vibration != 0;
+   // Fix 208 (issue #42): scaled radial deadzone, right-stick curve/anti-deadzone, hair triggers
+   // and L1/R1 <-> L2/R2 swap run in DualSenseInput::Submit so Xenia's raw zero-clamp does not
+diff --git a/include/xbox360ps5/option_groups.hpp b/include/xbox360ps5/option_groups.hpp
+--- a/include/xbox360ps5/option_groups.hpp
++++ b/include/xbox360ps5/option_groups.hpp
+@@ -91,6 +91,7 @@ inline constexpr Entry kEntries[] = {
+     {"dynamic_buffers", Group::emulation, nullptr, nullptr},
+     {"memory_window", Group::emulation, nullptr, nullptr},
+     {"occlusion", Group::emulation, nullptr, nullptr},
++    {"draw_memo", Group::emulation, nullptr, nullptr},  // fix 292
+     {"readback", Group::emulation, nullptr, nullptr},
+     {"memexport", Group::emulation, nullptr, nullptr},
+     {"async_shaders", Group::emulation, nullptr, nullptr},
+@@ -211,6 +212,7 @@ inline constexpr TreeEntry kTree[] = {
+     {kMemoryReadback, "readback"}, {kMemoryReadback, "memexport"}, {kMemoryReadback, "clear_pages"},
+     {kMemoryReadback, "released_memory"},
+     {kShadersThreads, "async_shaders"}, {kShadersThreads, "pipeline_threads"}, {kShadersThreads, "threaded_driver"},
++    {kShadersThreads, "draw_memo"},  // fix 292
+     {kProcessor, "fast_locks"}, {kProcessor, "guest_yield"}, {kProcessor, "fast_dot"}, {kProcessor, "no_promotion"},
+     {kProcessor, "zero_page"},
+ };
+@@ -293,6 +295,7 @@ inline constexpr Brief kBriefs[] = {
+     {"dynamic_buffers", "Lighter tracking of data the game rewrites all the time. Off only to compare."},
+     {"memory_window", "How much memory is sent to video again after the game writes to it."},
+     {"readback", "Lets the game read back what it drew. Some effects need it; it is slower."},
++    {"draw_memo", "Reuses video work between draws for a few more frames."},  // fix 292
+     {"memexport", "Lets the game read data made by video. Fixes missing objects; it is slower."},
+     {"async_shaders", "Prepares new effects in the background: fewer stops, effects may appear late."},
+     {"clear_pages", "A fix for Team Ninja games where characters disappear. It is slower."},

@@ -1,0 +1,55 @@
+diff --git a/include/xbox360ps5/option_groups.hpp b/include/xbox360ps5/option_groups.hpp
+--- a/include/xbox360ps5/option_groups.hpp
++++ b/include/xbox360ps5/option_groups.hpp
+@@ -388,6 +388,18 @@ inline constexpr const char* kGuideChanged = "Changed for this game. Too fast or
+ inline constexpr float kChangedSeconds = 8.0f;
+ // The time left for kGuideChanged after a frame of `dt` seconds.
+ inline float ChangedLeft(float left, float dt) { return left > dt ? left - dt : 0.0f; }
++// Fix 292b: where kGuideChanged's banner goes, as its bottom edge (guide units, 60 high). Over the
++// list's bottom (list_bottom - 10) as before, unless the focused row would be under it there (the
++// last row of a page, e.g. "Draw shortcuts" at 14/14, where the user could not see its label and
++// value): then over the list's top, under the tab bar. Every page and row, not one option.
++#define XBOX360PS5_FIX292B_GUIDE 1
++inline constexpr float kChangedHeight = 60.0f;
++inline float ChangedBannerBottom(float list_top, float list_bottom, bool row_focus, float focus_top,
++                                 float focus_bottom) {
++  const float low = list_bottom - 10.0f, high = low - kChangedHeight;
++  if (row_focus && focus_bottom > high && focus_top < low) return list_top + 10.0f + kChangedHeight;
++  return low;
++}
+ 
+ }  // namespace xbox360ps5::option_groups
+ 
+diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
+--- a/src/canary_game_main.cpp
++++ b/src/canary_game_main.cpp
+@@ -1375,11 +1375,15 @@ class Guide final : public xe::ui::ImGuiDialog {
+     state_.group_changed = xbox360ps5::option_groups::ChangedLeft(state_.group_changed, frame_time);
+     if (state_.group_changed > 0.0f) {
+       const int a = int(255 * std::min(1.0f, state_.group_changed / 0.5f));
++      // Fix 292b: over the list's bottom, or over its top while the focused row is where it would go.
++      const bool focus_listed = row_focus && state_.row >= first_row && state_.row < last_row;
++      const float banner_bottom = xbox360ps5::option_groups::ChangedBannerBottom(
++          list_top, bottom, focus_listed, focus_target, focus_target + 62);
+       // Fix 149b: one short line, large.
+-      list->AddRectFilled(at(left + 24, bottom - 70), at(right - 24, bottom - 10), fade(255, 214, 120, a), 12 * scale);
+-      list->AddRect(at(left + 24, bottom - 70), at(right - 24, bottom - 10), fade(150, 90, 0, a), 12 * scale, 0, 2.0f * scale);
+-      list->AddText(large, 32 * scale, at(left + 46, bottom - 59), fade(150, 90, 0, a), "!");
+-      list->AddText(large, 30 * scale, at(left + 78, bottom - 57), fade(60, 44, 10, a), Tr(xbox360ps5::option_groups::kGuideChanged));
++      list->AddRectFilled(at(left + 24, banner_bottom - 60), at(right - 24, banner_bottom), fade(255, 214, 120, a), 12 * scale);
++      list->AddRect(at(left + 24, banner_bottom - 60), at(right - 24, banner_bottom), fade(150, 90, 0, a), 12 * scale, 0, 2.0f * scale);
++      list->AddText(large, 32 * scale, at(left + 46, banner_bottom - 49), fade(150, 90, 0, a), "!");
++      list->AddText(large, 30 * scale, at(left + 78, banner_bottom - 47), fade(60, 44, 10, a), Tr(xbox360ps5::option_groups::kGuideChanged));
+     }
+     {
+       // Fix 115d: "row / rows" on the tab bar, left of R1, large and light on the dark bar, the same
+@@ -4756,6 +4760,9 @@ int main(int argc, char** argv) {
+                   if (for_game) {
+                     overrides[option.key] = value;
+                     xbox360ps5::SaveGameOverrides(settings_title, overrides);
++                    // Fix 292b: this change skips ForGame, which marks the game's own draw memo
++                    // choice; the draw memo's line would name the general setting instead.
++                    if (option.field == &xbox360ps5::Settings::draw_memo) settings.draw_memo_own = 1;
+                   } else {
+                     global.*option.field = value;
+                     global.Save();

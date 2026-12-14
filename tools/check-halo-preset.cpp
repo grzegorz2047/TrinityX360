@@ -147,8 +147,8 @@ void CheckTree() {
   const std::string refresh = Body(vk, "void VulkanCommandProcessor::MemexportBatchRefresh() {");
   InOrder(refresh,
           {"const uint32_t mb_title = kernel_state_ ? kernel_state_->title_id() : 0;",
-           "if (FILE* file = std::fopen(path, \"rb\")) {", "next = mb::Choose(text, got, path, mb_title, from);",
-           "} else {", "next = mb::Choose(nullptr, 0, path, mb_title, from);", "mb::Describe(mb_settings_",
+           "if (FILE* file = std::fopen(path, \"rb\")) {", "next = mb::Choose(text, got, path, mb_title, from",  // fix 297 may add its verdict
+           "} else {", "next = mb::Choose(nullptr, 0, path, mb_title, from", "mb::Describe(mb_settings_",
            "mb_latch_.set.load"},
           "the switch file first, else the running title's preset, logged with the latch");
   Expect(refresh.find("mb::Parse(") == std::string::npos, "(d) no second way to the settings");

@@ -1,0 +1,61 @@
+diff --git a/include/xbox360ps5/auto_scale.hpp b/include/xbox360ps5/auto_scale.hpp
+--- a/include/xbox360ps5/auto_scale.hpp
++++ b/include/xbox360ps5/auto_scale.hpp
+@@ -37,6 +37,7 @@
+ #include <algorithm>
+ #include <cstdint>
+ #include <cstdio>
++#include <map>
+ #include <string>
+ #include <vector>
+ 
+@@ -55,6 +56,26 @@ inline constexpr double kGpuLimitBusy = 0.70;   // fix 217: the host GPU busy th
+ inline constexpr double kGpuLimitWaits = 0.40;  // fix 217: or the GPU thread waiting for the GPU
+ inline constexpr double kGpuLimitSync = 0.25;   // fix 217: or waiting for readbacks and queries
+ 
++// Fix 304: the draw_scale a game starts from and where it came from, for the start line: the game's
++// own setting, else its preset (GamePreset: the built-in table, then assets/presets.txt), else the
++// general setting. ForGame applies them in that order; the start line used to name only "own" or
++// "general", so a preset's choice was logged as the general one. Any game's preset may ask for 1x
++// (draw_scale=0), even under a general 2x or Automatic; a player's own choice for the game still wins.
++// Halo 4 (4D530919) is the first: its preset is 1x (assets/presets.txt). At 2x on 1.0.10 its floor
++// went black, the class list that fixed it (fix 302, dropped) garbled the opening cutscene, plain 2x
++// lost textures there, and the list that kept it clean left the picture at 1280x720 anyway.
++#define XBOX360PS5_SCALE_FROM_PRESET 1  // fix 304 (the host checks look for it)
++struct Chosen {
++  int choice = kAutomatic;
++  const char* from = "the general setting";
++};
++inline Chosen ChosenScale(const std::map<std::string, int>& own, const std::map<std::string, int>& preset,
++                          int general) {
++  if (const auto it = own.find("draw_scale"); it != own.end()) return {it->second, "the game's own setting"};
++  if (const auto it = preset.find("draw_scale"); it != preset.end()) return {it->second, "the game's preset"};
++  return {general, "the general setting"};
++}
++
+ // The choice a game runs with (0 1x, 1 2x) and why, for the start line.
+ struct Start {
+   int choice = 0;
+diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
+--- a/src/canary_game_main.cpp
++++ b/src/canary_game_main.cpp
+@@ -4378,15 +4378,16 @@ int main(int argc, char** argv) {
+         // Fix 163: the scale this game runs at and why; Automatic at 2x is watched (memory, speed).
+         if (!status) {
+           namespace as = xbox360ps5::auto_scale;
+-          const auto own_draw = overrides.find("draw_scale");
+-          const int chosen_scale = own_draw != overrides.end() ? own_draw->second : global.draw_scale;
++          // Fix 304: own, else the game's preset, else general (as ForGame), and which one it was.
++          const as::Chosen chosen = as::ChosenScale(overrides, xbox360ps5::GamePreset(settings_title), global.draw_scale);
++          const int chosen_scale = chosen.choice;
+           const std::string verdict =
+               chosen_scale == as::kAutomatic ? xbox360ps5::ScaleVerdict(settings_title) : std::string();
+           const as::Start start = as::Resolve(chosen_scale, settings_title, as::SaysOneX(verdict));
+           const uint32_t running = xbox360ps5::resolution_scale::ScaleForChoice(started.draw_scale);
+           XELOGW("Resolution scale (fix 163): {} runs at {}x: {} ({}){}{}",
+                  settings_title.empty() ? std::string("no identified title") : settings_title, running, start.why,
+-                 own_draw != overrides.end() ? "the game's own setting" : "the general setting",
++                 chosen.from,
+                  verdict.empty() ? std::string()
+                                  : "; verdict: " + verdict +
+                                        (as::OldSpeedVerdict(verdict) ? " (fix 163's rule before fix 217: not used)" : ""),

@@ -1,0 +1,87 @@
+diff --git a/.deps/xenia-canary/src/xenia/gpu/command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/command_processor.cc
+@@ -27,6 +27,7 @@
+ #include "xenia/gpu/texture_info.h"
+ #include "xenia/gpu/xenos_zpd_report.h"
+ #include "xbox360ps5/frame_cost.hpp"  // fix 49
++#include "xbox360ps5/ring_reinit.hpp"  // fix 274
+ #include "xenia/kernel/kernel_state.h"
+ #include "xenia/kernel/user_module.h"
+ #if !defined(NDEBUG)
+@@ -541,12 +542,17 @@ void CommandProcessor::ShutdownContext() {
+ }
+ 
+ void CommandProcessor::InitializeRingBuffer(uint32_t ptr, uint32_t size_log2) {
+-  read_ptr_index_ = 0;
+-  primary_buffer_ptr_ = ptr;
+-  primary_buffer_size_ = uint32_t(1) << (size_log2 + 3);
+-
+-  std::memset(kernel_state_->memory()->TranslatePhysical(primary_buffer_ptr_),
+-              0, primary_buffer_size_);
++  // Fix 274 (Xenia Edge bc33e74f3e5): the worker is held (0xBAADF00D) until both pointers
++  // are back at the start of the new ring; before, only the read pointer was reset, and a
++  // ring initialized again while idle had the cleared ring executed up to the old write
++  // pointer.
++  xbox360ps5::ring_reinit::Reinitialize(write_ptr_index_, read_ptr_index_, [&] {
++    primary_buffer_ptr_ = ptr;
++    primary_buffer_size_ = uint32_t(1) << (size_log2 + 3);
++
++    std::memset(kernel_state_->memory()->TranslatePhysical(primary_buffer_ptr_),
++                0, primary_buffer_size_);
++  });
+ }
+ 
+ void CommandProcessor::EnableReadPointerWriteBack(uint32_t ptr,
+diff --git a/include/xbox360ps5/ring_reinit.hpp b/include/xbox360ps5/ring_reinit.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/ring_reinit.hpp
+@@ -0,0 +1,47 @@
++// SPDX-License-Identifier: BSD-3-Clause
++// Fix 274: the GPU ring buffer's pointers when a title initializes the ring again, ported from
++// Xenia Edge (has207/xenia-edge bc33e74f3e5, "Reset the write pointer when the ring buffer is
++// reinitialized"). Portions Copyright Ben Vanik and the Xenia / Xenia Edge authors, released
++// under the BSD 3-Clause license (see .deps/xenia-canary/LICENSE). CommandProcessor itself
++// cannot be built on the host, so the sequence sits here and tools/check-gpu-ring-reinit.cpp
++// runs it.
++#ifndef XBOX360PS5_RING_REINIT_HPP_
++#define XBOX360PS5_RING_REINIT_HPP_
++
++#include <cstdint>
++
++namespace xbox360ps5 {
++namespace ring_reinit {
++
++// The write pointer value that holds CommandProcessor::WorkerThreadMain: it waits while the
++// write pointer is this or equals the read pointer (command_processor.cc's wait loop).
++inline constexpr uint32_t kHoldWorker = 0xBAADF00Du;
++
++// The worker's test, as its loop has it: true while it has nothing to execute.
++inline bool WorkerWaits(uint32_t read_ptr_index, uint32_t write_ptr_index) {
++  return write_ptr_index == kHoldWorker || read_ptr_index == write_ptr_index;
++}
++
++// VdInitializeRingBuffer -> CommandProcessor::InitializeRingBuffer. Before fix 274 only the
++// read pointer went back to 0: a title that initialized its ring again while the worker was
++// idle (read == write == X) left the write pointer at X, so the worker executed the freshly
++// cleared ring from 0 up to X, and its read pointer was out of step with the title's writes
++// from then on. Now the worker is held (kHoldWorker) while the ring is set up and cleared, and
++// both pointers start again at 0. On the first initialization the write pointer is already 0
++// (the constructor's), so nothing changes there.
++//   write_ptr_index: std::atomic<uint32_t> (the worker reads it);
++//   read_ptr_index:  the worker's read pointer;
++//   set_up_ring:     sets the ring's address and size and clears it.
++template <typename WriteIndex, typename ReadIndex, typename SetUpRing>
++void Reinitialize(WriteIndex& write_ptr_index, ReadIndex& read_ptr_index,
++                  SetUpRing&& set_up_ring) {
++  write_ptr_index = kHoldWorker;
++  read_ptr_index = 0;
++  set_up_ring();
++  write_ptr_index = 0;
++}
++
++}  // namespace ring_reinit
++}  // namespace xbox360ps5
++
++#endif  // XBOX360PS5_RING_REINIT_HPP_

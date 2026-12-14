@@ -1,0 +1,214 @@
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -5765,12 +5765,43 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+       regs, normalized_depth_control, normalized_color_mask, frame_current_);
+ 
+   draw_timer.Mark(fc::kDrawPrimitive);  // fix 73
++  // Fix 270: the render-target cache's Update again for the same draw state is skipped (its
++  // transfers, transitions, render pass and framebuffer are what the last Update left), on the
++  // host render-target path with clipping on (xbox360ps5/draw_memo.hpp).
++  bool targets_memo = false;
++  auto targets_key = xbox360ps5::draw_memo::ZeroKey<DrawMemoTargetsKey>();
++  if (draw_memo_settings_.on(xbox360ps5::draw_memo::kTargets)) {
++    targets_memo = xbox360ps5::draw_memo::TargetsUpdateSkippable(
++        render_target_cache_->GetPath() ==
++            RenderTargetCache::Path::kHostRenderTargets,
++        regs.Get<reg::PA_CL_CLIP_CNTL>().clip_disable != 0);
++    if (!targets_memo) {
++      ++draw_memo_stats_.targets_not_eligible;
++    }
++    targets_key.generation = draw_memo_generation_.value;
++    targets_key.rasterization_done = is_rasterization_done ? 1 : 0;
++    targets_key.depth_control = normalized_depth_control.value;
++    targets_key.color_mask = normalized_color_mask;
++    targets_key.window_offset_tiles = window_offset_tiles;
++  }
++  bool targets_same = false;
++  if (targets_memo && draw_memo_targets_.Find(targets_key, targets_same)) {
++    ++draw_memo_stats_.targets_skipped;
++  } else {
+   // Set up the render targets - this may perform dispatches and draws.
+   if (!render_target_cache_->Update(
+           is_rasterization_done, normalized_depth_control,
+           normalized_color_mask, *vertex_shader, window_offset_tiles)) {
++    draw_memo_targets_.Reset();  // fix 270
+     return false;
+   }
++  if (targets_memo) {
++    draw_memo_targets_.Store(targets_key, true);
++    ++draw_memo_stats_.targets_updated;
++  } else {
++    draw_memo_targets_.Reset();
++  }
++  }  // fix 270: the Update ran
+   draw_timer.Mark(fc::kDrawTargets);  // fix 73
+ 
+   // Create the pipeline (for this, need the render pass from the render target
+@@ -7094,6 +7125,7 @@ bool VulkanCommandProcessor::IssueCopy() {
+   uint32_t written_address, written_length;
+   reg::RB_COPY_DEST_INFO copy_dest_info;
+   bool is_scaled;
++  DrawMemoForgetTargets();  // fix 270: the resolve changes the render targets' state
+   if (!render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_,
+                                      written_address, written_length,
+                                      &copy_dest_info, &is_scaled)) {
+@@ -9601,6 +9633,7 @@ void VulkanCommandProcessor::CheckSubmissionCompletionAndDeviceLoss(
+   primitive_processor_->CompletedSubmissionUpdated();
+ 
+   render_target_cache_->CompletedSubmissionUpdated();
++  DrawMemoForgetTargets();  // fix 270
+ 
+   texture_cache_->CompletedSubmissionUpdated(completed_submission);
+ 
+@@ -9917,6 +9950,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+     EndRenderPass();
+ 
+     render_target_cache_->EndSubmission();
++    DrawMemoForgetTargets();  // fix 270: a submission boundary
+ 
+     primitive_processor_->EndSubmission();
+ 
+@@ -10172,6 +10206,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+       const size_t trim_before = render_target_cache_->RenderTargetCount();
+       const uint64_t trim_driver_before =
+           xbox360ps5::resolution_scale::driver_memory.Get().bytes;
++      DrawMemoForgetTargets();  // fix 270: render targets may be destroyed
+       render_target_cache_->TrimUnusedRenderTargetsVulkan(
+           xbox360ps5::resolution_scale::kTrimIdleFrames);
+       const size_t trim_after = render_target_cache_->RenderTargetCount();
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+@@ -1338,6 +1338,14 @@ class VulkanCommandProcessor final : public CommandProcessor {
+     uint32_t render_pass_key;
+     uint32_t flags;  // 1 hybrid query, 2 VIZ survey
+   };
++  // Fix 270: RenderTargetCache::Update's inputs besides the registers.
++  struct DrawMemoTargetsKey {
++    uint64_t generation;
++    uint32_t rasterization_done;
++    uint32_t depth_control;
++    uint32_t color_mask;
++    int32_t window_offset_tiles;
++  };
+   struct DrawMemoViewportKey {
+     uint64_t generation;
+     uint32_t scale_x, scale_y;
+@@ -1354,6 +1362,15 @@ class VulkanCommandProcessor final : public CommandProcessor {
+       draw_memo_pipeline_;
+   xbox360ps5::draw_memo::Memo<DrawMemoViewportKey, draw_util::ViewportInfo>
+       draw_memo_viewport_;
++  xbox360ps5::draw_memo::Memo<DrawMemoTargetsKey, bool> draw_memo_targets_;  // fix 270
++  // Fix 270: whatever else changes the render-target cache's state (a resolve, a trim, a
++  // submission's end or completion, cleared caches) forgets the remembered Update.
++  void DrawMemoForgetTargets() {
++    if (draw_memo_targets_.valid) {
++      draw_memo_targets_.Reset();
++      ++draw_memo_stats_.targets_forgotten;
++    }
++  }
+   xbox360ps5::draw_memo::Stats draw_memo_stats_;
+   std::chrono::steady_clock::time_point draw_memo_checked_, draw_memo_summary_,
+       draw_memo_start_;
+@@ -1363,6 +1380,7 @@ class VulkanCommandProcessor final : public CommandProcessor {
+     draw_memo_modifications_.Reset();
+     draw_memo_pipeline_.Reset();
+     draw_memo_viewport_.Reset();
++    draw_memo_targets_.Reset();  // fix 270
+     draw_memo_generation_.Move();
+     ++draw_memo_stats_.resets;
+   }
+diff --git a/include/xbox360ps5/draw_memo.hpp b/include/xbox360ps5/draw_memo.hpp
+--- a/include/xbox360ps5/draw_memo.hpp
++++ b/include/xbox360ps5/draw_memo.hpp
+@@ -20,13 +20,14 @@
+ // by DrawExtentEstimator's CPU vertex path, which no memo covers.
+ //
+ // The switch: draw-memo.txt in the title folder, read at most once a second; absent = all off.
+-// Words: "state" (this fix), "textures" (fix 269), "all"/"on"/"1" (every piece this build
+-// has), "off"/"0".
++// Words: "state" (this fix), "textures" (fix 269), "targets" (fix 270), "all"/"on"/"1" (every
++// piece this build has), "off"/"0".
+ // Every 30 s, while a piece is on, a line counts hits, misses and generation moves.
+ // No Xenia headers: tools/check-draw-memo.cpp drives it.
+ #pragma once
+ #define XBOX360PS5_DRAW_MEMO_STATE 1  // fix 268
+ #define XBOX360PS5_DRAW_MEMO_TEXTURES 1  // fix 269
++#define XBOX360PS5_DRAW_MEMO_TARGETS 1  // fix 270
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstdio>
+@@ -42,6 +43,7 @@ namespace draw_memo {
+ enum Piece : uint32_t {
+   kState = 1u << 0,  // fix 268: modifications, translations, pipeline, viewport
+   kTextures = 1u << 1,  // fix 269: texture bindings per submission (texture_set_memo.hpp)
++  kTargets = 1u << 2,   // fix 270: the render-target cache's Update skipped
+ };
+ struct PieceWord {
+   const char* word;
+@@ -52,6 +54,7 @@ inline const std::vector<PieceWord>& PieceWords() {
+   static const std::vector<PieceWord> words = {
+       {"state", kState, "draw state (268)"},
+       {"textures", kTextures, "texture bindings (269)"},
++      {"targets", kTargets, "render-target updates (270)"},
+   };
+   return words;
+ }
+@@ -148,6 +151,14 @@ inline bool MovesGeneration(uint32_t index) {
+ // it is in the keys, not in the generation.
+ inline uint32_t InitiatorKeyBits(uint32_t vgt_draw_initiator) { return vgt_draw_initiator & 0xFFFF; }
+ 
++// Fix 270: RenderTargetCache::Update may be skipped for a draw (with an equal key) only on the
++// host render-target path (the interlock path marks the EDRAM buffer per draw) and only with
++// clipping on: with PA_CL_CLIP_CNTL.clip_disable DrawExtentEstimator may run the vertex shader on
++// the CPU over this draw's vertices, so the rows the draw covers depend on more than registers.
++inline bool TargetsUpdateSkippable(bool host_render_targets, bool clip_disable) {
++  return host_render_targets && !clip_disable;
++}
++
+ // The draw-state generation (GPU thread only).
+ struct Generation {
+   uint64_t value = 1;
+@@ -208,6 +219,9 @@ struct Stats {
+   // Fix 269 (the texture cache's numbers, texture_set_memo::Stats).
+   uint64_t texture_hits = 0, texture_misses = 0, texture_stores = 0, texture_refused = 0,
+            texture_skipped = 0;
++  // Fix 270.
++  uint64_t targets_skipped = 0, targets_updated = 0, targets_not_eligible = 0,
++           targets_forgotten = 0;
+ };
+ 
+ inline double Percent(uint64_t part, uint64_t whole) {
+@@ -218,12 +232,16 @@ inline std::string SummaryLine(const Stats& s, const Settings& settings, double
+   char text[1024];
+   std::snprintf(
+       text, sizeof(text),
+-      "Draw memo, last %.0f s (fix 268, %s; fix 269, %s): %llu draws, %llu generation moves; "
++      "Draw memo, last %.0f s (fix 268, %s; fix 269, %s; fix 270, %s): %llu draws, %llu "
++      "generation moves; "
+       "draw state: modifications %llu hits / %llu misses (%.0f%%), pipeline %llu / %llu "
+       "(%.0f%%), viewport %llu / %llu (%.0f%%); %llu resets; texture bindings: %llu hits / %llu "
+-      "misses (%.0f%%), %llu kept, %llu not kept, %llu not looked up",
++      "misses (%.0f%%), %llu kept, %llu not kept, %llu not looked up; render-target "
++      "updates: %llu skipped, %llu run (%.0f%% skipped), %llu not skippable (interlock or "
++      "clipping off), %llu times forgotten",
+       window_s, settings.on(kState) ? "state on" : "state off",
+-      settings.on(kTextures) ? "textures on" : "textures off", (unsigned long long)s.draws,
++      settings.on(kTextures) ? "textures on" : "textures off",
++      settings.on(kTargets) ? "targets on" : "targets off", (unsigned long long)s.draws,
+       (unsigned long long)s.generation_moves, (unsigned long long)s.modification_hits,
+       (unsigned long long)s.modification_misses,
+       Percent(s.modification_hits, s.modification_hits + s.modification_misses),
+@@ -235,7 +253,10 @@ inline std::string SummaryLine(const Stats& s, const Settings& settings, double
+       (unsigned long long)s.texture_misses,
+       Percent(s.texture_hits, s.texture_hits + s.texture_misses),
+       (unsigned long long)s.texture_stores, (unsigned long long)s.texture_refused,
+-      (unsigned long long)s.texture_skipped);
++      (unsigned long long)s.texture_skipped, (unsigned long long)s.targets_skipped,
++      (unsigned long long)s.targets_updated,
++      Percent(s.targets_skipped, s.targets_skipped + s.targets_updated),
++      (unsigned long long)s.targets_not_eligible, (unsigned long long)s.targets_forgotten);
+   return text;
+ }
+ 

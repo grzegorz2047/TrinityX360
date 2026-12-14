@@ -11,6 +11,18 @@ name: Rebuild v1.0.2 from source drops (not for release)
 # Caches: the built RADV driver and payload SDK (.deps/references/PS5_Vulkan/.deps/native),
 # keyed by the three pinned reference commits and the RADV build script, so Mesa and its
 # build-only packages are needed only when that key changes; and ccache for the compile.
+# GitHub scopes caches by branch: a run restores only its own branch's caches and the default
+# branch's (main). So cache-warm.yml on main calls this workflow with checkout_ref = the current
+# line and warm: true (daily and on demand), and a new fix branch starts from the line's caches
+# instead of a cold build (about 30 min cold, about 7 warm). ccache -z before each compile makes
+# ccache -s report this run's hits, not the totals carried in the restored cache.
+# Test builds go through build-branch.yml on main (copy in tools/ci/main-workflows), which calls
+# this workflow with checkout_ref = the commit, so their caches are saved in main's scope too and
+# a branch cut from another branch finds its parent's objects. The compiler caches are keyed by
+# commit (tools/ci/ccache_keys.py): a run restores an earlier run of its commit, then its nearest
+# ancestors', and only if none of those, the newest; it saves only when it compiled something or
+# restored another commit's cache. cache-prune.yml on main keeps the caches under the repository's
+# 10 GB. A tree from before tools/ci (an older line or tag) still builds: keyed by its commit only.
 #
 # Release mode (workflow_call from release-source.yml with release: true and version: X.Y.Z):
 # the version label is that version (assemble.py --release, PS5X360_BUILD_VERSION) instead of
@@ -56,6 +68,37 @@ on:
         type: boolean
         required: false
         default: false
+      checkout_ref:
+        description: The ref to build (cache-warm.yml on main passes the current line); empty = the caller's commit
+        type: string
+        required: false
+        default: ''
+      warm:
+        description: Cache warming only (cache-warm.yml on main) - build and save the caches, upload nothing
+        type: boolean
+        required: false
+        default: false
+      # The dispatch inputs, for build-branch.yml on main.
+      skip_fixes:
+        description: Fixes to leave out of this build (comma-separated, e.g. 01), for a test build
+        type: string
+        required: false
+        default: ''
+      lto:
+        description: thin for ThinLTO of the core and the title (GitHub issue 2), empty for none
+        type: string
+        required: false
+        default: ''
+      title_opt:
+        description: Optimization level of the title objects (default -O2 as 1.0.2; -O3 for a test build)
+        type: string
+        required: false
+        default: ''
+      skip_checks:
+        description: Skip the parallel host fix checks job
+        type: boolean
+        required: false
+        default: false
     outputs:
       artifact:
         description: Name of the eboot artifact (eboot-<version>-from-source for a passed release)
@@ -91,6 +134,9 @@ jobs:
     steps:
       - name: Checkout PS5X360
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_ref || '' }}
+          fetch-depth: 16  # the nearest ancestors key the compiler cache (tools/ci/ccache_keys.py)
 
       - name: Ensure ccache and lld-18
         run: |
@@ -131,12 +177,33 @@ jobs:
           key: src102-drops-${{ hashFiles('tools/source-1.0.2/assemble.py') }}
           restore-keys: src102-drops-
 
+      - name: Host check compiler cache keys
+        id: cc_keys_checks
+        run: |
+          if [[ -f tools/ci/ccache_keys.py ]]; then
+            python3 -I tools/ci/ccache_keys.py keys --prefix fix-checks-ccache- --run-id ${{ github.run_id }}-${{ github.run_attempt }}
+          else  # a tree from before tools/ci (an older line or tag): this commit's runs, then the newest
+            sha=$(git rev-parse HEAD)
+            { echo "sha=$sha"; echo "key=fix-checks-ccache-$sha-${{ github.run_id }}-${{ github.run_attempt }}"; echo "restore-keys=fix-checks-ccache-$sha-"; echo "fallback=fix-checks-ccache-"; } >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Restore host check compiler cache
+        id: cc_restore_checks
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/ccache
-          key: fix-checks-ccache-${{ github.run_id }}
-          restore-keys: fix-checks-ccache-
+          key: ${{ steps.cc_keys_checks.outputs.key }}
+          restore-keys: ${{ steps.cc_keys_checks.outputs.restore-keys }}
+
+      # Only when neither this commit's nor an ancestor's cache is in this branch's or main's scope.
+      - name: Restore the newest host check compiler cache
+        id: cc_restore_checks_any
+        if: steps.cc_restore_checks.outputs.cache-matched-key == ''
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ccache
+          key: ${{ steps.cc_keys_checks.outputs.key }}
+          restore-keys: ${{ steps.cc_keys_checks.outputs.fallback }}
 
       - name: Assemble the 1.0.2 source tree
         env:
@@ -144,18 +211,36 @@ jobs:
         run: python3 -I tools/source-1.0.2/assemble.py --out build/src102 --cache .deps/src102-cache
 
       - name: Host checks of the fixes
+        id: host_checks
         run: |
           export CCACHE_DIR=$HOME/.cache/ccache CCACHE_MAXSIZE=2G CCACHE_BASEDIR=$GITHUB_WORKSPACE
           export CCACHE_COMPILERCHECK=content CCACHE_SLOPPINESS=time_macros
+          ccache -z || true
           bash tools/source-1.0.2/run-fix-checks.sh build/src102
           ccache -s || true
 
-      - name: Save host check compiler cache
+      - name: Host check compiler cache statistics
+        id: cc_stats_checks
         if: always()
+        run: |
+          export CCACHE_DIR=$HOME/.cache/ccache
+          ccache --print-stats > "$RUNNER_TEMP/ccache-stats.txt" 2>/dev/null || ccache -s > "$RUNNER_TEMP/ccache-stats.txt" || true
+          if [[ -f tools/ci/ccache_keys.py ]]; then
+            python3 -I tools/ci/ccache_keys.py save --prefix fix-checks-ccache- \
+              --sha '${{ steps.cc_keys_checks.outputs.sha }}' \
+              --matched-key '${{ steps.cc_restore_checks.outputs.cache-matched-key || steps.cc_restore_checks_any.outputs.cache-matched-key }}' \
+              --stats "$RUNNER_TEMP/ccache-stats.txt"
+          else
+            echo "save=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Not when the compile never ran (the counters would be the restored cache's).
+      - name: Save host check compiler cache
+        if: always() && steps.cc_stats_checks.outputs.save != 'false' && contains(fromJSON('["success", "failure", "cancelled"]'), steps.host_checks.outcome)
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/ccache
-          key: fix-checks-ccache-${{ github.run_id }}
+          key: ${{ steps.cc_keys_checks.outputs.key || format('fix-checks-ccache-{0}-{1}', github.run_id, github.run_attempt) }}
 
   rebuild:
     name: ${{ inputs.release == true && format('Assemble and compile release {0}', inputs.version) || 'Assemble and compile 1.0.2' }}
@@ -173,6 +258,9 @@ jobs:
     steps:
       - name: Checkout PS5X360
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_ref || '' }}
+          fetch-depth: 16  # the nearest ancestors key the compiler cache (tools/ci/ccache_keys.py)
 
       # Before anything is downloaded: a release names a plain X.Y.Z version.
       - name: Check the release version
@@ -260,7 +348,7 @@ jobs:
           key: src102-drops-${{ hashFiles('tools/source-1.0.2/assemble.py') }}
           restore-keys: src102-drops-
 
-      # A release leaves no fix out (skip_fixes is a dispatch input only, and assemble.py
+      # A release leaves no fix out (skip_fixes is ignored in release mode, and assemble.py
       # --release refuses a skip list); its version label is the release's, not BUILD_VERSION's.
       - name: Assemble the 1.0.2 source tree
         env:
@@ -290,20 +378,43 @@ jobs:
           path: .deps/references/PS5_Vulkan/.deps/native
           key: ${{ steps.radv.outputs.cache-primary-key }}
 
+      - name: Compiler cache keys
+        id: cc_keys
+        run: |
+          if [[ -f tools/ci/ccache_keys.py ]]; then
+            python3 -I tools/ci/ccache_keys.py keys --prefix src102-ccache- --run-id ${{ github.run_id }}-${{ github.run_attempt }}
+          else  # a tree from before tools/ci (an older line or tag): this commit's runs, then the newest
+            sha=$(git rev-parse HEAD)
+            { echo "sha=$sha"; echo "key=src102-ccache-$sha-${{ github.run_id }}-${{ github.run_attempt }}"; echo "restore-keys=src102-ccache-$sha-"; echo "fallback=src102-ccache-"; } >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Restore compiler cache
+        id: cc_restore
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/ccache
-          key: src102-ccache-${{ github.run_id }}
-          restore-keys: src102-ccache-
+          key: ${{ steps.cc_keys.outputs.key }}
+          restore-keys: ${{ steps.cc_keys.outputs.restore-keys }}
+
+      # Only when neither this commit's nor an ancestor's cache is in this branch's or main's scope.
+      - name: Restore the newest compiler cache
+        id: cc_restore_any
+        if: steps.cc_restore.outputs.cache-matched-key == ''
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ccache
+          key: ${{ steps.cc_keys.outputs.key }}
+          restore-keys: ${{ steps.cc_keys.outputs.fallback }}
 
       - name: Compile and link eboot.bin
+        id: compile
         run: |
           set -o pipefail
           export CCACHE_DIR=$HOME/.cache/ccache CCACHE_MAXSIZE=2G CCACHE_BASEDIR=$GITHUB_WORKSPACE
           export CCACHE_COMPILERCHECK=content CCACHE_SLOPPINESS=time_macros
           export PS5X360_LTO='${{ inputs.lto }}'
           export PS5X360_TITLE_OPT='${{ inputs.title_opt }}'
+          ccache -z || true
           bash tools/source-1.0.2/build.sh build/src102 build/src102-out 2>&1 | tee build/src102-build.log
           ccache -s || true
 
@@ -320,6 +431,7 @@ jobs:
       # (tools/source-1.0.2/kinect-fake-relay), for trying the relay path on a console without a
       # Kinect. Not part of the package.
       - name: Build the fake Kinect relay test payload
+        if: inputs.warm != true
         continue-on-error: true
         run: |
           set -euo pipefail
@@ -334,6 +446,7 @@ jobs:
       # helper is simply absent from the artifact. A release ships it (package.py --lapy-elf), so
       # there the step is fatal and its ELF must be there before the artifact gets the release name.
       - name: Build the Lapy elevation helper (optional, LGPL-2.1, user-loaded)
+        if: inputs.warm != true
         continue-on-error: ${{ inputs.release != true }}
         run: |
           set -euo pipefail
@@ -349,22 +462,41 @@ jobs:
       # never in eboot.bin; the eboot streams it to the local payload loader when a share is used.
       # Non-fatal in a test build (the artifact simply lacks it); a release needs it.
       - name: Build the network-share helper (libsmb2, LGPL-2.1, separate program)
+        if: inputs.warm != true
         continue-on-error: ${{ inputs.release != true }}
         run: |
           set -euo pipefail
           sdk=.deps/references/PS5_Vulkan/.deps/native/ps5-payload-sdk
-          bash tools/source-1.0.2/smb-helper/build-smb-helper.sh "$sdk" build/src102-out
+          # Fix 254g: the helper's build string carries the version label of this build.
+          SMB_HELPER_VERSION="$(tr -d '\r\n' < build/src102/VERSION)" \
+            bash tools/source-1.0.2/smb-helper/build-smb-helper.sh "$sdk" build/src102-out
           if [[ "${{ inputs.release == true }}" == true && ! -s build/src102-out/smb-helper.elf ]]; then
             echo "::error::a release needs build/src102-out/smb-helper.elf (fix 251)"
             exit 1
           fi
 
-      - name: Save compiler cache
+      - name: Compiler cache statistics
+        id: cc_stats
         if: always()
+        run: |
+          export CCACHE_DIR=$HOME/.cache/ccache
+          ccache --print-stats > "$RUNNER_TEMP/ccache-stats.txt" 2>/dev/null || ccache -s > "$RUNNER_TEMP/ccache-stats.txt" || true
+          if [[ -f tools/ci/ccache_keys.py ]]; then
+            python3 -I tools/ci/ccache_keys.py save --prefix src102-ccache- \
+              --sha '${{ steps.cc_keys.outputs.sha }}' \
+              --matched-key '${{ steps.cc_restore.outputs.cache-matched-key || steps.cc_restore_any.outputs.cache-matched-key }}' \
+              --stats "$RUNNER_TEMP/ccache-stats.txt"
+          else
+            echo "save=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Not when the compile never ran (the counters would be the restored cache's).
+      - name: Save compiler cache
+        if: always() && steps.cc_stats.outputs.save != 'false' && contains(fromJSON('["success", "failure", "cancelled"]'), steps.compile.outcome)
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/ccache
-          key: src102-ccache-${{ github.run_id }}
+          key: ${{ steps.cc_keys.outputs.key || format('src102-ccache-{0}-{1}', github.run_id, github.run_attempt) }}
 
       # Fix 25 keys the interface by English: this eboot needs these language files in
       # <title id>/assets/lang/ (PPSA83600) in place of the official package's (keyed by Portuguese).
@@ -444,7 +576,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Upload eboot.bin and provenance
-        if: always()
+        if: always() && inputs.warm != true
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.artifact.outputs.name || 'eboot-1.0.2-from-source-NOT-FOR-RELEASE' }}

@@ -18,6 +18,8 @@
 # (PS5X360Reloaded before), and its title id (PPSA83600, next to the official PPSA50011).
 # tools/check-kinect-page.mjs (fix 56: the phone camera page and its pairing state) runs with node,
 # and so does tools/check-phone-pose-steady.mjs (fix 169: its pose frames and its link).
+# tools/check-pose-model-close.mjs (fix 307: one pose model loaded) runs with node.
+# tools/check-phone-tilt.mjs (fix 308: the phone tilt correction) runs with node.
 # check-game-info.cpp reads a committed excerpt of the official package's assets/gameinfo.txt, and
 # the whole file too when PS5X360_GAMEINFO names it (fix 43). check-guest-crash.cpp (fix 45) runs
 # threads that time XmaDecoder's pause handshake (100 ms as a rule and 1 s at most with the fix; 1.0.2's
@@ -297,6 +299,39 @@ checks=(
   check-net-read-ahead.cpp         # fix 250
   check-net-share-web.cpp          # fix 252
   check-net-private-files.cpp      # fix 255
+  check-kinect-tuner.cpp           # fix 256
+  check-mem-guest-offsets.cpp      # fix 263
+  check-gpu-ring-reinit.cpp        # fix 274
+  check-user-apc-kapc.cpp          # fix 275
+  check-firmware-return.cpp        # fix 276
+  check-draw-memo.cpp              # fix 268
+  check-texture-set-memo.cpp       # fix 269
+  check-draw-targets-skip.cpp      # fix 270
+  check-noop-draw.cpp              # fix 271
+  check-thread-reclaim.cpp         # fix 272
+  check-memexport-touch-probe.cpp  # fix 277
+  check-memexport-wait-touch.cpp   # fixes 278, 278b-278g
+  check-memexport-hazard-upload.cpp # fix 281
+  check-halo-preset-282.cpp        # fix 282
+  check-memexport-combined.cpp     # fix 282
+  check-memexport-decoder-table.cpp # fix 282
+  check-memexport-stop.cpp         # fix 282
+  check-halo-preset-284.cpp        # fix 284
+  check-memexport-lazy-clock.cpp   # fix 285
+  check-gta4-memo-preset.cpp       # fix 291
+  check-draw-memo-option.cpp       # fixes 292, 292b
+  check-guide-log-choice.cpp       # fix 292c
+  check-gpu-time.cpp               # fixes 290, 295
+  check-halo-preset-297.cpp        # fix 297
+  check-memexport-auto.cpp         # fix 297 (the measured profile)
+  check-resolve-slots-32.cpp       # fix 299
+  check-mw3-async-preset.cpp       # fix 300 (MW3 async preset)
+  check-mw3-memory-preset.cpp      # fix 301 (MW3 memory preset)
+  check-skeleton-resample.cpp      # fix 303
+  check-scale-preset.cpp           # fix 304 (a preset's 1x, Halo 4)
+  check-arm-guard.cpp              # fix 305
+  check-elbow-gate.cpp             # fix 306
+  check-resting-arm.cpp            # fix 309
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -315,6 +350,7 @@ declare -A arguments=(
   [check-ui-lang-overlay.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-game-info.cpp]="$repo/tools/source-1.0.2/fixtures/gameinfo-excerpt.txt"
   [check-resolution-scale.cpp]="$repo/assets/presets.txt"
+  [check-scale-preset.cpp]="$repo/assets/presets.txt"
   [check-guest-crash.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-phone-qr-panel.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-measure-10s.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -351,6 +387,9 @@ declare -A arguments=(
   [check-net-share-web.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-net-private-files.cpp]="$repo/tools/source-1.0.2/english/lang"
   [check-web-boot-log.cpp]="$repo/tools/source-1.0.2/english/lang"
+  [check-kinect-tuner.cpp]="$repo/tools/source-1.0.2/english/lang"
+  [check-draw-memo-option.cpp]="$repo/tools/source-1.0.2/english/lang"
+  [check-memexport-auto.cpp]="$repo/tools/source-1.0.2/english/lang"
 )
 # The fix each of these checks belongs to: when a test build leaves that fix out
 # (assemble.py --skip-fix, SOURCES.json fixes_skipped) its check is not run.
@@ -577,6 +616,39 @@ declare -A fix_of=(
   [check-net-read-ahead.cpp]=250
   [check-net-share-web.cpp]=252
   [check-net-private-files.cpp]=255
+  [check-kinect-tuner.cpp]=256
+  [check-mem-guest-offsets.cpp]=263
+  [check-gpu-ring-reinit.cpp]=274
+  [check-user-apc-kapc.cpp]=275
+  [check-firmware-return.cpp]=276
+  [check-draw-memo.cpp]=268
+  [check-texture-set-memo.cpp]=269
+  [check-draw-targets-skip.cpp]=270
+  [check-noop-draw.cpp]=271
+  [check-thread-reclaim.cpp]=272
+  [check-memexport-touch-probe.cpp]=277
+  [check-memexport-wait-touch.cpp]=278g
+  [check-memexport-hazard-upload.cpp]=281
+  [check-halo-preset-282.cpp]=282
+  [check-memexport-combined.cpp]=282
+  [check-memexport-decoder-table.cpp]=282
+  [check-memexport-stop.cpp]=282
+  [check-halo-preset-284.cpp]=284
+  [check-memexport-lazy-clock.cpp]=285
+  [check-gta4-memo-preset.cpp]=291
+  [check-draw-memo-option.cpp]=292
+  [check-guide-log-choice.cpp]=292c
+  [check-gpu-time.cpp]="290 295"
+  [check-halo-preset-297.cpp]=297
+  [check-memexport-auto.cpp]=297
+  [check-resolve-slots-32.cpp]=299
+  [check-mw3-async-preset.cpp]=300
+  [check-mw3-memory-preset.cpp]=301
+  [check-skeleton-resample.cpp]=303
+  [check-scale-preset.cpp]=304
+  [check-arm-guard.cpp]=305
+  [check-elbow-gate.cpp]="303 305 306"
+  [check-resting-arm.cpp]="306c 309"
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
 # line in build/fix-checks/<check>.includes for compile-one.sh.
@@ -1001,6 +1073,26 @@ elif node "$repo/tools/check-phone-pose-steady.mjs" "$tree"; then
   echo "pass check-phone-pose-steady.mjs"
 else
   echo "FAIL check-phone-pose-steady.mjs"
+  status=1
+fi
+# Fix 307 (issue #114): the phone page keeps one pose model loaded, with node.
+echo "=== check-pose-model-close.mjs"
+if [[ " $skipped_fixes " == *" 307 "* ]]; then
+  echo "skip check-pose-model-close.mjs (fix 307 left out of this build)"
+elif node "$repo/tools/check-pose-model-close.mjs" "$tree"; then
+  echo "pass check-pose-model-close.mjs"
+else
+  echo "FAIL check-pose-model-close.mjs"
+  status=1
+fi
+# Fix 308 (issue #114): the phone page's tilt correction from the motion sensor, with node.
+echo "=== check-phone-tilt.mjs"
+if [[ " $skipped_fixes " == *" 308 "* ]]; then
+  echo "skip check-phone-tilt.mjs (fix 308 left out of this build)"
+elif node "$repo/tools/check-phone-tilt.mjs" "$tree"; then
+  echo "pass check-phone-tilt.mjs"
+else
+  echo "FAIL check-phone-tilt.mjs"
   status=1
 fi
 # Fixes 250-251 (issue #89): the network-share helper end to end (Linux, Samba; it skips without

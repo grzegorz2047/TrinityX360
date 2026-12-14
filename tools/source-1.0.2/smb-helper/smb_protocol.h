@@ -45,6 +45,7 @@
 #define TXSM_MAX_STRING 1024u
 #define TXSM_MAX_LIST 8192u
 #define TXSM_FLAG_URGENT 0x0001u /* READ only (fix 254e) */
+#define TXSM_HAS_PROMOTE 1 /* fix 254h: TXSM_PROMOTE below (host checks test for it) */
 
 enum txsm_type {
   TXSM_HELLO = 1,
@@ -57,6 +58,7 @@ enum txsm_type {
   TXSM_CLOSE = 8,
   TXSM_PING = 9,
   TXSM_SHUTDOWN = 10,
+  TXSM_PROMOTE = 11, /* fix 254h: u32 handle, u64 offset, u32 length; queued read-ahead up front */
   TXSM_LOG = 0x40,
   TXSM_ANSWER = 0x8000
 };

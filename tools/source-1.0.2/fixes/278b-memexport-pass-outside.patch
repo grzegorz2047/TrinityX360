@@ -1,0 +1,661 @@
+diff --git a/include/xbox360ps5/memexport_wait_touch.hpp b/include/xbox360ps5/memexport_wait_touch.hpp
+--- a/include/xbox360ps5/memexport_wait_touch.hpp
++++ b/include/xbox360ps5/memexport_wait_touch.hpp
+@@ -36,6 +36,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstdio>
++#include <cstring>
+ #include <string>
+ #include <vector>
+ 
+@@ -52,16 +53,22 @@ namespace mb = xbox360ps5::memexport_batch;
+ //   lazy on|off          close when the GPU finished the period's work, at idle points (default on)
+ //   timeout-ms N         a waiting thread gives up after N ms and 278 switches off (50-5000,
+ //                        default 1000)
++//   pass on|off          fix 278b: reads outside the pending bytes go through without a wait
++//                        (default on)
++//   pass-limit N         at most N such reads per deferral, then the next one waits (1-100000,
++//                        default 512)
+ // '#' starts a comment; words are split by blanks, tabs, CR and LF; any case.
+ struct Settings {
+   bool on = false;
+   uint32_t exports = 4096;
+   bool lazy = true;
+   uint32_t timeout_ms = 1000;
++  bool pass = true;
++  uint32_t pass_limit = 512;
+   uint32_t not_understood = 0;
+   bool operator==(const Settings& o) const {
+     return on == o.on && exports == o.exports && lazy == o.lazy && timeout_ms == o.timeout_ms &&
+-           not_understood == o.not_understood;
++           pass == o.pass && pass_limit == o.pass_limit && not_understood == o.not_understood;
+   }
+   bool operator!=(const Settings& o) const { return !(*this == o); }
+ };
+@@ -109,6 +116,11 @@ inline Settings Parse(const char* text, size_t length) {
+       ++i;
+     } else if (w == "timeout-ms" && has_next && ParseNumber(next, 50, 5000, s.timeout_ms)) {
+       ++i;
++    } else if (w == "pass" && (next == "on" || next == "off")) {
++      s.pass = next == "on";
++      ++i;
++    } else if (w == "pass-limit" && has_next && ParseNumber(next, 1, 100000, s.pass_limit)) {
++      ++i;
+     } else {
+       ++s.not_understood;
+     }
+@@ -167,6 +179,13 @@ struct Gate {
+   std::atomic<uint64_t> waits{0}, wait_ns{0}, wait_max_ns{0}, reads{0}, writes{0}, forced{0};
+   std::atomic<uint64_t> by_guest{0}, by_host{0}, timeouts{0}, gpu_thread_touches{0};
+   std::atomic<uint64_t> rounds{0};  // waiters that had to wait again for a newer deferral
++  // Fix 278b: waits by place (inside the pending bytes, or outside them on a watched page), and
++  // the reads let through without a wait, or not (and why).
++  std::atomic<uint64_t> waits_inside{0}, waits_outside{0};
++  std::atomic<uint64_t> passed{0}, not_passed_inside{0}, not_passed_undecodable{0};
++  std::atomic<uint64_t> not_passed_other{0}, not_passed_budget{0};
++  std::atomic<uint32_t> deferral_passes{0};  // reads let through in this deferral
++  std::atomic<uint32_t> pass_limit{0};       // `pass-limit` while `pass on`, else 0
+ };
+ inline Gate& Global() {
+   static Gate gate;
+@@ -182,6 +201,7 @@ inline void BeginDeferral(Gate& g) {
+   if (!g.deferred.load(std::memory_order_relaxed)) {
+     g.defer_gen.store(g.defer_gen.load(std::memory_order_relaxed) + 1,
+                       std::memory_order_relaxed);
++    g.deferral_passes.store(0, std::memory_order_relaxed);
+     g.deferred.store(true, std::memory_order_seq_cst);
+   }
+ }
+@@ -247,6 +267,263 @@ inline TouchResult Touch(Gate& g, bool on_gpu_thread, uint64_t timeout_ns, Unloc
+   return TouchResult::kWaited;
+ }
+ 
++// ---- Fix 278b: reads outside the pending bytes go through without a wait --------------------
++// Fix 277 found Halo: Reach's per-frame touch of a deferred period is a read of the other data
++// on a host page (16 KiB) it shares with the pending bytes, never the bytes themselves. Such a
++// read is emulated in the fault handler, as the MMIO handler emulates its loads: the
++// instruction is decoded (general-register loads only), the value read from the raw physical
++// view (never protected), the register written and the instruction skipped. The page stays
++// watched, so a later read of the pending bytes still waits.
++
++// The deferred period's pieces, published by the GPU thread under the global lock each time it
++// arms them, read by the fault handler under the same lock. Too many pieces: nothing passes.
++struct Snapshot {
++  static constexpr uint32_t kMax = 256;
++  std::array<mb::Range, kMax> pieces{};
++  uint32_t count = 0;
++  bool overflow = false;
++  template <typename Pieces>
++  void Publish(const Pieces& from) {
++    count = 0;
++    overflow = from.size() > kMax;
++    for (const auto& p : from) {
++      if (count == kMax) break;
++      pieces[count++] = {p.start, p.length};
++    }
++  }
++};
++inline Snapshot& PendingSnapshot() {
++  static Snapshot snapshot;
++  return snapshot;
++}
++inline bool Overlaps(const Snapshot& s, uint32_t start, uint32_t length) {
++  if (s.overflow) return true;
++  const uint64_t end = uint64_t(start) + length;
++  for (uint32_t i = 0; i < s.count; ++i) {
++    const uint64_t a = s.pieces[i].start, b = a + s.pieces[i].length;
++    if (start < b && a < end) return true;
++  }
++  return false;
++}
++
++// A decoded x86-64 load into a general register:
++//   [66] [REX] 8B /r            MOV r16/32/64, m
++//   [66] [REX] 0F 38 F0 /r      MOVBE r16/32/64, m (the JIT's guest loads)
++//   [REX] 0F B6 / 0F B7 /r      MOVZX r32/64, m8 / m16
++//   [REX] 0F BE / 0F BF /r      MOVSX r32/64, m8 / m16
++//   REX.W 63 /r                 MOVSXD r64, m32
++// Memory operands with a base and/or index and an 8- or 32-bit displacement; no RIP-relative
++// address, no other prefixes (segment, lock, rep, address size), no vector loads.
++struct Load {
++  uint8_t length = 0;     // instruction bytes
++  uint8_t size = 0;       // bytes read
++  uint8_t dest_bits = 32; // 16, 32 or 64
++  uint8_t reg = 0;        // destination, x86 order (rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8...)
++  bool byte_swap = false, sign_extend = false;
++  bool has_base = false, has_index = false;
++  uint8_t base = 0, index = 0, scale = 1;
++  int32_t displacement = 0;
++};
++inline bool DecodeLoad(const uint8_t* p, Load* out) {
++  Load l;
++  uint32_t i = 0;
++  bool op16 = false;
++  if (p[i] == 0x66) {
++    op16 = true;
++    ++i;
++  }
++  uint8_t rex = 0;
++  if ((p[i] & 0xF0) == 0x40) {
++    rex = p[i++];
++  }
++  const bool w = (rex & 8) != 0;
++  const uint32_t natural = w ? 64 : op16 ? 16 : 32;
++  if (p[i] == 0x8B) {
++    l.size = uint8_t(natural / 8);
++    l.dest_bits = uint8_t(natural);
++    i += 1;
++  } else if (p[i] == 0x0F && p[i + 1] == 0x38 && p[i + 2] == 0xF0) {
++    l.size = uint8_t(natural / 8);
++    l.dest_bits = uint8_t(natural);
++    l.byte_swap = true;
++    i += 3;
++  } else if (p[i] == 0x0F && (p[i + 1] == 0xB6 || p[i + 1] == 0xB7 || p[i + 1] == 0xBE ||
++                              p[i + 1] == 0xBF)) {
++    if (op16) return false;
++    l.size = (p[i + 1] & 1) ? 2 : 1;
++    l.sign_extend = p[i + 1] >= 0xBE;
++    l.dest_bits = w ? 64 : 32;
++    i += 2;
++  } else if (p[i] == 0x63 && w && !op16) {
++    l.size = 4;
++    l.sign_extend = true;
++    l.dest_bits = 64;
++    i += 1;
++  } else {
++    return false;
++  }
++  const uint8_t modrm = p[i++];
++  const uint8_t mod = modrm >> 6, reg = (modrm >> 3) & 7, rm = modrm & 7;
++  if (mod == 3) return false;  // a register operand: not a load
++  l.reg = uint8_t(reg + ((rex & 4) ? 8 : 0));
++  if (l.reg == 4) return false;  // rsp
++  if (rm == 4) {
++    const uint8_t sib = p[i++];
++    l.scale = uint8_t(1u << (sib >> 6));
++    const uint8_t index = uint8_t(((sib >> 3) & 7) + ((rex & 2) ? 8 : 0));
++    if (index != 4) {
++      l.has_index = true;
++      l.index = index;
++    }
++    const uint8_t base = uint8_t((sib & 7) + ((rex & 1) ? 8 : 0));
++    if ((sib & 7) == 5 && mod == 0) {
++      l.has_base = false;  // disp32 with no base
++      int32_t d;
++      std::memcpy(&d, p + i, 4);
++      l.displacement = d;
++      i += 4;
++    } else {
++      l.has_base = true;
++      l.base = base;
++    }
++  } else if (rm == 5 && mod == 0) {
++    return false;  // RIP-relative
++  } else {
++    l.has_base = true;
++    l.base = uint8_t(rm + ((rex & 1) ? 8 : 0));
++  }
++  if (mod == 1) {
++    l.displacement = int8_t(p[i]);
++    i += 1;
++  } else if (mod == 2) {
++    int32_t d;
++    std::memcpy(&d, p + i, 4);
++    l.displacement = d;
++    i += 4;
++  }
++  l.length = uint8_t(i);
++  *out = l;
++  return true;
++}
++inline uint64_t EffectiveAddress(const Load& l, const uint64_t* regs) {
++  uint64_t a = uint64_t(int64_t(l.displacement));
++  if (l.has_base) a += regs[l.base];
++  if (l.has_index) a += regs[l.index] * l.scale;
++  return a;
++}
++// The register's new value from the bytes as they are in memory (little-endian host order).
++inline uint64_t LoadResult(const Load& l, const uint8_t* bytes, uint64_t old) {
++  uint64_t v = 0;
++  for (uint32_t i = 0; i < l.size; ++i) v |= uint64_t(bytes[i]) << (8 * i);
++  if (l.byte_swap) {
++    uint64_t s = 0;
++    for (uint32_t i = 0; i < l.size; ++i) s |= ((v >> (8 * i)) & 0xFF) << (8 * (l.size - 1 - i));
++    v = s;
++  }
++  const uint32_t bits = l.size * 8u;
++  if (l.sign_extend && bits < 64 && (v >> (bits - 1)) & 1) v |= ~uint64_t(0) << bits;
++  if (l.dest_bits == 64) return v;
++  if (l.dest_bits == 32) return v & 0xFFFFFFFFull;
++  return (old & ~uint64_t(0xFFFF)) | (v & 0xFFFF);  // 16-bit: the upper 48 bits stay
++}
++
++enum class Pass : uint8_t {
++  kPassed,        // a read outside the pending bytes: emulated, no wait
++  kNotDeferred,   // no deferral open: the usual fault path
++  kUndecodable,   // not a load this decodes (or the fault is not its access)
++  kOther,         // a write, crossing a 4 KiB page, a page not the probes' alone
++  kInside,        // the pending bytes: the usual path, which waits
++  kBudget,        // `pass off`, or `pass-limit` reads already let through in this deferral
++};
++// The fault handler's decision, under the global lock. `physical` and `size` are the decoded
++// access; `probe_only` says its page is read-watched by the probes alone (no fix 91 watch).
++inline Pass PassRead(bool deferred, bool is_write, bool decoded, bool crosses, bool probe_only,
++                     uint32_t physical, uint32_t size, const Snapshot& snapshot,
++                     uint32_t passes_so_far, uint32_t limit) {
++  if (!deferred) return Pass::kNotDeferred;
++  if (passes_so_far >= limit) return Pass::kBudget;
++  if (is_write) return Pass::kOther;
++  if (!decoded) return Pass::kUndecodable;
++  if (crosses || !probe_only) return Pass::kOther;
++  if (Overlaps(snapshot, physical, size)) return Pass::kInside;
++  return Pass::kPassed;
++}
++
++// The code behind the touches, under the global lock (the fault handler holds it), taken by the
++// GPU thread's line (under the lock too).
++struct PcSlot {
++  uint64_t host_pc = 0;
++  uint32_t passed = 0, waited_inside = 0, waited_outside = 0, not_passed = 0;
++  uint8_t bytes[8] = {};
++};
++struct PcTable {
++  static constexpr uint32_t kSlots = 8;
++  std::array<PcSlot, kSlots> slots{};
++  uint32_t used = 0;
++  uint64_t others = 0;
++  PcSlot* Find(uint64_t pc, const uint8_t* code) {
++    for (uint32_t i = 0; i < used; ++i) {
++      if (slots[i].host_pc == pc) return &slots[i];
++    }
++    if (used == kSlots) {
++      ++others;
++      return nullptr;
++    }
++    PcSlot& s = slots[used++];
++    s = PcSlot();
++    s.host_pc = pc;
++    if (code) std::memcpy(s.bytes, code, sizeof(s.bytes));
++    return &s;
++  }
++};
++inline PcTable& Pcs() {
++  static PcTable table;
++  return table;
++}
++
++// The third line: the reads let through, and the code behind the touches (most first).
++template <typename MapPc>
++inline std::string PassLine(Gate& g, PcTable& t, double window_s, MapPc&& map_pc) {
++  const uint64_t passed = g.passed.exchange(0, std::memory_order_relaxed);
++  const uint64_t inside = g.not_passed_inside.exchange(0, std::memory_order_relaxed);
++  const uint64_t undecodable = g.not_passed_undecodable.exchange(0, std::memory_order_relaxed);
++  const uint64_t other = g.not_passed_other.exchange(0, std::memory_order_relaxed);
++  const uint64_t budget = g.not_passed_budget.exchange(0, std::memory_order_relaxed);
++  std::array<PcSlot, PcTable::kSlots> slots = t.slots;
++  const uint32_t used = t.used;
++  const uint64_t others = t.others;
++  t = PcTable();
++  std::sort(slots.begin(), slots.begin() + used, [](const PcSlot& a, const PcSlot& b) {
++    return a.passed + a.waited_inside + a.waited_outside + a.not_passed >
++           b.passed + b.waited_inside + b.waited_outside + b.not_passed;
++  });
++  std::string code;
++  for (uint32_t i = 0; i < used; ++i) {
++    const PcSlot& s = slots[i];
++    char b[256];
++    std::snprintf(b, sizeof(b),
++                  "%s%s passed %u, waited inside %u, outside %u (bytes %02X %02X %02X %02X %02X "
++                  "%02X %02X %02X)",
++                  i ? "; " : "", map_pc(s.host_pc).c_str(), s.passed, s.waited_inside,
++                  s.waited_outside, s.bytes[0], s.bytes[1], s.bytes[2], s.bytes[3], s.bytes[4],
++                  s.bytes[5], s.bytes[6], s.bytes[7]);
++    code += b;
++  }
++  char buf[1100];
++  std::snprintf(buf, sizeof(buf),
++                "Memexport wait on touch (fix 278b), last %.0f s: reads outside the pending bytes "
++                "let through without a wait %llu; not let through: inside %llu, not a load it "
++                "decodes %llu, a write, a page crossing or a shared page %llu, over the limit "
++                "%llu; code: %s; %llu others",
++                window_s, static_cast<unsigned long long>(passed),
++                static_cast<unsigned long long>(inside),
++                static_cast<unsigned long long>(undecodable),
++                static_cast<unsigned long long>(other), static_cast<unsigned long long>(budget),
++                used ? code.c_str() : "none",
++                static_cast<unsigned long long>(others));
++  return buf;
++}
++
+ // ---- The GPU thread's counters and the line ------------------------------------------------
+ struct Window {
+   std::array<uint64_t, mb::kCauseCount> deferred{};  // sync points that deferred, by cause
+@@ -298,6 +575,8 @@ inline std::vector<std::string> Lines(const Window& w, Gate& g, double window_s)
+   const uint64_t timeouts = g.timeouts.exchange(0, std::memory_order_relaxed);
+   const uint64_t gpu = g.gpu_thread_touches.exchange(0, std::memory_order_relaxed);
+   const uint64_t rounds = g.rounds.exchange(0, std::memory_order_relaxed);
++  const uint64_t waits_inside = g.waits_inside.exchange(0, std::memory_order_relaxed);
++  const uint64_t waits_outside = g.waits_outside.exchange(0, std::memory_order_relaxed);
+   std::vector<std::string> out;
+   char buf[1100];
+   std::snprintf(
+@@ -318,11 +597,14 @@ inline std::vector<std::string> Lines(const Window& w, Gate& g, double window_s)
+   out.emplace_back(buf);
+   std::snprintf(
+       buf, sizeof(buf),
+-      "Memexport wait on touch (fix 278), last %.0f s: touches that waited %llu (reads %llu, "
+-      "writes %llu, not faults %llu; guest %llu, host %llu), %.2f ms/s in all, %.2f ms on "
++      "Memexport wait on touch (fix 278), last %.0f s: touches that waited %llu (inside the "
++      "pending bytes %llu, outside them on a watched page %llu; reads %llu, writes %llu, not "
++      "faults %llu; guest %llu, host %llu), %.2f ms/s in all, %.2f ms on "
+       "average, %.2f ms at most, again for a newer deferral %llu; gave up %llu, GPU-thread "
+       "touches %llu; the GPU thread waited for the GPU at closes %.2f ms/s (%llu closes)",
+-      window_s, static_cast<unsigned long long>(waits), static_cast<unsigned long long>(reads),
++      window_s, static_cast<unsigned long long>(waits),
++      static_cast<unsigned long long>(waits_inside), static_cast<unsigned long long>(waits_outside),
++      static_cast<unsigned long long>(reads),
+       static_cast<unsigned long long>(writes), static_cast<unsigned long long>(forced),
+       static_cast<unsigned long long>(guest), static_cast<unsigned long long>(host),
+       double(wait_ns) / 1e6 / s, waits ? double(wait_ns) / 1e6 / double(waits) : 0.0,
+diff --git a/include/xbox360ps5/memexport_touch_probe.hpp b/include/xbox360ps5/memexport_touch_probe.hpp
+--- a/include/xbox360ps5/memexport_touch_probe.hpp
++++ b/include/xbox360ps5/memexport_touch_probe.hpp
+@@ -28,8 +28,17 @@
+ #include <string>
+ #include <vector>
+ 
++namespace xe {
++class Exception;
++}
++
+ namespace xbox360ps5::memexport_touch {
+ 
++// Fix 278b: the fault handler (mmio_handler.cc, under the global critical region) offers a read
++// fault to fix 278 first; true when it was emulated (the instruction skipped).
++using PassHook = bool (*)(xe::Exception* ex, uint32_t guest_virtual);
++inline std::atomic<PassHook> pass_hook{nullptr};
++
+ // ---- What the fault path touches (memory.cc, mmio_handler.cc) ----------------------------
+ 
+ // True once the probe armed anything in this process; until then memory.cc skips the
+diff --git a/.deps/xenia-canary/src/xenia/memory.h b/.deps/xenia-canary/src/xenia/memory.h
+--- a/.deps/xenia-canary/src/xenia/memory.h
++++ b/.deps/xenia-canary/src/xenia/memory.h
+@@ -320,6 +320,10 @@ class PhysicalHeap : public BaseHeap {
+   // Xbox360PS5 (fix 278): whether every page of the range the guest can access
+   // in this view is read-watched by the memexport touch probes.
+   bool MemexportTouchCovered(uint32_t physical_address, uint32_t length);
++  // Xbox360PS5 (fix 278b): the page of this address is read-watched by the
++  // memexport touch probes alone; *physical gets the physical address. The
++  // caller holds the global critical region (the fault handler).
++  bool MemexportProbeOnlyRead(uint32_t virtual_address, uint32_t* physical);
+   template <bool enable_invalidation_notifications, bool enable_data_providers>
+   XE_NOINLINE void EnableAccessCallbacksInner(
+       const uint32_t system_page_first, const uint32_t system_page_last,
+@@ -602,6 +606,9 @@ class Memory {
+       bool enable_invalidation_notifications, bool enable_data_providers);
+   // Xbox360PS5 (fix 278): PhysicalHeap::MemexportTouchCovered in every view.
+   bool MemexportTouchCovered(uint32_t physical_address, uint32_t length);
++  // Xbox360PS5 (fix 278b): PhysicalHeap::MemexportProbeOnlyRead for a guest
++  // virtual address in a physical heap (false elsewhere).
++  bool MemexportProbeOnlyRead(uint32_t virtual_address, uint32_t* physical);
+ 
+   // Forces triggering of watch callbacks for a virtual address range if pages
+   // are watched there and unwatching them. Returns whether any page was
+diff --git a/.deps/xenia-canary/src/xenia/memory.cc b/.deps/xenia-canary/src/xenia/memory.cc
+--- a/.deps/xenia-canary/src/xenia/memory.cc
++++ b/.deps/xenia-canary/src/xenia/memory.cc
+@@ -799,6 +799,15 @@ bool Memory::MemexportTouchCovered(uint32_t physical_address, uint32_t length) {
+          heaps_.v7F000000.MemexportTouchCovered(physical_address, length);
+ }
+ 
++bool Memory::MemexportProbeOnlyRead(uint32_t virtual_address, uint32_t* physical) {
++  // Fix 278b: no lock here, the fault handler holds the global critical region.
++  BaseHeap* heap = LookupHeap(virtual_address);
++  if (!heap || heap->heap_type() != HeapType::kGuestPhysical) {
++    return false;
++  }
++  return static_cast<PhysicalHeap*>(heap)->MemexportProbeOnlyRead(virtual_address, physical);
++}
++
+ void* Memory::RegisterPhysicalMemoryReadCallback(
+     PhysicalMemoryReadCallback callback, void* callback_context) {
+   auto entry = new std::pair<PhysicalMemoryReadCallback, void*>(
+@@ -2358,6 +2367,27 @@ bool PhysicalHeap::MemexportTouchCovered(uint32_t physical_address, uint32_t len
+   return true;
+ }
+ 
++// Fix 278b: in the fault handler, under the global critical region: the page of this address
++// has a read watch the memexport touch probes armed and nobody else did.
++bool PhysicalHeap::MemexportProbeOnlyRead(uint32_t virtual_address, uint32_t* physical) {
++  if (virtual_address < heap_base_ || virtual_address - heap_base_ >= heap_size_) {
++    return false;
++  }
++  const uint32_t heap_relative_address = virtual_address - heap_base_;
++  const uint32_t page =
++      (heap_relative_address + host_address_offset()) >> system_page_shift_;
++  if (page >= system_page_count_) {
++    return false;
++  }
++  const SystemPageFlagsBlock& flags = system_page_flags_[page >> 6];
++  const uint64_t bit = uint64_t(1) << (page & 63);
++  if (!(flags.notify_on_read & flags.probe_read & ~flags.other_read & bit)) {
++    return false;
++  }
++  *physical = GetPhysicalAddress(virtual_address);
++  return true;
++}
++
+ template <bool enable_invalidation_notifications, bool enable_data_providers>
+ XE_NOINLINE void PhysicalHeap::EnableAccessCallbacksInner(
+     const uint32_t system_page_first, const uint32_t system_page_last,
+diff --git a/.deps/xenia-canary/src/xenia/cpu/mmio_handler.cc b/.deps/xenia-canary/src/xenia/cpu/mmio_handler.cc
+--- a/.deps/xenia-canary/src/xenia/cpu/mmio_handler.cc
++++ b/.deps/xenia-canary/src/xenia/cpu/mmio_handler.cc
+@@ -456,6 +456,15 @@ bool MMIOHandler::ExceptionCallback(Exception* ex) {
+     // Fix 277: the faulting instruction, for the memexport touch probe's hook.
+     xbox360ps5::memexport_touch::fault_host_pc.store(uint64_t(ex->pc()),
+                                                      std::memory_order_relaxed);
++    // Fix 278b: a read of other data on a page watched for a deferred memexport period is
++    // emulated there (no wait); anything else takes the usual path below.
++    if (!is_write && ex->fault_address() < uint64_t(physical_membase_)) {
++      if (auto pass = xbox360ps5::memexport_touch::pass_hook.load(std::memory_order_relaxed)) {
++        if (pass(ex, fault_guest_virtual_address)) {
++          return true;
++        }
++      }
++    }
+ #endif
+ #if XE_PLATFORM_LINUX
+     // On Linux, exception handling runs inside a signal handler (SIGSEGV).
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+@@ -622,6 +622,8 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   // Fix 278 (xbox360ps5/memexport_wait_touch.hpp): a sync point the guest learns of progress
+   // from does not close the period; its pages are watched and the first touch waits.
+   bool MemexportDefer(uint32_t cause, uint32_t address, uint32_t length);
++  // Fix 278b: in the fault handler, a read outside the pending bytes is emulated.
++  static bool MemexportPassHook(xe::Exception* ex, uint32_t guest_virtual);
+   void MemexportWaitTouchServe(bool idle_point);
+   void MemexportWaitTouchRefresh();
+   uint32_t MbMaxExports() const {
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -72,6 +72,7 @@
+ #include "xenia/cpu/function.h"            // fix 277
+ #include "xenia/cpu/processor.h"           // fix 277
+ #include "xenia/cpu/thread.h"              // fix 277: guest threads
++#include "xenia/base/exception_handler.h"   // fix 278b: the emulated reads
+ #endif
+ #include "xenia/kernel/user_module.h"
+ #include "xenia/ui/vulkan/vulkan_presenter.h"
+@@ -8854,7 +8855,10 @@ void VulkanCommandProcessor::MemexportTouchHook(uint32_t address, bool is_write,
+         (xe::cpu::Thread::IsInThread() ? gate.by_guest : gate.by_host)
+             .fetch_add(1, std::memory_order_relaxed);
+       }
+-      wt::Touch(
++      // Fix 278b: inside the pending bytes, or outside them on a watched page; and the code.
++      const bool inside = wt::Overlaps(wt::PendingSnapshot(), address, 1);
++      const uint64_t pc = mt::fault_host_pc.load(std::memory_order_relaxed);
++      const wt::TouchResult result = wt::Touch(
+           gate, gpu, uint64_t(wt::timeout_ms.load(std::memory_order_relaxed)) * 1000000ull,
+           [] { xe::global_critical_region::mutex().unlock(); },
+           [] { xe::global_critical_region::mutex().lock(); },
+@@ -8866,6 +8870,14 @@ void VulkanCommandProcessor::MemexportTouchHook(uint32_t address, bool is_write,
+               std::this_thread::sleep_for(std::chrono::microseconds(50));
+             }
+           });
++      if (result == wt::TouchResult::kWaited) {
++        (inside ? gate.waits_inside : gate.waits_outside).fetch_add(1, std::memory_order_relaxed);
++        if (fault && pc) {
++          if (wt::PcSlot* slot = wt::Pcs().Find(pc, reinterpret_cast<const uint8_t*>(pc))) {
++            ++(inside ? slot->waited_inside : slot->waited_outside);
++          }
++        }
++      }
+     }
+   }
+   mt::Event e;
+@@ -8953,6 +8965,70 @@ void VulkanCommandProcessor::MemexportTouchSelftest(
+          address, chosen);
+ }
+ 
++// Fix 278b: in the fault handler (a read fault, under the global critical region), before the
++// usual path. While a period is deferred, a general-register load of bytes outside its pending
++// pieces, on a page only the probes watch, is done here from the raw physical view (never
++// protected): the register is written and the instruction skipped, and the page stays watched.
++// Anything else returns false and takes the usual path (which waits for the close).
++static xe::Memory* wt_pass_memory = nullptr;
++bool VulkanCommandProcessor::MemexportPassHook(xe::Exception* ex, uint32_t guest_virtual) {
++  namespace wt = xbox360ps5::wait_on_touch;
++  wt::Gate& gate = wt::Global();
++  xe::Memory* const memory = wt_pass_memory;
++  if (!memory || !gate.deferred.load(std::memory_order_seq_cst)) {
++    return false;
++  }
++  const uint8_t* const code = reinterpret_cast<const uint8_t*>(ex->pc());
++  wt::Load load;
++  const bool decoded = wt::DecodeLoad(code, &load);
++  bool crosses = true, probe_only = false;
++  uint32_t physical = 0;
++  if (decoded) {
++    const uint64_t ea = wt::EffectiveAddress(load, ex->thread_context()->int_registers);
++    const uint64_t fault = ex->fault_address();
++    if (ea <= fault && fault - ea < load.size) {
++      const uint32_t first = guest_virtual - uint32_t(fault - ea);
++      crosses = ((first ^ (first + load.size - 1)) & ~uint32_t(0xFFF)) != 0;
++      if (!crosses) {
++        probe_only = memory->MemexportProbeOnlyRead(first, &physical);
++      }
++    }
++  }
++  const wt::Pass pass = wt::PassRead(
++      true, false, decoded, crosses, probe_only, physical, load.size, wt::PendingSnapshot(),
++      gate.deferral_passes.load(std::memory_order_relaxed),
++      gate.pass_limit.load(std::memory_order_relaxed));
++  wt::PcSlot* const slot = wt::Pcs().Find(ex->pc(), code);
++  switch (pass) {
++    case wt::Pass::kPassed:
++      break;
++    case wt::Pass::kInside:
++      gate.not_passed_inside.fetch_add(1, std::memory_order_relaxed);
++      return false;
++    case wt::Pass::kUndecodable:
++      gate.not_passed_undecodable.fetch_add(1, std::memory_order_relaxed);
++      if (slot) ++slot->not_passed;
++      return false;
++    case wt::Pass::kBudget:
++      gate.not_passed_budget.fetch_add(1, std::memory_order_relaxed);
++      if (slot) ++slot->not_passed;
++      return false;
++    default:
++      gate.not_passed_other.fetch_add(1, std::memory_order_relaxed);
++      if (slot) ++slot->not_passed;
++      return false;
++  }
++  uint8_t bytes[8] = {};
++  std::memcpy(bytes, memory->TranslatePhysical(physical), load.size);
++  uint64_t& reg = ex->ModifyIntRegister(load.reg);
++  reg = wt::LoadResult(load, bytes, reg);
++  ex->set_resume_pc(ex->pc() + load.length);
++  gate.passed.fetch_add(1, std::memory_order_relaxed);
++  gate.deferral_passes.fetch_add(1, std::memory_order_relaxed);
++  if (slot) ++slot->passed;
++  return true;
++}
++
+ // Fix 278: at a sync point the guest only learns of progress from, the period stays open: the
+ // deferral starts (a fault from now on waits), then every pending piece gets the probes' read
+ // watch, then the watches are checked in every view. Not covered in full: the caller closes.
+@@ -8981,6 +9057,7 @@ bool VulkanCommandProcessor::MemexportDefer(uint32_t cause, uint32_t address, ui
+     {
+       auto global_lock = xe::global_critical_region::Acquire();
+       xbox360ps5::memexport_touch::arming = true;
++      wt::PendingSnapshot().Publish(pieces);  // fix 278b: what the fault handler compares with
+       for (const mb::Piece& piece : pieces) {
+         memory_->EnablePhysicalMemoryAccessCallbacks(piece.start, piece.length, false, true);
+       }
+@@ -9064,10 +9141,12 @@ void VulkanCommandProcessor::MemexportWaitTouchRefresh() {
+     wt_latch_logged_ = false;
+     XELOGW(
+         "Memexport wait on touch (fix 278): {}; export cap {} while deferring; lazy close {}; a "
+-        "waiting thread gives up after {} ms; {} words not understood; from {}",
++        "waiting thread gives up after {} ms; reads outside the pending bytes (fix 278b) {}, at "
++        "most {} a deferral; {} words not understood; from {}",
+         wt_settings_.on ? "on (the guest's sync points do not wait; the first touch does)"
+                         : "off (fix 235 closes as before)",
+         wt_settings_.exports, wt_settings_.lazy ? "on" : "off", wt_settings_.timeout_ms,
++        wt_settings_.pass ? "let through" : "wait", wt_settings_.pass_limit,
+         wt_settings_.not_understood, from);
+     if (wt_settings_.on && !wt_on_) {
+       wt_summary_ = now;
+@@ -9091,9 +9170,15 @@ void VulkanCommandProcessor::MemexportWaitTouchRefresh() {
+     on = false;
+   }
+   wt::timeout_ms.store(wt_settings_.timeout_ms, std::memory_order_relaxed);
++  gate.pass_limit.store(wt_settings_.pass ? wt_settings_.pass_limit : 0,
++                        std::memory_order_relaxed);
+   if (on) {
+     mt::used.store(true, std::memory_order_relaxed);
+     mt::hook.store(&VulkanCommandProcessor::MemexportTouchHook, std::memory_order_relaxed);
++    wt_pass_memory = memory_;
++    mt::pass_hook.store(&VulkanCommandProcessor::MemexportPassHook, std::memory_order_relaxed);
++  } else {
++    mt::pass_hook.store(nullptr, std::memory_order_relaxed);  // fix 278b
+   }
+   wt_on_ = on;  // a deferral still open after "off" closes at the next draw (lifecycle)
+   if (!wt_on_) {
+@@ -9106,6 +9191,30 @@ void VulkanCommandProcessor::MemexportWaitTouchRefresh() {
+   for (const std::string& line : wt::Lines(wt_window_, gate, window)) {
+     XELOGW("{}", line);
+   }
++  {
++    // Fix 278b: the reads let through, and the code behind the touches (guest addresses).
++    xe::cpu::backend::CodeCache* const code_cache =
++        kernel_state_ && kernel_state_->processor() && kernel_state_->processor()->backend()
++            ? kernel_state_->processor()->backend()->code_cache()
++            : nullptr;
++    auto map_pc = [code_cache](uint64_t pc) -> std::string {
++      xe::cpu::GuestFunction* const function =
++          code_cache ? code_cache->LookupFunction(pc) : nullptr;
++      if (!function) {
++        return fmt::format("host code {:X}", pc);
++      }
++      return fmt::format("{:08X} (function {:08X})",
++                         function->MapMachineCodeToGuestAddress(uintptr_t(pc)),
++                         function->address());
++    };
++    wt::PcTable pcs;
++    {
++      auto global_lock = xe::global_critical_region::Acquire();
++      pcs = wt::Pcs();
++      wt::Pcs() = wt::PcTable();
++    }
++    XELOGW("{}", wt::PassLine(gate, pcs, window, map_pc));
++  }
+   wt_window_ = wt::Window();
+   wt_summary_ = now;
+ }

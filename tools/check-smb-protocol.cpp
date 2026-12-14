@@ -94,6 +94,23 @@ int main(int argc, char** argv) {
           out.length == 16);
     CHECK(h[6] == 1 && h[7] == 0);  // little-endian u16 after the type
 #endif
+#ifdef TXSM_HAS_PROMOTE
+    // Fix 254h: PROMOTE is request 11 (after SHUTDOWN; the earlier numbers never move) and carries
+    // u32 handle, u64 offset, u32 length: 16 bytes.
+    CHECK(TXSM_PROMOTE == 11 && TXSM_SHUTDOWN == 10 && TXSM_READ == 7 && TXSM_LOG == 0x40);
+    {
+      uint8_t p[16];
+      txsm_cursor w = txsm_cursor_make(p, sizeof(p));
+      txsm_put_u32(&w, 5);
+      txsm_put_u64(&w, 3ull << 30);
+      txsm_put_u32(&w, 256u * 1024u);
+      CHECK(w.ok && w.at == sizeof(p));
+      txsm_header_write(h, TXSM_PROMOTE, 79, uint32_t(w.at));
+      CHECK(txsm_header_read(h, &out) && out.type == TXSM_PROMOTE && out.flags == 0 && out.length == 16);
+      txsm_cursor r = txsm_cursor_make(p, sizeof(p));
+      CHECK(txsm_get_u32(&r) == 5 && txsm_get_u64(&r) == (3ull << 30) && txsm_get_u32(&r) == 256u * 1024u && r.ok);
+    }
+#endif
     txsm_header_write(h, TXSM_READ, 1, TXSM_MAX_PAYLOAD + 1);
     CHECK(!txsm_header_read(h, &out));  // too large
     txsm_header_write(h, TXSM_READ, 1, 10);

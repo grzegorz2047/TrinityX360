@@ -1,0 +1,506 @@
+diff --git a/.deps/xenia-canary/src/xenia/gpu/texture_cache.cc b/.deps/xenia-canary/src/xenia/gpu/texture_cache.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/texture_cache.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/texture_cache.cc
+@@ -292,6 +292,9 @@ void TextureCache::CompletedSubmissionUpdated(
+ void TextureCache::BeginSubmission(uint64_t new_submission_index) {
+   assert_true(new_submission_index > current_submission_index_);
+   current_submission_index_ = new_submission_index;
++#if XE_PLATFORM_PS5
++  binding_reuse_.Clear();  // fix 269: entries hold one submission's bindings
++#endif
+   current_submission_time_ = xe::Clock::QueryHostUptimeMillis();
+ }
+ 
+@@ -310,6 +313,9 @@ void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled,
+   }
+   start_unscaled &= 0x1FFFFFFF;
+   length_unscaled = std::min(length_unscaled, 0x20000000 - start_unscaled);
++#if XE_PLATFORM_PS5
++  MoveBindingReuseGeneration();  // fix 269: scaled-resolve marks and textures change
++#endif
+ 
+   if (IsDrawResolutionScaled()) {
+     uint32_t page_first = start_unscaled >> 12;
+@@ -369,6 +375,42 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
+   xbox360ps5::frame_cost::ArmKindScope frame_cost_kind(xbox360ps5::frame_cost::kArmTexture);  // fix 78
+   const auto& regs = register_file();
+ 
++#if XE_PLATFORM_PS5
++  // Fix 269 (xbox360ps5/texture_set_memo.hpp): the bindings an earlier draw of this
++  // submission got for the same fetch words, unless a texture just went out of date (the full
++  // path below resets every binding then).
++  using ReuseMemo = decltype(binding_reuse_);
++  ReuseMemo::Key reuse_key;
++  bool reuse_store = false;
++  uint64_t reuse_generation = 0;
++  if (binding_reuse_on_) {
++    reuse_generation =
++        binding_reuse_generation_.load(std::memory_order_acquire);
++    if (texture_became_outdated_.load(std::memory_order_acquire) ||
++        !ReuseMemo::MakeKey(
++            used_texture_mask,
++            &regs.values[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0],
++            current_submission_index_, reuse_generation, binding_epoch_,
++            reuse_key)) {
++      ++binding_reuse_stats_.skipped;
++    } else if (const ReuseMemo::Entry* entry = binding_reuse_.Find(reuse_key)) {
++      uint32_t slots = used_texture_mask, slot, n = 0;
++      while (xe::bit_scan_forward(slots, &slot)) {
++        slots = xe::clear_lowest_bit(slots);
++        texture_bindings_[slot] = entry->bindings[n];
++        RestoreBindingImpl(slot, entry->impls[n]);
++        ++n;
++      }
++      texture_bindings_in_sync_ |= used_texture_mask;
++      ++binding_reuse_stats_.hits;
++      return;
++    } else {
++      ++binding_reuse_stats_.misses;
++      reuse_store = true;
++    }
++  }
++#endif
++
+   if (texture_became_outdated_.exchange(false, std::memory_order_acquire)) {
+     // A texture has become outdated - make sure whether textures are outdated
+     // is rechecked in this draw and in subsequent ones to reload the new data
+@@ -482,6 +524,55 @@ void TextureCache::RequestTextures(uint32_t used_texture_mask) {
+   if (bindings_changed) {
+     UpdateTextureBindingsImpl(bindings_changed);
+   }
++
++#if XE_PLATFORM_PS5
++  // Fix 269: keep what the full path left, if nothing moved while it ran and every texture it
++  // bound exists and is up to date.
++  if (reuse_store) {
++    bool keep = binding_reuse_generation_.load(std::memory_order_acquire) ==
++                    reuse_generation &&
++                !texture_became_outdated_.load(std::memory_order_acquire);
++    const auto usable = [](const Texture* texture) {
++      return texture && !texture->base_outdated_lockless() &&
++             !texture->mips_outdated_lockless();
++    };
++    uint32_t slots = used_texture_mask, slot;
++    while (keep && xe::bit_scan_forward(slots, &slot)) {
++      slots = xe::clear_lowest_bit(slots);
++      const TextureBinding& binding = texture_bindings_[slot];
++      if (!binding.key.is_valid) {
++        continue;  // reset by the fetch words alone
++      }
++      if (IsSignedVersionSeparateForFormat(binding.key)) {
++        if (texture_util::IsAnySignNotSigned(binding.swizzled_signs) &&
++            !usable(binding.texture)) {
++          keep = false;
++        }
++        if (texture_util::IsAnySignSigned(binding.swizzled_signs) &&
++            !usable(binding.texture_signed)) {
++          keep = false;
++        }
++      } else if (!usable(binding.texture)) {
++        keep = false;
++      }
++    }
++    if (keep) {
++      ReuseMemo::Entry& entry = binding_reuse_.Slot(reuse_key);
++      slots = used_texture_mask;
++      uint32_t n = 0;
++      while (xe::bit_scan_forward(slots, &slot)) {
++        slots = xe::clear_lowest_bit(slots);
++        entry.bindings[n] = texture_bindings_[slot];
++        SaveBindingImpl(slot, entry.impls[n]);
++        ++n;
++      }
++      entry.valid = true;
++      ++binding_reuse_stats_.stores;
++    } else {
++      ++binding_reuse_stats_.refused;
++    }
++  }
++#endif
+ }
+ 
+ const char* TextureCache::TextureKey::GetLogDimensionName(
+@@ -1287,6 +1378,9 @@ void TextureCache::BindingInfoFromFetchConstant(
+ }
+ 
+ void TextureCache::ResetTextureBindings(bool from_destructor) {
++#if XE_PLATFORM_PS5
++  MoveBindingReuseGeneration();  // fix 269: bindings found again from scratch
++#endif
+   uint32_t bindings_reset = 0;
+   for (size_t i = 0; i < texture_bindings_.size(); ++i) {
+     TextureBinding& binding = texture_bindings_[i];
+@@ -1383,6 +1477,9 @@ void TextureCache::ScaledResolveGlobalWatchCallback(
+     // Resolves themselves do exactly the opposite of what this should do.
+     return;
+   }
++#if XE_PLATFORM_PS5
++  MoveBindingReuseGeneration();  // fix 269: scaled-resolve marks change (any thread)
++#endif
+   // Mark scaled resolve ranges as non-scaled. Textures themselves will be
+   // invalidated by their shared memory watches.
+   uint32_t resolve_page_first = address_first >> 12;
+diff --git a/.deps/xenia-canary/src/xenia/gpu/texture_cache.h b/.deps/xenia-canary/src/xenia/gpu/texture_cache.h
+--- a/.deps/xenia-canary/src/xenia/gpu/texture_cache.h
++++ b/.deps/xenia-canary/src/xenia/gpu/texture_cache.h
+@@ -26,6 +26,7 @@
+ #include "xenia/gpu/shared_memory.h"
+ #include "xenia/gpu/texture_util.h"
+ #include "xenia/gpu/xenos.h"
++#include "xbox360ps5/texture_set_memo.hpp"  // fix 269
+ 
+ namespace xe {
+ namespace gpu {
+@@ -139,6 +140,23 @@ class TextureCache {
+   }
+ 
+   virtual void RequestTextures(uint32_t used_texture_mask);
++#if XE_PLATFORM_PS5
++  // Fix 269 (xbox360ps5/texture_set_memo.hpp): the draws of a submission whose used fetch
++  // constants hold an earlier draw's words get that draw's bindings back (the word "textures"
++  // in draw-memo.txt). Switching forgets every entry.
++  void SetBindingReuse(bool on) {
++    if (on != binding_reuse_on_) {
++      binding_reuse_on_ = on;
++      binding_reuse_.Clear();
++    }
++  }
++  // The numbers since the last call (the 30 s line).
++  xbox360ps5::texture_set_memo::Stats TakeBindingReuseStats() {
++    const xbox360ps5::texture_set_memo::Stats stats = binding_reuse_stats_;
++    binding_reuse_stats_ = xbox360ps5::texture_set_memo::Stats();
++    return stats;
++  }
++#endif
+ 
+   // "ActiveTexture" means as of the latest RequestTextures call.
+ 
+@@ -708,6 +726,24 @@ class TextureCache {
+   // Called when something in a texture binding is changed for the
+   // implementation to update the internal dependencies of the binding.
+   virtual void UpdateTextureBindingsImpl(uint32_t fetch_constant_mask) {}
++#if XE_PLATFORM_PS5
++  // Fix 269: the implementation's part of a binding (what UpdateTextureBindingsImpl derived
++  // from it), kept with a remembered texture set and put back with it.
++  struct BindingImplWords {
++    uint64_t words[2];
++  };
++  virtual void SaveBindingImpl(uint32_t fetch_constant_index,
++                               BindingImplWords& out) const {
++    out = BindingImplWords();
++  }
++  virtual void RestoreBindingImpl(uint32_t fetch_constant_index,
++                                  const BindingImplWords& in) {}
++  // Whatever a remembered texture set gave may differ now (bindings reset, scaled-resolve
++  // marks changed).
++  void MoveBindingReuseGeneration() {
++    binding_reuse_generation_.fetch_add(1, std::memory_order_acq_rel);
++  }
++#endif
+ 
+   // Checks if there are any pages that contain scaled resolve data within the
+   // range.
+@@ -783,6 +819,11 @@ class TextureCache {
+   uint32_t texture_bindings_in_sync_ = 0;
+ #if XE_PLATFORM_PS5
+   uint64_t binding_epoch_ = 1;  // fix 104
++  // Fix 269 (GPU thread, the generation also from the memory watches).
++  bool binding_reuse_on_ = false;
++  std::atomic<uint64_t> binding_reuse_generation_{1};
++  xbox360ps5::texture_set_memo::Memo<TextureBinding, BindingImplWords> binding_reuse_;
++  xbox360ps5::texture_set_memo::Stats binding_reuse_stats_;
+ #endif
+ };
+ 
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -8693,6 +8693,9 @@ void VulkanCommandProcessor::DrawMemoRefresh() {
+     draw_memo_settings_ = next;
+     draw_memo_logged_ = true;
+     DrawMemoReset();
++    if (texture_cache_) {  // fix 269
++      texture_cache_->SetBindingReuse(draw_memo_settings_.on(dm::kTextures));
++    }
+   }
+   const double window =
+       std::chrono::duration<double>(now - draw_memo_summary_).count();
+@@ -8705,7 +8708,17 @@ void VulkanCommandProcessor::DrawMemoRefresh() {
+     s.pipeline_misses = draw_memo_pipeline_.misses;
+     s.viewport_hits = draw_memo_viewport_.hits;
+     s.viewport_misses = draw_memo_viewport_.misses;
+-    if (draw_memo_settings_.pieces || s.draws) {
++    if (texture_cache_) {  // fix 269
++      const xbox360ps5::texture_set_memo::Stats t =
++          texture_cache_->TakeBindingReuseStats();
++      s.texture_hits = t.hits;
++      s.texture_misses = t.misses;
++      s.texture_stores = t.stores;
++      s.texture_refused = t.refused;
++      s.texture_skipped = t.skipped;
++    }
++    if (draw_memo_settings_.pieces || s.draws || s.texture_hits ||
++        s.texture_misses) {
+       XELOGW("{}", dm::SummaryLine(s, draw_memo_settings_, window));
+     }
+     draw_memo_stats_ = dm::Stats();
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_texture_cache.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_texture_cache.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_texture_cache.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_texture_cache.cc
+@@ -1968,6 +1968,24 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
+   return true;
+ }
+ 
++#if XE_PLATFORM_PS5
++// Fix 269 (xbox360ps5/texture_set_memo.hpp): the views are what UpdateTextureBindingsImpl
++// derived from the binding; they live as long as their texture (fix 104's epoch is in the key).
++void VulkanTextureCache::SaveBindingImpl(uint32_t fetch_constant_index,
++                                         BindingImplWords& out) const {
++  static_assert(sizeof(VulkanTextureBinding) <= sizeof(BindingImplWords),
++                "fix 269: a binding's views fit the words kept for it");
++  out = BindingImplWords();
++  std::memcpy(out.words, &vulkan_texture_bindings_[fetch_constant_index],
++              sizeof(VulkanTextureBinding));
++}
++void VulkanTextureCache::RestoreBindingImpl(uint32_t fetch_constant_index,
++                                            const BindingImplWords& in) {
++  std::memcpy(&vulkan_texture_bindings_[fetch_constant_index], in.words,
++              sizeof(VulkanTextureBinding));
++}
++#endif
++
+ void VulkanTextureCache::UpdateTextureBindingsImpl(
+     uint32_t fetch_constant_mask) {
+   uint32_t bindings_remaining = fetch_constant_mask;
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_texture_cache.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_texture_cache.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_texture_cache.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_texture_cache.h
+@@ -228,6 +228,13 @@ class VulkanTextureCache final : public TextureCache {
+       uint32_t length_scaled_alignment_log2 = 0) override;
+ 
+   void UpdateTextureBindingsImpl(uint32_t fetch_constant_mask) override;
++#if XE_PLATFORM_PS5
++  // Fix 269: a binding's two image views, kept with a remembered texture set.
++  void SaveBindingImpl(uint32_t fetch_constant_index,
++                       BindingImplWords& out) const override;
++  void RestoreBindingImpl(uint32_t fetch_constant_index,
++                          const BindingImplWords& in) override;
++#endif
+ 
+  private:
+   enum LoadDescriptorSetIndex {
+diff --git a/include/xbox360ps5/draw_memo.hpp b/include/xbox360ps5/draw_memo.hpp
+--- a/include/xbox360ps5/draw_memo.hpp
++++ b/include/xbox360ps5/draw_memo.hpp
+@@ -20,11 +20,13 @@
+ // by DrawExtentEstimator's CPU vertex path, which no memo covers.
+ //
+ // The switch: draw-memo.txt in the title folder, read at most once a second; absent = all off.
+-// Words: "state" (this fix), "all"/"on"/"1" (every piece this build has), "off"/"0".
++// Words: "state" (this fix), "textures" (fix 269), "all"/"on"/"1" (every piece this build
++// has), "off"/"0".
+ // Every 30 s, while a piece is on, a line counts hits, misses and generation moves.
+ // No Xenia headers: tools/check-draw-memo.cpp drives it.
+ #pragma once
+ #define XBOX360PS5_DRAW_MEMO_STATE 1  // fix 268
++#define XBOX360PS5_DRAW_MEMO_TEXTURES 1  // fix 269
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstdio>
+@@ -39,6 +41,7 @@ namespace draw_memo {
+ // The pieces, one bit each, and the switch file's words for them.
+ enum Piece : uint32_t {
+   kState = 1u << 0,  // fix 268: modifications, translations, pipeline, viewport
++  kTextures = 1u << 1,  // fix 269: texture bindings per submission (texture_set_memo.hpp)
+ };
+ struct PieceWord {
+   const char* word;
+@@ -48,6 +51,7 @@ struct PieceWord {
+ inline const std::vector<PieceWord>& PieceWords() {
+   static const std::vector<PieceWord> words = {
+       {"state", kState, "draw state (268)"},
++      {"textures", kTextures, "texture bindings (269)"},
+   };
+   return words;
+ }
+@@ -201,6 +205,9 @@ struct Stats {
+   uint64_t pipeline_hits = 0, pipeline_misses = 0;
+   uint64_t viewport_hits = 0, viewport_misses = 0;
+   uint64_t resets = 0;  // all memos forgotten (switch change, caches cleared)
++  // Fix 269 (the texture cache's numbers, texture_set_memo::Stats).
++  uint64_t texture_hits = 0, texture_misses = 0, texture_stores = 0, texture_refused = 0,
++           texture_skipped = 0;
+ };
+ 
+ inline double Percent(uint64_t part, uint64_t whole) {
+@@ -208,13 +215,15 @@ inline double Percent(uint64_t part, uint64_t whole) {
+ }
+ 
+ inline std::string SummaryLine(const Stats& s, const Settings& settings, double window_s) {
+-  char text[768];
++  char text[1024];
+   std::snprintf(
+       text, sizeof(text),
+-      "Draw memo, last %.0f s (fix 268, %s): %llu draws, %llu generation moves; draw state: "
+-      "modifications %llu hits / %llu misses (%.0f%%), pipeline %llu / %llu (%.0f%%), viewport "
+-      "%llu / %llu (%.0f%%); %llu resets",
+-      window_s, settings.on(kState) ? "state on" : "state off", (unsigned long long)s.draws,
++      "Draw memo, last %.0f s (fix 268, %s; fix 269, %s): %llu draws, %llu generation moves; "
++      "draw state: modifications %llu hits / %llu misses (%.0f%%), pipeline %llu / %llu "
++      "(%.0f%%), viewport %llu / %llu (%.0f%%); %llu resets; texture bindings: %llu hits / %llu "
++      "misses (%.0f%%), %llu kept, %llu not kept, %llu not looked up",
++      window_s, settings.on(kState) ? "state on" : "state off",
++      settings.on(kTextures) ? "textures on" : "textures off", (unsigned long long)s.draws,
+       (unsigned long long)s.generation_moves, (unsigned long long)s.modification_hits,
+       (unsigned long long)s.modification_misses,
+       Percent(s.modification_hits, s.modification_hits + s.modification_misses),
+@@ -222,7 +231,11 @@ inline std::string SummaryLine(const Stats& s, const Settings& settings, double
+       Percent(s.pipeline_hits, s.pipeline_hits + s.pipeline_misses),
+       (unsigned long long)s.viewport_hits, (unsigned long long)s.viewport_misses,
+       Percent(s.viewport_hits, s.viewport_hits + s.viewport_misses),
+-      (unsigned long long)s.resets);
++      (unsigned long long)s.resets, (unsigned long long)s.texture_hits,
++      (unsigned long long)s.texture_misses,
++      Percent(s.texture_hits, s.texture_hits + s.texture_misses),
++      (unsigned long long)s.texture_stores, (unsigned long long)s.texture_refused,
++      (unsigned long long)s.texture_skipped);
+   return text;
+ }
+ 
+diff --git a/include/xbox360ps5/texture_set_memo.hpp b/include/xbox360ps5/texture_set_memo.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/texture_set_memo.hpp
+@@ -0,0 +1,132 @@
++// SPDX-License-Identifier: MIT
++// Fix 269 of the source rebuild (tools/source-1.0.2/fixes/269-texture-set-memo.patch): a draw
++// whose used texture fetch constants hold the same words as an earlier draw's in the same
++// submission gets that draw's texture bindings back instead of working them out again.
++//
++// TextureCache::RequestTextures parses every fetch constant whose bits changed since it last
++// looked (BindingInfoFromFetchConstant, the host swizzle, the scale bits), finds the texture
++// (FindOrCreateTexture), checks its data (LoadTexturesData) and updates the backend's views
++// (UpdateTextureBindingsImpl). Games switch between a few texture sets in a frame (A, B, A, ...),
++// so most draws parse sets they parsed a moment ago. Grand Theft Auto IV at 1x on
++// 1.0.10_candidate_1: 255,218 calls a second, 97 ms/s ("textures" in the frame time detail).
++//
++// An entry is the used-slot mask, the 6 words of every used slot, the submission, the texture
++// cache's reuse generation and fix 104's binding epoch; its value is what the full path left in
++// each used slot (the binding and the backend's part of it). Equal keys give the full path's
++// answer:
++//  - the binding's key, swizzle, scale bits and signs are functions of the fetch words alone;
++//  - the texture for a key is the one in the cache's map, which changes only when textures are
++//    destroyed (fix 104's epoch moves) or a range's scaled-resolve marks change (the generation
++//    moves in MarkRangeAsResolved and in the scaled-resolve watch);
++//  - a texture's data goes out of date only through its memory watch, which raises the cache's
++//    "a texture became outdated" flag: a draw with the flag up takes the full path, and that path
++//    resets every binding (the generation moves);
++//  - an entry is kept only when the full path ran without the generation moving, every texture
++//    it bound exists and none is out of date.
++// The backend's usage step (Vulkan: marking each texture used in this submission, its layout
++// barrier) runs after either path as before.
++// The switch: the word "textures" in draw-memo.txt (fix 268). No Xenia headers:
++// tools/check-texture-set-memo.cpp drives it.
++#pragma once
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <type_traits>
++
++namespace xbox360ps5 {
++namespace texture_set_memo {
++
++constexpr uint32_t kWordsPerSlot = 6;  // a texture fetch constant
++
++// The 30 s line's numbers (GPU thread).
++struct Stats {
++  uint64_t hits = 0;      // bindings given back
++  uint64_t misses = 0;    // the full path ran
++  uint64_t stores = 0;    // entries kept after the full path
++  uint64_t refused = 0;   // full path results not kept (the generation moved, a texture
++                          // missing or out of date)
++  uint64_t skipped = 0;   // too many slots, or a texture just went out of date (no lookup)
++};
++
++// `Binding` is the texture cache's binding of a slot (trivially copyable), `Impl` the backend's
++// part of it. Up to kSlots used slots per draw and kEntries entries (the oldest replaced).
++template <class Binding, class Impl, size_t kSlots = 8, size_t kEntries = 8>
++class Memo {
++  static_assert(std::is_trivially_copyable<Binding>::value, "bindings are copied as bytes");
++  static_assert(std::is_trivially_copyable<Impl>::value, "backend parts are copied as bytes");
++
++ public:
++  struct Key {
++    uint32_t mask = 0;
++    uint32_t count = 0;  // used slots
++    uint64_t submission = 0;
++    uint64_t generation = 0;
++    uint64_t epoch = 0;
++    uint32_t words[kSlots * kWordsPerSlot] = {};
++  };
++  struct Entry {
++    bool valid = false;
++    Key key;
++    Binding bindings[kSlots];
++    Impl impls[kSlots];
++  };
++
++  static constexpr size_t slots() { return kSlots; }
++
++  // Fills `key` from the fetch constants (`fetch_words` = the register file from the first
++  // fetch constant on). False when more slots are used than an entry holds.
++  static bool MakeKey(uint32_t mask, const uint32_t* fetch_words, uint64_t submission,
++                      uint64_t generation, uint64_t epoch, Key& key) {
++    key = Key();
++    key.mask = mask;
++    key.submission = submission;
++    key.generation = generation;
++    key.epoch = epoch;
++    uint32_t count = 0;
++    for (uint32_t slot = 0; slot < 32; ++slot) {
++      if (!(mask & (UINT32_C(1) << slot))) continue;
++      if (count >= kSlots) return false;
++      std::memcpy(&key.words[count * kWordsPerSlot], fetch_words + slot * kWordsPerSlot,
++                  kWordsPerSlot * sizeof(uint32_t));
++      ++count;
++    }
++    key.count = count;
++    return true;
++  }
++
++  const Entry* Find(const Key& key) const {
++    for (const Entry& e : entries_) {
++      if (e.valid && e.key.mask == key.mask && e.key.submission == key.submission &&
++          e.key.generation == key.generation && e.key.epoch == key.epoch &&
++          std::memcmp(e.key.words, key.words, key.count * kWordsPerSlot * sizeof(uint32_t)) ==
++              0) {
++        return &e;
++      }
++    }
++    return nullptr;
++  }
++
++  // The entry to fill for `key`: the one with the same key if any, else the oldest.
++  Entry& Slot(const Key& key) {
++    for (Entry& e : entries_) {
++      if (e.valid && std::memcmp(&e.key, &key, sizeof(Key)) == 0) return e;
++    }
++    Entry& e = entries_[next_];
++    next_ = (next_ + 1) % kEntries;
++    e.valid = false;
++    e.key = key;
++    return e;
++  }
++
++  void Clear() {
++    for (Entry& e : entries_) e.valid = false;
++    next_ = 0;
++  }
++
++ private:
++  Entry entries_[kEntries];
++  size_t next_ = 0;
++};
++
++}  // namespace texture_set_memo
++}  // namespace xbox360ps5

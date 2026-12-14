@@ -1,0 +1,150 @@
+diff --git a/include/xbox360ps5/body_scale.hpp b/include/xbox360ps5/body_scale.hpp
+--- a/include/xbox360ps5/body_scale.hpp
++++ b/include/xbox360ps5/body_scale.hpp
+@@ -23,6 +23,10 @@
+ #include <cmath>
+ #include <cstdint>
+ #include <mutex>
++#include <string>       // fix 306c: elbow-gate.txt
++#include <string_view>
++#include <fcntl.h>
++#include <unistd.h>
+ 
+ #include "xbox360ps5/motion_input.hpp"
+ #include "xbox360ps5/skeleton_resample.hpp"  // fix 303: the pose between two phone packets
+@@ -54,6 +58,76 @@ constexpr float kRaisedElbowDrop = 0.08f;
+ // reach, instead of 0.04-0.08 m from them. Titles that find the hand themselves (no seam: Kinect
+ // Sports) get the gate. Set when the seam is bound, cleared when a title binds without it.
+ inline std::atomic<bool> hand_reach_from_pose{false};
++// Fix 306c: the gate in those titles too, unless elbow-gate.txt says "old". In Dragon Ball Z's
++// menu (1.0.10-work-fix306b-307-308) the right hand held out at the screen looks to the phone as
++// the wound-up push does (elbow 0.12-0.23 m below the shoulder, the hand 0.38-0.51 m in front and
++// on the shoulder in the picture): the rule put it 0.04-0.12 m behind the shoulder and let it go
++// again as the hand moved, about 0.5 m in depth each time. In three 10 s menu recordings the
++// title's own hand stepped over 0.10 m in one game frame 15, 6 and 6 times, as the rule gives
++// it (14, 6, 6), against 2, 2 and 2 with the gate, as the phone's own hand. The menu was hard to
++// use on 1.0.9 too (the same rule: 15, 3, 3). The push from the shoulder did not start on
++// 1.0.5_candidate_8 with the rule either; elbow-gate.txt in the data folder with the word "old"
++// gives such titles the rule as it was, to compare (re-read every 2 s).
++#define XBOX360PS5_FIX306C_ELBOW_GATE_SEAM 1  // fix 306c (the host checks look for it)
++namespace elbow_gate {
++// The switch's first word: "old" (any case).
++inline bool ParseOld(std::string_view text) {
++  size_t i = 0;
++  while (i < text.size() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n' ||
++                             text[i] == '\xEF' || text[i] == '\xBB' || text[i] == '\xBF'))
++    ++i;
++  if (text.size() - i < 3) return false;
++  auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? char(c - 'A' + 'a') : c; };
++  if (lower(text[i]) != 'o' || lower(text[i + 1]) != 'l' || lower(text[i + 2]) != 'd') return false;
++  const size_t end = i + 3;
++  return end == text.size() || !((text[end] >= 'a' && text[end] <= 'z') || (text[end] >= 'A' && text[end] <= 'Z') ||
++                                 (text[end] >= '0' && text[end] <= '9'));
++}
++// For the host check: another file instead of the data folder's (nullptr: the console's).
++inline std::atomic<const char*> path_override{nullptr};
++inline bool ReadOld() {
++  const char* override_path = path_override.load(std::memory_order_acquire);
++#ifdef XBOX360PS5_DATA_ROOT
++  const char* const console_path = XBOX360PS5_DATA_ROOT "/elbow-gate.txt";
++#else
++  const char* const console_path = nullptr;
++#endif
++  const char* path = override_path ? override_path : console_path;
++  if (!path) return false;
++  const int fd = ::open(path, O_RDONLY);
++  if (fd < 0) return false;
++  char buffer[64];
++  const ssize_t got = ::read(fd, buffer, sizeof(buffer));
++  ::close(fd);
++  return got > 0 && ParseOld(std::string_view(buffer, size_t(got)));
++}
++constexpr int64_t kRecheckMs = 2000;
++inline std::atomic<bool> old{false};
++inline std::atomic<int64_t> checked_ms{INT64_MIN};
++inline bool Old(int64_t now_ms) {
++  int64_t last = checked_ms.load(std::memory_order_relaxed);
++  if (last != INT64_MIN && now_ms - last < kRecheckMs) return old.load(std::memory_order_relaxed);
++  if (!checked_ms.compare_exchange_strong(last, now_ms)) return old.load(std::memory_order_relaxed);
++  old = ReadOld();
++  return old.load();
++}
++inline void Recheck() { checked_ms = INT64_MIN; }
++}  // namespace elbow_gate
++// The rule as it was (without the gate): a title with the seam while elbow-gate.txt says "old".
++// NormalizedSnapshot reads the switch for each new phone packet.
++inline std::atomic<bool> seam_old_rule{false};
++inline bool NearShoulderRuleUngated() {
++  return hand_reach_from_pose.load(std::memory_order_relaxed) && seam_old_rule.load(std::memory_order_relaxed);
++}
++// The log line (xboxkrnl_pscam.cc), in a title with the seam: at its start and when the switch
++// changes.
++inline std::string ElbowGateLine(bool old_rule) {
++  return old_rule ? "Virtual Kinect: elbow-gate.txt says old: a hand by its shoulder with the elbow bent is taken "
++                    "to the shoulder as before, elbow up or down (fix 306c)"
++                  : "Virtual Kinect: a hand by its shoulder with the elbow down keeps the depth the phone gave "
++                    "it, as in titles that find the hands themselves (fix 306c; elbow-gate.txt with the word old: "
++                    "the rule as before)";
++}
+ // 1.0.5_candidate_3: the body's depth is re-centred on the bridge's body distance (Z = 0 at
+ // 2.5 m) over about five seconds. The phone page calibrates the distance from the body's size
+ // in its first second, as if the player stood at its "distance" setting; started near the phone,
+@@ -218,14 +292,15 @@ inline Frame NormalizeBody(const BodyScaleState& state, const Frame& pose, float
+     // shoulder. A straight arm at the camera (a punch) is not bent and keeps its depth.
+     // Fix 306: only with the elbow raised (kRaisedElbowDrop); a hand cursor held in front of the
+     // shoulder, elbow down, keeps the depth the phone gave it. Fix 306b: always in a title that
+-    // reads its hand reach from our pose (hand_reach_from_pose).
++    // reads its hand reach from our pose (hand_reach_from_pose); fix 306c: there too only while
++    // elbow-gate.txt says "old" (NearShoulderRuleUngated).
+     const Joint& shoulder = out.joints[arm[0]];
+     Joint& elbow = out.joints[arm[1]];
+     Joint& wrist = out.joints[arm[2]];
+     Joint& hand = out.joints[arm[3]];
+     const float flat_to_shoulder = std::hypot(hand.x - shoulder.x, hand.y - shoulder.y);
+     if (flat_to_shoulder < kNearShoulderFlat * size && ElbowDegrees(shoulder, elbow, wrist) < kBentElbowDegrees &&
+-        (hand_reach_from_pose.load(std::memory_order_relaxed) ||
++        (NearShoulderRuleUngated() ||  // fix 306c
+          shoulder.y - elbow.y <= kRaisedElbowDrop * size)) {
+       Joint wrist_flipped = wrist, hand_flipped = hand;
+       wrist_flipped.z = elbow.z - (wrist.z - elbow.z);
+@@ -292,6 +367,9 @@ inline Frame NormalizedSnapshot(float* factor_out = nullptr) {
+   if (pose.tracked && (pose.session != body_scale.session || pose.sequence != body_scale.sequence)) {
+     const uint32_t jumps = body_scale.jumps, session = body_scale.session;
+     if (pose.session != session) arm_guard_state = {};  // fix 305
++    // Fix 306c: elbow-gate.txt (re-read every 2 s) for this packet's near-shoulder rule.
++    seam_old_rule = elbow_gate::Old(
++        std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
+     ObserveBody(body_scale, pose);
+     body_scale.sequence = pose.sequence;
+     body_scale.last_in = pose;
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc
+--- a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc
+@@ -1112,7 +1112,7 @@ void BindEstimatedHands(KernelState* kernel, cpu::XexModule* xex) {
+   XELOGW("Virtual Kinect: estimated hand reach fallback bound at {:08X} via {:08X}; native menu debounce retained",
+          site, shim);
+   XELOGW("Virtual Kinect: the title reads its hand reach from the estimated pose; a hand by its "
+-         "shoulder with the elbow bent is taken to the shoulder as before (fix 306b)");
++         "shoulder keeps the elbow gate as in other titles unless elbow-gate.txt says old (fix 306c)");
+   (void)xex;
+ }
+ 
+@@ -1337,6 +1337,18 @@ X_HRESULT SkeletonGetNextFrame(KernelState* kernel_state, uint32_t wait_ms,
+       XELOGW("{}", xbox360ps5::motion::SkeletonResampleLine(report));
+     }
+   }
++  {
++    // Fix 306c: in a title that reads its hand reach from our pose, the near-shoulder rule's
++    // switch (elbow-gate.txt, body_scale.hpp); said at the first body and when it changes.
++    static int logged_old = -1;
++    if (pose.tracked && xbox360ps5::motion::hand_reach_from_pose.load(std::memory_order_relaxed)) {
++      const bool old_rule = xbox360ps5::motion::seam_old_rule.load(std::memory_order_relaxed);
++      if (int(old_rule) != logged_old) {
++        logged_old = int(old_rule);
++        XELOGW("{}", xbox360ps5::motion::ElbowGateLine(old_rule));
++      }
++    }
++  }
+   {
+     // Fix 305: arms in front of the body (arm_guard.hpp); said when it is turned on or off and
+     // every 60 s while the game has a body.

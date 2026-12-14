@@ -1,0 +1,90 @@
+name: Build a branch in main's cache scope
+run-name: Build ${{ inputs.ref }}${{ inputs.skip_fixes && format(' without {0}', inputs.skip_fixes) || '' }}
+
+# The way to build a test eboot: gh workflow run build-branch.yml --ref main -f ref=<branch>
+# (a copy lives in the line at tools/ci/main-workflows/build-branch.yml, checked there by
+# tools/check-ci-cache-tools.py; this file on main is the one that runs).
+#
+# GitHub scopes caches by branch: a run restores its own branch's caches and main's, never a
+# sibling's, so a build dispatched on fix/b could not use the compiler cache of fix/a it was cut
+# from and compiled about 280 files again (13-25 min). This workflow runs on main and calls the
+# current line's build-source-1.0.2.yml with checkout_ref = the commit of <ref>, so every build's
+# caches are saved in main's scope, keyed by commit, and the next build of a branch cut from it
+# restores them (tools/ci/ccache_keys.py). Two builds of the same ref with the same inputs queue,
+# so the second restores the first one's cache (GitHub keeps one pending run per group: a third
+# identical dispatch replaces the second). Builds with other inputs (skip_fixes, lto, title_opt)
+# run in parallel.
+#
+# The called workflow is the line's (the uses: ref must be a literal): a branch that changes
+# build-source-1.0.2.yml itself is built with gh workflow run build-source-1.0.2.yml --ref <branch>.
+# A new version line: change the uses: ref here and in cache-prune.yml with cache-warm.yml's.
+# Order: the line must have this workflow_call's inputs (skip_fixes, lto, title_opt, skip_checks)
+# and tools/ci before this file is on main, or every dispatch fails at startup.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch (or tag, or full commit SHA) to build
+        required: true
+      skip_fixes:
+        description: Fixes to leave out of this build (comma-separated, e.g. 01), for a test build
+        required: false
+        default: ''
+      lto:
+        description: thin for ThinLTO of the core and the title (GitHub issue 2), empty for none
+        required: false
+        default: ''
+      title_opt:
+        description: Optimization level of the title objects (default -O2 as 1.0.2; -O3 for a test build)
+        required: false
+        default: ''
+      skip_checks:
+        description: Skip the parallel host fix checks job
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-branch-${{ inputs.ref }}-${{ inputs.skip_fixes }}-${{ inputs.lto }}-${{ inputs.title_opt }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve the ref to a commit
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      - name: Commit of the ref
+        id: sha
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          url="https://github.com/$GITHUB_REPOSITORY.git"
+          if [[ $REF =~ ^[0-9a-f]{40}$ ]]; then
+            sha=$REF
+          else
+            sha=$(git ls-remote "$url" "refs/heads/$REF" | cut -f1)
+            [[ -n $sha ]] || sha=$(git ls-remote "$url" "refs/tags/$REF^{}" | cut -f1)
+            [[ -n $sha ]] || sha=$(git ls-remote "$url" "refs/tags/$REF" | cut -f1)
+          fi
+          if [[ ! $sha =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::no branch, tag or full commit SHA named '$REF'"
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Building $REF at $sha" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: resolve
+    uses: grzegorz2047/TrinityX360/.github/workflows/build-source-1.0.2.yml@fix/1.0.10-integration1
+    with:
+      checkout_ref: ${{ needs.resolve.outputs.sha }}
+      skip_fixes: ${{ inputs.skip_fixes }}
+      lto: ${{ inputs.lto }}
+      title_opt: ${{ inputs.title_opt }}
+      skip_checks: ${{ inputs.skip_checks }}

@@ -1,0 +1,274 @@
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc
+--- a/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xboxkrnl/xboxkrnl_pscam.cc
+@@ -1330,6 +1330,19 @@ X_HRESULT SkeletonGetNextFrame(KernelState* kernel_state, uint32_t wait_ms,
+       XELOGW("{}", xbox360ps5::motion::SkeletonResampleLine(report));
+     }
+   }
++  {
++    // Fix 305: arms in front of the body (arm_guard.hpp); said when it is turned on or off and
++    // every 60 s while the game has a body.
++    static int logged_off = -1;
++    static clock::time_point logged_at{};
++    const auto report = xbox360ps5::motion::ReportArmGuard();
++    const auto now = clock::now();
++    if (int(report.off) != logged_off || (pose.tracked && now - logged_at >= std::chrono::seconds(60))) {
++      logged_off = int(report.off);
++      logged_at = now;
++      XELOGW("{}", xbox360ps5::motion::ArmGuardLine(report));
++    }
++  }
+   const uint32_t tracking_id =
+       source.identity.Update(pose, emergency == xbox360ps5::motion::EmergencyEvent::kOn);  // fix 107
+   if (pose.tracked) {
+diff --git a/include/xbox360ps5/arm_guard.hpp b/include/xbox360ps5/arm_guard.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/arm_guard.hpp
+@@ -0,0 +1,136 @@
++// SPDX-License-Identifier: MIT
++// Fix 305 (#95: hands reached forward, in front of the body, tracked badly; Kinect Adventures'
++// grab and pull, menu hand cursors, Kinect Sports Season Two darts). A phone camera sees a hand in
++// front of the body poorly: the hand lies on the torso in the picture, and an arm pointing at the
++// camera is a few centimetres long there. Two things then reach the game:
++//  - the arm's depth turned round: the phone knows how far an arm points towards or away from it,
++//    not reliably which way, and an arm reached at the camera came out pointing backwards, the hand
++//    0.2-0.5 m behind its shoulder (the #95 recording at the pull: both hands from 0.45-0.50 m in
++//    front to 0.18-0.20 m behind in one packet; a local recording: both hands 0.43-0.51 m behind for
++//    0.8 s). An arm cannot point backwards at shoulder height: a hand more than kBackArmBehind
++//    behind its shoulder while within kBackArmFlat of it in the picture is put in front, the
++//    arm's elbow, wrist and hand mirrored through the shoulder's depth (bone lengths kept), and
++//    stays in front while it is still behind by kBackArmStayBehind within kBackArmStayFlat (so it
++//    does not jump back behind as it leaves). 93 such arm samples in 12742 recorded packets, none
++//    a real pose;
++//  - a hand the phone does not see (confidence under 0.5) is the pose model's guess, and the
++//    guess jumps: 0.3-0.75 m in one packet while the hand stays still (5.3 % of the steps of an
++//    unseen hand are faster than 3 m/s, 1.0 % of a seen one). The elbows, wrists and hands the
++//    phone does not see may move at most kUnseenArmSpeed between two packets
++//    (skeleton_resample.hpp); seen ones keep 7 m/s.
++// The joints keep the phone's confidence (an unseen hand stays inferred for the game).
++// arm-guard.txt in the data folder with the word "off" turns both off (re-read every 2 s).
++#pragma once
++#include <atomic>
++#include <cmath>
++#include <cstdint>
++#include <string>
++#include <string_view>
++#include <fcntl.h>
++#include <unistd.h>
++#include "xbox360ps5/motion_input.hpp"
++
++namespace xbox360ps5::motion {
++
++constexpr float kBackArmBehind = 0.15f;  // m behind the shoulder
++constexpr float kBackArmFlat = 0.20f;    // m from the shoulder in the picture
++constexpr float kBackArmStayBehind = 0.05f, kBackArmStayFlat = 0.30f;  // once turned
++constexpr float kUnseenArmSpeed = 3.0f;  // m/s; recordings: steps over 3 m/s are 1 % when seen
++constexpr float kArmSeen = 0.5f;         // the confidence the skeleton reports as tracked
++
++inline bool UnseenArmJoint(size_t joint, const Joint& value) {
++  const bool arm = (joint >= 5 && joint <= 7) || (joint >= 9 && joint <= 11);  // elbow, wrist, hand
++  return arm && value.confidence < kArmSeen;
++}
++
++// Which arms were put in front in the packet before ([left, right]); a new phone session or a
++// reset starts with none.
++struct ArmGuardState {
++  bool turned[2] = {false, false};
++};
++// Puts an arm that points backwards in front of its shoulder. Returns how many arms it turned.
++inline int FrontArms(Frame& pose, ArmGuardState* state = nullptr) {
++  static constexpr size_t kArms[2][4] = {{4, 5, 6, 7}, {8, 9, 10, 11}};
++  int turned = 0;
++  for (size_t side = 0; side < 2; ++side) {
++    const auto& arm = kArms[side];
++    const Joint& shoulder = pose.joints[arm[0]];
++    const Joint& hand = pose.joints[arm[3]];
++    const bool was = state && state->turned[side];
++    if (state) state->turned[side] = false;
++    if (!(shoulder.confidence > 0) || !(hand.confidence > 0)) continue;
++    const float behind = shoulder.z - hand.z;
++    const float flat = std::hypot(hand.x - shoulder.x, hand.y - shoulder.y);
++    const bool enter = behind > kBackArmBehind && flat < kBackArmFlat;
++    const bool stay = was && behind > kBackArmStayBehind && flat < kBackArmStayFlat;
++    if (!enter && !stay) continue;
++    if (state) state->turned[side] = true;
++    for (size_t n = 1; n < 4; ++n) {
++      Joint& joint = pose.joints[arm[n]];
++      joint.z = 2 * shoulder.z - joint.z;
++    }
++    ++turned;
++  }
++  return turned;
++}
++
++// The switch: arm-guard.txt in the data folder, first word "off" (any case).
++namespace arm_guard {
++inline bool ParseOff(std::string_view text) {
++  size_t i = 0;
++  while (i < text.size() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n' ||
++                             text[i] == '\xEF' || text[i] == '\xBB' || text[i] == '\xBF'))
++    ++i;
++  if (text.size() - i < 3) return false;
++  auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? char(c - 'A' + 'a') : c; };
++  if (lower(text[i]) != 'o' || lower(text[i + 1]) != 'f' || lower(text[i + 2]) != 'f') return false;
++  const size_t end = i + 3;
++  return end == text.size() || !((text[end] >= 'a' && text[end] <= 'z') || (text[end] >= 'A' && text[end] <= 'Z') ||
++                                 (text[end] >= '0' && text[end] <= '9'));
++}
++// For the host check: another file instead of the data folder's (nullptr: the console's).
++inline std::atomic<const char*> path_override{nullptr};
++inline bool ReadOff() {
++  const char* override_path = path_override.load(std::memory_order_acquire);
++#ifdef XBOX360PS5_DATA_ROOT
++  const char* const console_path = XBOX360PS5_DATA_ROOT "/arm-guard.txt";
++#else
++  const char* const console_path = nullptr;
++#endif
++  const char* path = override_path ? override_path : console_path;
++  if (!path) return false;
++  const int fd = ::open(path, O_RDONLY);
++  if (fd < 0) return false;
++  char buffer[64];
++  const ssize_t got = ::read(fd, buffer, sizeof(buffer));
++  ::close(fd);
++  return got > 0 && ParseOff(std::string_view(buffer, size_t(got)));
++}
++constexpr int64_t kRecheckMs = 2000;
++inline std::atomic<bool> off{false};
++inline std::atomic<int64_t> checked_ms{INT64_MIN};
++inline bool Off(int64_t now_ms) {
++  int64_t last = checked_ms.load(std::memory_order_relaxed);
++  if (last != INT64_MIN && now_ms - last < kRecheckMs) return off.load(std::memory_order_relaxed);
++  if (!checked_ms.compare_exchange_strong(last, now_ms)) return off.load(std::memory_order_relaxed);
++  off = ReadOff();
++  return off.load();
++}
++inline void Recheck() { checked_ms = INT64_MIN; }
++}  // namespace arm_guard
++
++// The log line (xboxkrnl_pscam.cc): when turned on or off, and every 60 s while the game has a body.
++struct ArmGuardReport {
++  bool off = false;
++  uint64_t packets = 0, arms_turned = 0, unseen_capped = 0;
++};
++inline std::string ArmGuardLine(const ArmGuardReport& r) {
++  std::string line = "Virtual Kinect: arms in front of the body (fix 305) ";
++  line += r.off ? "off (arm-guard.txt says off)" : "on";
++  line += ": " + std::to_string(r.packets) + " packets, " + std::to_string(r.arms_turned) +
++          " arms pointing backwards put in front, " + std::to_string(r.unseen_capped) +
++          " moves of unseen elbows, wrists or hands capped at 3 m/s";
++  return line;
++}
++
++}  // namespace xbox360ps5::motion
+diff --git a/include/xbox360ps5/body_scale.hpp b/include/xbox360ps5/body_scale.hpp
+--- a/include/xbox360ps5/body_scale.hpp
++++ b/include/xbox360ps5/body_scale.hpp
+@@ -25,6 +25,7 @@
+ 
+ #include "xbox360ps5/motion_input.hpp"
+ #include "xbox360ps5/skeleton_resample.hpp"  // fix 303: the pose between two phone packets
++#include "xbox360ps5/arm_guard.hpp"  // fix 305: arms in front of the body
+ 
+ namespace xbox360ps5::motion {
+ 
+@@ -257,17 +258,29 @@ inline std::mutex body_scale_mutex;
+ inline BodyScaleState body_scale;
+ // Fix 303: the normalised packets eased in one after another (skeleton_resample.hpp).
+ inline SkeletonResampler skeleton_resampler;
++// Fix 305: arms put in front of the body (arm_guard.hpp), for the log.
++inline uint64_t arm_guard_packets = 0, arm_guard_turned = 0;
++inline ArmGuardState arm_guard_state;
+ inline Frame NormalizedSnapshot(float* factor_out = nullptr) {
+   const Frame pose = Snapshot();
+   const auto now = std::chrono::steady_clock::now();
+   std::lock_guard lock(body_scale_mutex);
+   if (pose.tracked && (pose.session != body_scale.session || pose.sequence != body_scale.sequence)) {
+     const uint32_t jumps = body_scale.jumps, session = body_scale.session;
++    if (pose.session != session) arm_guard_state = {};  // fix 305
+     ObserveBody(body_scale, pose);
+     body_scale.sequence = pose.sequence;
+     body_scale.last_in = pose;
+     body_scale.last_out = NormalizeBody(body_scale, pose, &body_scale.factor);
+     KeepDepthSides(body_scale, body_scale.last_out);
++    // Fix 305: an arm pointing backwards is put in front; unseen arm joints move at most 3 m/s.
++    const int64_t packet_ms =
++        std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
++    const bool guard = !arm_guard::Off(packet_ms);
++    ++arm_guard_packets;
++    if (guard) arm_guard_turned += uint64_t(FrontArms(body_scale.last_out, &arm_guard_state));
++    else arm_guard_state = {};
++    skeleton_resampler.unseen_arm_speed = guard ? kUnseenArmSpeed : SkeletonResampler::kMaxSpeed;
+     // Fix 303: a depth jump the averages take at once (Recenter) is taken at once here too.
+     skeleton_resampler.Arrive(body_scale.last_out, pose.received,
+                               body_scale.jumps != jumps || body_scale.session != session);
+@@ -284,6 +297,11 @@ inline Frame NormalizedSnapshot(float* factor_out = nullptr) {
+   return skeleton_resampler.At(now);
+ }
+ // Fix 303: the easing's counts for the log (SkeletonResampleLine).
++// Fix 305: the arm guard's counts for the log (ArmGuardLine).
++inline ArmGuardReport ReportArmGuard() {
++  std::lock_guard lock(body_scale_mutex);
++  return {arm_guard::off.load(), arm_guard_packets, arm_guard_turned, skeleton_resampler.unseen_capped};
++}
+ inline SkeletonResampleReport ReportSkeletonResample() {
+   std::lock_guard lock(body_scale_mutex);
+   return {skeleton_resample::off.load(), skeleton_resampler.packets, skeleton_resampler.eased,
+@@ -304,6 +322,8 @@ inline void ResetBodyScale() {
+   std::lock_guard lock(body_scale_mutex);
+   body_scale = {};
+   skeleton_resampler = {};  // fix 303
++  arm_guard_packets = arm_guard_turned = 0;  // fix 305
++  arm_guard_state = {};
+ }
+ 
+ }  // namespace xbox360ps5::motion
+diff --git a/include/xbox360ps5/skeleton_resample.hpp b/include/xbox360ps5/skeleton_resample.hpp
+--- a/include/xbox360ps5/skeleton_resample.hpp
++++ b/include/xbox360ps5/skeleton_resample.hpp
+@@ -22,6 +22,7 @@
+ #include <string_view>
+ #include <fcntl.h>
+ #include <unistd.h>
++#include "xbox360ps5/arm_guard.hpp"  // fix 305: unseen arm joints move slower
+ #include "xbox360ps5/motion_input.hpp"
+ 
+ namespace xbox360ps5::motion {
+@@ -41,6 +42,10 @@ struct SkeletonResampler {
+   Frame start{}, target{};
+   // For the log.
+   uint64_t packets = 0, eased = 0, snapped = 0, capped = 0, ramp_ms_total = 0;
++  // Fix 305 (arm_guard.hpp): how fast an elbow, wrist or hand the phone does not see may move
++  // (kMaxSpeed: like the others; body_scale.hpp sets kUnseenArmSpeed), and how often it was held.
++  float unseen_arm_speed = kMaxSpeed;
++  uint64_t unseen_capped = 0;
+ 
+   static bool Present(const Joint& joint) { return joint.confidence > 0; }
+ 
+@@ -82,12 +87,14 @@ struct SkeletonResampler {
+       ramp_ms = 0;
+     } else {
+       const int64_t ramp = std::clamp(interval, kMinRampMs, kMaxRampMs);
+-      const float reach = kMaxSpeed * float(ramp) / 1000.0f;
++      const float seconds = float(ramp) / 1000.0f;
+       Frame next = pose;
+       for (size_t j = 0; j < next.joints.size(); ++j) {
+         Joint& to = next.joints[j];
+         const Joint& from = target.joints[j];
+         if (!Present(to) || !Present(from)) continue;
++        const bool unseen = UnseenArmJoint(j, to) && unseen_arm_speed < kMaxSpeed;  // fix 305
++        const float reach = (unseen ? unseen_arm_speed : kMaxSpeed) * seconds;
+         const float dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
+         const float length = std::sqrt(dx * dx + dy * dy + dz * dz);
+         if (length <= reach) continue;
+@@ -95,7 +102,8 @@ struct SkeletonResampler {
+         to.x = from.x + dx * keep;
+         to.y = from.y + dy * keep;
+         to.z = from.z + dz * keep;
+-        ++capped;
++        if (unseen) ++unseen_capped;
++        else ++capped;
+       }
+       start = At(at);
+       target = next;

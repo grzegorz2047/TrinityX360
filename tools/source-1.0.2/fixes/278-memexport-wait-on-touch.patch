@@ -1,0 +1,925 @@
+diff --git a/include/xbox360ps5/memexport_wait_touch.hpp b/include/xbox360ps5/memexport_wait_touch.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/memexport_wait_touch.hpp
+@@ -0,0 +1,336 @@
++// SPDX-License-Identifier: MIT
++// Fix 278 (tools/source-1.0.2/fixes/278-memexport-wait-on-touch.patch): fix 235's periods are not
++// closed (no wait for the GPU) at the sync points the guest learns of progress from; the
++// period's exported bytes get read watches instead (fix 277's, which only these probes hear),
++// and the first CPU access to them waits for the close. A/B switch, off by default.
++//
++// Today (fix 235) a period closes at every sync point the guest can learn of progress from (a
++// COHER handshake, a CP write such as a fence, a scratch register, EVENT_WRITE_EXT, the swap,
++// the idle wait...): the GPU thread waits for the GPU and copies the exported bytes into guest
++// memory. Halo: Reach closes about 70 periods a second that way and waits about 390 ms/s, but
++// fix 277 found that the CPU reads those bytes before the next close in under 0.1% of periods
++// (one guest function, 35-70 reads per 30 s).
++//
++// With `on`, such a sync point "defers" instead: the period stays open (its bytes pending as in
++// fix 235: uploads held back, CPU writes tracked, the before/after merge at the close), every
++// pending piece gets a one-shot read watch in every view the guest can reach it through, and
++// the guest goes on. The period closes, with the wait and the copy, when:
++//  - a thread faults on a watched page (a read or a write, guest or host): it lets the global
++//    lock go and waits until the GPU thread closed the period, then its access goes on and sees
++//    the delivered bytes ("touches");
++//  - the GPU finished the period's work, at an idle point (no wait left: "GPU done");
++//  - fix 235's other reasons: CP reads and resolves over pending bytes, interrupts (guest code
++//    runs on the GPU thread then, which must not fault on a pending page), the caps, the sync
++//    readbacks, shutdown.
++// Safety: a sync point defers only when every page of every pending piece is watched by this
++// probe in every view where the guest can access it, and no user-mode views (fix 191) exist. A
++// waiter gives up after `timeout-ms` (then 278 switches itself off for the run); a GPU-thread
++// fault on a watched page while deferred also switches it off (it cannot wait for itself).
++//
++// No Xenia headers beyond fix 235's, so host checks build it.
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <string>
++#include <vector>
++
++#include "xbox360ps5/memexport_batch.hpp"
++
++namespace xbox360ps5::wait_on_touch {
++
++namespace mb = xbox360ps5::memexport_batch;
++
++// ---- The switch: memexport-wait-touch.txt -------------------------------------------------
++//   on | off | 1 | 0     defer (default off: fix 235 as today)
++//   exports N            the period's export cap while deferring (fix 235's own cap is 256;
++//                        64-65536, default 4096)
++//   lazy on|off          close when the GPU finished the period's work, at idle points (default on)
++//   timeout-ms N         a waiting thread gives up after N ms and 278 switches off (50-5000,
++//                        default 1000)
++// '#' starts a comment; words are split by blanks, tabs, CR and LF; any case.
++struct Settings {
++  bool on = false;
++  uint32_t exports = 4096;
++  bool lazy = true;
++  uint32_t timeout_ms = 1000;
++  uint32_t not_understood = 0;
++  bool operator==(const Settings& o) const {
++    return on == o.on && exports == o.exports && lazy == o.lazy && timeout_ms == o.timeout_ms &&
++           not_understood == o.not_understood;
++  }
++  bool operator!=(const Settings& o) const { return !(*this == o); }
++};
++
++inline bool ParseNumber(const std::string& word, uint32_t lo, uint32_t hi, uint32_t& out) {
++  if (word.empty() || word.size() > 10) return false;
++  uint64_t v = 0;
++  for (char c : word) {
++    if (c < '0' || c > '9') return false;
++    v = v * 10 + uint64_t(c - '0');
++  }
++  out = uint32_t(std::min<uint64_t>(std::max<uint64_t>(v, lo), hi));
++  return true;
++}
++
++inline Settings Parse(const char* text, size_t length) {
++  Settings s;
++  std::vector<std::string> words;
++  std::string word;
++  bool comment = false;
++  for (size_t i = 0; i <= length; ++i) {
++    const char c = i < length ? text[i] : '\n';
++    if (c == '\n' || c == '\r') comment = false;
++    if (comment) continue;
++    if (c == '#') comment = true;
++    if (c == '#' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\0') {
++      if (!word.empty()) words.push_back(word);
++      word.clear();
++      continue;
++    }
++    word += char((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
++  }
++  for (size_t i = 0; i < words.size(); ++i) {
++    const std::string& w = words[i];
++    const bool has_next = i + 1 < words.size();
++    const std::string next = has_next ? words[i + 1] : std::string();
++    if (w == "on" || w == "1") {
++      s.on = true;
++    } else if (w == "off" || w == "0") {
++      s.on = false;
++    } else if (w == "exports" && has_next && ParseNumber(next, 64, 65536, s.exports)) {
++      ++i;
++    } else if (w == "lazy" && (next == "on" || next == "off")) {
++      s.lazy = next == "on";
++      ++i;
++    } else if (w == "timeout-ms" && has_next && ParseNumber(next, 50, 5000, s.timeout_ms)) {
++      ++i;
++    } else {
++      ++s.not_understood;
++    }
++  }
++  return s;
++}
++
++// The one place the switch is read (fix 273's diag.txt will take its place: the same words on a
++// "memexport-wait-touch" line). `path` absent: the defaults (off).
++inline Settings LoadSwitch(const char* path, std::string* from) {
++  Settings s;
++  if (from) *from = "the default (no file)";
++  if (FILE* file = std::fopen(path, "rb")) {
++    char text[512] = {};
++    const size_t got = std::fread(text, 1, sizeof(text) - 1, file);
++    std::fclose(file);
++    s = Parse(text, got);
++    if (from) *from = path;
++  }
++  return s;
++}
++
++// The sync points that may defer: those after which the guest only learns of progress. Not
++// interrupts (guest code then runs on the GPU thread, which cannot wait for itself), not CP
++// reads or resolves over pending bytes (the GPU thread reads or writes them itself), not the
++// sync readbacks, caps, lifecycle, or 278's own closes.
++inline bool Deferrable(uint32_t cause) {
++  switch (cause) {
++    case mb::kCpWrite:
++    case mb::kScratch:
++    case mb::kEventExt:
++    case mb::kCoher:
++    case mb::kSwap:
++    case mb::kRingPart:
++    case mb::kIdle:
++    case mb::kGuestWait:
++    case mb::kZpd:
++      return true;
++    default:
++      return false;
++  }
++}
++
++// ---- The gate between the GPU thread and the threads that touch pending pages --------------
++// deferred: a period is open past a sync point the guest learned of, with its pages watched.
++// defer_gen counts deferrals; closed_gen is the deferral the last close ended. Only the GPU
++// thread defers and closes; any thread may wait.
++struct Gate {
++  std::atomic<bool> deferred{false};
++  std::atomic<uint32_t> defer_gen{0};
++  std::atomic<uint32_t> closed_gen{0};
++  std::atomic<bool> request{false};  // a waiter asks the GPU thread to close
++  std::atomic<bool> latch{false};    // a waiter gave up, or the GPU thread touched: 278 off
++  std::atomic<bool> closing{false};  // the GPU thread is closing a deferred period
++  // Counters (any thread), taken by the GPU thread's line.
++  std::atomic<uint64_t> waits{0}, wait_ns{0}, wait_max_ns{0}, reads{0}, writes{0}, forced{0};
++  std::atomic<uint64_t> by_guest{0}, by_host{0}, timeouts{0}, gpu_thread_touches{0};
++  std::atomic<uint64_t> rounds{0};  // waiters that had to wait again for a newer deferral
++};
++inline Gate& Global() {
++  static Gate gate;
++  return gate;
++}
++// `timeout-ms`, for the waiting threads (set by the GPU thread's refresh).
++inline std::atomic<uint32_t> timeout_ms{1000};
++
++inline bool GenReached(uint32_t closed, uint32_t gen) { return int32_t(closed - gen) >= 0; }
++
++// GPU thread, at a deferring sync point, BEFORE arming the watches: a fault from now on waits.
++inline void BeginDeferral(Gate& g) {
++  if (!g.deferred.load(std::memory_order_relaxed)) {
++    g.defer_gen.store(g.defer_gen.load(std::memory_order_relaxed) + 1,
++                      std::memory_order_relaxed);
++    g.deferred.store(true, std::memory_order_seq_cst);
++  }
++}
++// GPU thread, after a close put the period's bytes in guest memory (or failed): waiters go on.
++inline void Closed(Gate& g) {
++  g.closed_gen.store(g.defer_gen.load(std::memory_order_relaxed), std::memory_order_release);
++  g.deferred.store(false, std::memory_order_seq_cst);
++  g.request.store(false, std::memory_order_relaxed);
++  g.closing.store(false, std::memory_order_relaxed);
++}
++
++enum class TouchResult : uint8_t { kNotDeferred, kWaited, kTimedOut, kGpuThread };
++
++// A thread faulted (or a forced trigger ran) on a page this probe watches, holding the global
++// lock once. While a deferral is open: ask for the close, let the lock go, wait until it is
++// done, take the lock again, and look again (a newer deferral may have started meanwhile: its
++// watch on this page would be cleared by the caller, so wait for that one too). Returns with
++// the lock held and no deferral open, unless it gave up.
++template <typename Unlock, typename Lock, typename Now, typename Pause>
++inline TouchResult Touch(Gate& g, bool on_gpu_thread, uint64_t timeout_ns, Unlock&& unlock,
++                         Lock&& lock, Now&& now, Pause&& pause) {
++  if (!g.deferred.load(std::memory_order_seq_cst)) return TouchResult::kNotDeferred;
++  if (on_gpu_thread) {
++    // The close itself (fix 235 settling its units) may trigger watches on these pages: fine.
++    if (g.closing.load(std::memory_order_relaxed)) return TouchResult::kNotDeferred;
++    // The GPU thread cannot wait for itself: 278 switches off and closes at its next chance.
++    g.gpu_thread_touches.fetch_add(1, std::memory_order_relaxed);
++    g.latch.store(true, std::memory_order_relaxed);
++    g.request.store(true, std::memory_order_relaxed);
++    return TouchResult::kGpuThread;
++  }
++  const uint64_t start = now();
++  bool first = true;
++  while (g.deferred.load(std::memory_order_seq_cst)) {
++    if (!first) g.rounds.fetch_add(1, std::memory_order_relaxed);
++    first = false;
++    const uint32_t gen = g.defer_gen.load(std::memory_order_acquire);
++    g.request.store(true, std::memory_order_release);
++    unlock();
++    uint32_t n = 0;
++    bool timed_out = false;
++    while (!GenReached(g.closed_gen.load(std::memory_order_acquire), gen)) {
++      if (now() - start > timeout_ns) {
++        timed_out = true;
++        break;
++      }
++      pause(++n);
++    }
++    lock();
++    if (timed_out) {
++      g.timeouts.fetch_add(1, std::memory_order_relaxed);
++      g.latch.store(true, std::memory_order_relaxed);
++      return TouchResult::kTimedOut;
++    }
++  }
++  const uint64_t waited = now() - start;
++  g.waits.fetch_add(1, std::memory_order_relaxed);
++  g.wait_ns.fetch_add(waited, std::memory_order_relaxed);
++  uint64_t max = g.wait_max_ns.load(std::memory_order_relaxed);
++  while (waited > max &&
++         !g.wait_max_ns.compare_exchange_weak(max, waited, std::memory_order_relaxed)) {
++  }
++  return TouchResult::kWaited;
++}
++
++// ---- The GPU thread's counters and the line ------------------------------------------------
++struct Window {
++  std::array<uint64_t, mb::kCauseCount> deferred{};  // sync points that deferred, by cause
++  uint64_t deferrals = 0;                            // periods that were deferred at least once
++  uint64_t not_covered = 0, user_views = 0, latched = 0;
++  uint64_t arm_ns = 0, arm_calls = 0;
++  uint64_t closes_touch = 0, closes_lazy = 0, closes_deferred_other = 0;
++  std::array<uint64_t, mb::kCauseCount> other_by_cause{};  // deferred periods closed otherwise
++  uint64_t close_wait_ns = 0, closes = 0;  // fix 235's waits while 278 is on, all closes
++};
++
++// What the GPU thread counts at a close of a period that had been deferred.
++inline void NoteDeferredClose(Window& w, uint32_t cause) {
++  if (cause == mb::kTouch) {
++    ++w.closes_touch;
++  } else if (cause == mb::kGpuDone) {
++    ++w.closes_lazy;
++  } else {
++    ++w.closes_deferred_other;
++    if (cause < mb::kCauseCount) ++w.other_by_cause[cause];
++  }
++}
++
++inline std::string CauseList(const std::array<uint64_t, mb::kCauseCount>& by) {
++  std::string out;
++  for (uint32_t c = 0; c < mb::kCauseCount; ++c) {
++    if (!by[c]) continue;
++    char b[64];
++    std::snprintf(b, sizeof(b), "%s%s %llu", out.empty() ? "" : ", ", mb::CauseName(c),
++                  static_cast<unsigned long long>(by[c]));
++    out += b;
++  }
++  return out.empty() ? "none" : out;
++}
++
++// Two lines: what deferred and what closed, then the waits.
++inline std::vector<std::string> Lines(const Window& w, Gate& g, double window_s) {
++  const double s = window_s > 0 ? window_s : 1.0;
++  uint64_t total_deferred = 0;
++  for (uint64_t v : w.deferred) total_deferred += v;
++  const uint64_t waits = g.waits.exchange(0, std::memory_order_relaxed);
++  const uint64_t wait_ns = g.wait_ns.exchange(0, std::memory_order_relaxed);
++  const uint64_t wait_max = g.wait_max_ns.exchange(0, std::memory_order_relaxed);
++  const uint64_t reads = g.reads.exchange(0, std::memory_order_relaxed);
++  const uint64_t writes = g.writes.exchange(0, std::memory_order_relaxed);
++  const uint64_t forced = g.forced.exchange(0, std::memory_order_relaxed);
++  const uint64_t guest = g.by_guest.exchange(0, std::memory_order_relaxed);
++  const uint64_t host = g.by_host.exchange(0, std::memory_order_relaxed);
++  const uint64_t timeouts = g.timeouts.exchange(0, std::memory_order_relaxed);
++  const uint64_t gpu = g.gpu_thread_touches.exchange(0, std::memory_order_relaxed);
++  const uint64_t rounds = g.rounds.exchange(0, std::memory_order_relaxed);
++  std::vector<std::string> out;
++  char buf[1100];
++  std::snprintf(
++      buf, sizeof(buf),
++      "Memexport wait on touch (fix 278), last %.0f s: %llu sync points did not wait (%s) in "
++      "%llu periods; not deferred: %llu not watched in full, %llu user views, %llu after the "
++      "switch-off; deferred periods closed at a touch %llu, GPU done %llu, otherwise %llu (%s); "
++      "arming %.2f ms/s (%llu calls)",
++      window_s, static_cast<unsigned long long>(total_deferred), CauseList(w.deferred).c_str(),
++      static_cast<unsigned long long>(w.deferrals),
++      static_cast<unsigned long long>(w.not_covered),
++      static_cast<unsigned long long>(w.user_views), static_cast<unsigned long long>(w.latched),
++      static_cast<unsigned long long>(w.closes_touch),
++      static_cast<unsigned long long>(w.closes_lazy),
++      static_cast<unsigned long long>(w.closes_deferred_other),
++      CauseList(w.other_by_cause).c_str(), double(w.arm_ns) / 1e6 / s,
++      static_cast<unsigned long long>(w.arm_calls));
++  out.emplace_back(buf);
++  std::snprintf(
++      buf, sizeof(buf),
++      "Memexport wait on touch (fix 278), last %.0f s: touches that waited %llu (reads %llu, "
++      "writes %llu, not faults %llu; guest %llu, host %llu), %.2f ms/s in all, %.2f ms on "
++      "average, %.2f ms at most, again for a newer deferral %llu; gave up %llu, GPU-thread "
++      "touches %llu; the GPU thread waited for the GPU at closes %.2f ms/s (%llu closes)",
++      window_s, static_cast<unsigned long long>(waits), static_cast<unsigned long long>(reads),
++      static_cast<unsigned long long>(writes), static_cast<unsigned long long>(forced),
++      static_cast<unsigned long long>(guest), static_cast<unsigned long long>(host),
++      double(wait_ns) / 1e6 / s, waits ? double(wait_ns) / 1e6 / double(waits) : 0.0,
++      double(wait_max) / 1e6, static_cast<unsigned long long>(rounds),
++      static_cast<unsigned long long>(timeouts), static_cast<unsigned long long>(gpu),
++      double(w.close_wait_ns) / 1e6 / s, static_cast<unsigned long long>(w.closes));
++  out.emplace_back(buf);
++  return out;
++}
++
++}  // namespace xbox360ps5::wait_on_touch
+diff --git a/include/xbox360ps5/memexport_batch.hpp b/include/xbox360ps5/memexport_batch.hpp
+--- a/include/xbox360ps5/memexport_batch.hpp
++++ b/include/xbox360ps5/memexport_batch.hpp
+@@ -70,6 +70,8 @@ enum Cause : uint32_t {
+   kPreflightIndex,  // next draw's indices are read from pending bytes by the CPU
+   kPreflightCap,    // the period's size, count or age caps
+   kLifecycle,       // switch off, cache clear, shutdown
++  kTouch,           // fix 278: a thread touched a deferred period's pages, or 278 gave up
++  kGpuDone,         // fix 278: the GPU finished a deferred period's work (an idle point)
+   kCauseCount
+ };
+ 
+@@ -78,7 +80,7 @@ inline const char* CauseName(uint32_t cause) {
+       "CP writes", "scratch",  "EVENT_WRITE_EXT", "COHER",   "interrupts", "swaps",
+       "ring parts", "idle",    "guest waits",     "CP reads", "ZPD",        "resolves",
+       "sync readbacks", "pre-flight CPU writes", "pre-flight index", "pre-flight caps",
+-      "lifecycle"};
++      "lifecycle", "touches", "GPU done"};
+   return cause < kCauseCount ? kNames[cause] : "?";
+ }
+ 
+diff --git a/include/xbox360ps5/memexport_touch_probe.hpp b/include/xbox360ps5/memexport_touch_probe.hpp
+--- a/include/xbox360ps5/memexport_touch_probe.hpp
++++ b/include/xbox360ps5/memexport_touch_probe.hpp
+@@ -76,6 +76,51 @@ inline Owners Ownership(ReadBlock read_block, ProbeBlock probe_block, uint32_t p
+   return o;
+ }
+ 
++// Fix 278: who armed a page's read watch, as two bits next to notify_on_read: probe_read (these
++// probes armed it) and other_read (someone else did, fix 91 for example). A page read-watched
++// before either was set counts as the others'. A fault goes to the others if any read-watched
++// page in the run is theirs, and to the probes if any is theirs, so both hear exactly the pages
++// they armed, also when they share one (fix 277 alone gave a shared page to fix 91 only, which
++// fix 278 cannot allow: it must hear every access to a deferred page).
++struct ArmedBits {
++  bool probe = false, other = false;
++};
++inline ArmedBits BitsAfterArm(bool was_read_watched, bool probe, bool other, bool probe_arming) {
++  if (!was_read_watched) {
++    probe = false;
++    other = false;
++  } else if (!probe) {
++    other = true;
++  }
++  if (probe_arming) {
++    probe = true;
++  } else {
++    other = true;
++  }
++  return {probe, other};
++}
++template <typename ReadBlock, typename ProbeBlock, typename OtherBlock>
++inline Owners Ownership2(ReadBlock read_block, ProbeBlock probe_block, OtherBlock other_block,
++                         uint32_t page_first, uint32_t page_last) {
++  Owners o;
++  bool others = false;
++  for (uint32_t i = page_first >> 6; i <= (page_last >> 6); ++i) {
++    uint64_t mask = ~uint64_t(0);
++    if (i == (page_first >> 6)) mask &= ~((uint64_t(1) << (page_first & 63)) - 1);
++    if (i == (page_last >> 6) && (page_last & 63) != 63) {
++      mask &= (uint64_t(1) << ((page_last & 63) + 1)) - 1;
++    }
++    const uint64_t r = uint64_t(read_block(i)) & mask;
++    const uint64_t p = uint64_t(probe_block(i));
++    const uint64_t q = uint64_t(other_block(i));
++    if (r) o.any_read = true;
++    if (r & p) o.any_probe = true;
++    if (r & (q | ~p)) others = true;
++  }
++  o.all_probe = o.any_read && !others;
++  return o;
++}
++
+ // The new value of a page's probe bit when it is armed for reading: a page nobody read-watched
+ // becomes the probe's when the probe arms it; any other arming makes it shared (not the
+ // probe's) from then on.
+diff --git a/.deps/xenia-canary/src/xenia/memory.h b/.deps/xenia-canary/src/xenia/memory.h
+--- a/.deps/xenia-canary/src/xenia/memory.h
++++ b/.deps/xenia-canary/src/xenia/memory.h
+@@ -317,6 +317,9 @@ class PhysicalHeap : public BaseHeap {
+   void EnableAccessCallbacks(uint32_t physical_address, uint32_t length,
+                              bool enable_invalidation_notifications,
+                              bool enable_data_providers);
++  // Xbox360PS5 (fix 278): whether every page of the range the guest can access
++  // in this view is read-watched by the memexport touch probes.
++  bool MemexportTouchCovered(uint32_t physical_address, uint32_t length);
+   template <bool enable_invalidation_notifications, bool enable_data_providers>
+   XE_NOINLINE void EnableAccessCallbacksInner(
+       const uint32_t system_page_first, const uint32_t system_page_last,
+@@ -398,6 +401,9 @@ class PhysicalHeap : public BaseHeap {
+     // armed; their faults go to the probe alone. Meaningless where
+     // notify_on_read is clear.
+     uint64_t probe_read = 0;
++    // Xbox360PS5 (fix 278): read-watched pages someone other than those probes
++    // armed (fix 91 for example); see memexport_touch::BitsAfterArm.
++    uint64_t other_read = 0;
+   };
+   // Protected by global_critical_region. Flags for each 64 system pages,
+   // interleaved as blocks, so bit scan can be used to quickly extract ranges.
+@@ -594,6 +600,8 @@ class Memory {
+   void EnablePhysicalMemoryAccessCallbacks(
+       uint32_t physical_address, uint32_t length,
+       bool enable_invalidation_notifications, bool enable_data_providers);
++  // Xbox360PS5 (fix 278): PhysicalHeap::MemexportTouchCovered in every view.
++  bool MemexportTouchCovered(uint32_t physical_address, uint32_t length);
+ 
+   // Forces triggering of watch callbacks for a virtual address range if pages
+   // are watched there and unwatching them. Returns whether any page was
+diff --git a/.deps/xenia-canary/src/xenia/memory.cc b/.deps/xenia-canary/src/xenia/memory.cc
+--- a/.deps/xenia-canary/src/xenia/memory.cc
++++ b/.deps/xenia-canary/src/xenia/memory.cc
+@@ -790,6 +790,15 @@ void Memory::UnregisterPhysicalMemoryInvalidationCallback(
+   delete entry;
+ }
+ 
++bool Memory::MemexportTouchCovered(uint32_t physical_address, uint32_t length) {
++  // Fix 278: the four views of physical memory, as EnablePhysicalMemoryAccessCallbacks arms.
++  auto global_lock = global_critical_region::Acquire();
++  return heaps_.vA0000000.MemexportTouchCovered(physical_address, length) &&
++         heaps_.vC0000000.MemexportTouchCovered(physical_address, length) &&
++         heaps_.vE0000000.MemexportTouchCovered(physical_address, length) &&
++         heaps_.v7F000000.MemexportTouchCovered(physical_address, length);
++}
++
+ void* Memory::RegisterPhysicalMemoryReadCallback(
+     PhysicalMemoryReadCallback callback, void* callback_context) {
+   auto entry = new std::pair<PhysicalMemoryReadCallback, void*>(
+@@ -2312,6 +2321,43 @@ void PhysicalHeap::EnableAccessCallbacks(uint32_t physical_address,
+   }
+ }
+ 
++// Fix 278: every page of the range that the guest can access in this view is read-watched by
++// the memexport touch probes, so the first access to it reaches them.
++bool PhysicalHeap::MemexportTouchCovered(uint32_t physical_address, uint32_t length) {
++  uint32_t physical_address_offset = GetPhysicalAddress(heap_base_);
++  if (physical_address < physical_address_offset) {
++    if (physical_address_offset - physical_address >= length) {
++      return true;
++    }
++    length -= physical_address_offset - physical_address;
++    physical_address = physical_address_offset;
++  }
++  uint32_t heap_relative_address = physical_address - physical_address_offset;
++  if (heap_relative_address >= heap_size_) {
++    return true;
++  }
++  length = std::min(length, heap_size_ - heap_relative_address);
++  if (length == 0) {
++    return true;
++  }
++  uint32_t system_page_first =
++      (heap_relative_address + host_address_offset()) >> system_page_shift_;
++  uint32_t system_page_last =
++      (heap_relative_address + length - 1 + host_address_offset()) >>
++      system_page_shift_;
++  system_page_last = std::min(system_page_last, system_page_count_ - 1);
++  auto global_lock = global_critical_region_.Acquire();
++  for (uint32_t i = system_page_first; i <= system_page_last; ++i) {
++    const SystemPageFlagsBlock& flags = system_page_flags_[i >> 6];
++    const uint64_t bit = uint64_t(1) << (i & 63);
++    if (SystemPageGuestAccess(i) != xe::memory::PageAccess::kNoAccess &&
++        !(flags.notify_on_read & flags.probe_read & bit)) {
++      return false;
++    }
++  }
++  return true;
++}
++
+ template <bool enable_invalidation_notifications, bool enable_data_providers>
+ XE_NOINLINE void PhysicalHeap::EnableAccessCallbacksInner(
+     const uint32_t system_page_first, const uint32_t system_page_last,
+@@ -2377,17 +2423,18 @@ XE_NOINLINE void PhysicalHeap::EnableAccessCallbacksInner(
+       }
+       if constexpr (enable_data_providers) {
+ #if XE_PLATFORM_PS5
+-        // Fix 277: a page nobody read-watched becomes the memexport touch
+-        // probe's when the probe arms it; any other arming shares it.
+-        const uint64_t mt_bit_after =
+-            xbox360ps5::memexport_touch::ProbeBitAfterArm(
++        // Fixes 277 and 278: who armed the page's read watch (the memexport
++        // touch probes, someone else, or both).
++        const xbox360ps5::memexport_touch::ArmedBits mt_bits =
++            xbox360ps5::memexport_touch::BitsAfterArm(
+                 (page_flags_block.notify_on_read & page_flags_bit) != 0,
+                 (page_flags_block.probe_read & page_flags_bit) != 0,
+-                xbox360ps5::memexport_touch::arming)
+-                ? page_flags_bit
+-                : 0;
+-        page_flags_block.probe_read =
+-            (page_flags_block.probe_read & ~page_flags_bit) | mt_bit_after;
++                (page_flags_block.other_read & page_flags_bit) != 0,
++                xbox360ps5::memexport_touch::arming);
++        page_flags_block.probe_read = (page_flags_block.probe_read & ~page_flags_bit) |
++                                      (mt_bits.probe ? page_flags_bit : 0);
++        page_flags_block.other_read = (page_flags_block.other_read & ~page_flags_bit) |
++                                      (mt_bits.other ? page_flags_bit : 0);
+ #endif
+         // Read watches protect the page no-access, so an accessible page not
+         // yet read-watched needs protecting.
+@@ -2528,9 +2575,10 @@ bool PhysicalHeap::TriggerCallbacks(
+     // them) hear only of the pages they armed, as without the probe.
+     const xbox360ps5::memexport_touch::Owners mt_owners =
+         xbox360ps5::memexport_touch::used.load(std::memory_order_relaxed)
+-            ? xbox360ps5::memexport_touch::Ownership(
++            ? xbox360ps5::memexport_touch::Ownership2(
+                   [&](uint32_t b) { return system_page_flags_[b].notify_on_read; },
+                   [&](uint32_t b) { return system_page_flags_[b].probe_read; },
++                  [&](uint32_t b) { return system_page_flags_[b].other_read; },
+                   system_page_first, system_page_last)
+             : xbox360ps5::memexport_touch::Owners{};
+     if (!mt_owners.all_probe) {
+@@ -2638,9 +2686,10 @@ bool PhysicalHeap::TriggerCallbacks(
+   // Fix 277: not for pages only the memexport touch probe armed (the probe hears them).
+   const xbox360ps5::memexport_touch::Owners mt_owners =
+       xbox360ps5::memexport_touch::used.load(std::memory_order_relaxed)
+-          ? xbox360ps5::memexport_touch::Ownership(
++          ? xbox360ps5::memexport_touch::Ownership2(
+                 [&](uint32_t b) { return system_page_flags_[b].notify_on_read; },
+                 [&](uint32_t b) { return system_page_flags_[b].probe_read; },
++                [&](uint32_t b) { return system_page_flags_[b].other_read; },
+                 system_page_first, system_page_last)
+           : xbox360ps5::memexport_touch::Owners{};
+   if (!mt_owners.all_probe &&
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+@@ -61,6 +61,7 @@
+ #if XE_PLATFORM_PS5
+ #include "xbox360ps5/frame_cost.hpp"  // fix 49
+ #include "xbox360ps5/memexport_touch_probe.hpp"  // fix 277
++#include "xbox360ps5/memexport_wait_touch.hpp"  // fix 278
+ #endif
+ #include "xbox360ps5/draw_memo.hpp"  // fix 268
+ 
+@@ -618,6 +619,15 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   void MemexportTouchDrain();
+   void MemexportTouchRefresh();
+   static void MemexportTouchHook(uint32_t address, bool is_write, bool fault);
++  // Fix 278 (xbox360ps5/memexport_wait_touch.hpp): a sync point the guest learns of progress
++  // from does not close the period; its pages are watched and the first touch waits.
++  bool MemexportDefer(uint32_t cause, uint32_t address, uint32_t length);
++  void MemexportWaitTouchServe(bool idle_point);
++  void MemexportWaitTouchRefresh();
++  uint32_t MbMaxExports() const {
++    return wt_on_ ? std::max(mb_settings_.max_exports, wt_settings_.exports)
++                  : mb_settings_.max_exports;
++  }
+ #endif
+ 
+   void ClearTransientDescriptorPools();
+@@ -1318,6 +1328,17 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   xbox360ps5::memexport_touch::Settings mt_file_settings_, mt_settings_;
+   xbox360ps5::memexport_touch::Tracker mt_tracker_;
+   std::chrono::steady_clock::time_point mt_checked_, mt_summary_, mt_since_;
++  // Fix 278 (GPU thread): wait on the first touch.
++  bool wt_on_ = false;
++  bool wt_logged_ = false;
++  bool wt_latch_logged_ = false;
++  xbox360ps5::wait_on_touch::Settings wt_file_settings_, wt_settings_;
++  xbox360ps5::wait_on_touch::Window wt_window_;
++  size_t wt_armed_count_ = 0;
++  uint32_t wt_armed_bytes_ = 0;
++  uint64_t wt_last_export_submission_ = 0;
++  uint64_t wt_lazy_checked_ns_ = 0;
++  std::chrono::steady_clock::time_point wt_checked_, wt_summary_;
+ #endif
+ 
+   // Fix 268 (xbox360ps5/draw_memo.hpp, GPU thread): the draw-state generation, moved by
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -5343,6 +5343,10 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type,
+           ? xe::gpu::content_check::kReaderCopy
+           : xe::gpu::content_check::kReaderDraw);
+   if (reader_wait::ReaderWaiting(fix157::board)) Fix157Serve(true);  // fix 157
++  if (XE_UNLIKELY(wt_on_ || xbox360ps5::wait_on_touch::Global().deferred.load(
++                                std::memory_order_relaxed))) {
++    MemexportWaitTouchServe(false);  // fix 278: a waiting thread's close, or the switch-off
++  }
+   // Fix 134: once the recorded commands reach the chunk size, the submission ends before this
+   // draw (handed to the worker in mode 1, submitted here in mode 2).
+   if (submission_open_ &&
+@@ -5571,7 +5575,7 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+       } else if (learned) {
+         if (mb_batch_.WouldExceed(ranges.data(), ranges.size(),
+                                   std::min(mb_settings_.max_kib * 1024, mb_half_),
+-                                  mb_settings_.max_exports) ||
++                                  MbMaxExports()) ||
+             !shared_memory_->BatchSnapshotsFit(ranges.data(), ranges.size())) {
+           // Too big for the period, or for its snapshot room: a new period starts with it.
+           preflight = mb::kPreflightCap;
+@@ -6323,7 +6327,7 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+           ranges.push_back({range.base_address_dwords << 2, range.size_bytes});
+         }
+         if (mb_batch_.WouldExceed(ranges.data(), ranges.size(), mb_half_,
+-                                  mb_settings_.max_exports)) {
++                                  MbMaxExports())) {
+           ++mb_stats_.sync_big;
+         } else if (!shared_memory_->ReserveBatchSnapshots(ranges.data(),
+                                                           ranges.size())) {
+@@ -6484,6 +6488,9 @@ bool VulkanCommandProcessor::IssueDrawInner(xenos::PrimitiveType prim_type,
+       }
+     }
+     mb_fresh_.clear();
++    if (XE_UNLIKELY(wt_on_)) {
++      wt_last_export_submission_ = GetCurrentSubmission();  // fix 278: for the lazy close
++    }
+     mb_batch_.Add(ranges.data(), ranges.size(), xbox360ps5::frame_cost::NowNs(),
+                   &mb_fresh_);
+     for (const mb::Range& range : ranges) {
+@@ -8325,6 +8332,7 @@ void VulkanCommandProcessor::PrepareForWait() {
+   fix157::board.gpu_guest_wait_ns.store(xbox360ps5::frame_cost::NowNs(),
+                                         std::memory_order_relaxed);
+   if (reader_wait::ReaderWaiting(fix157::board)) Fix157Serve(true);
++  if (XE_UNLIKELY(wt_on_)) MemexportWaitTouchServe(true);  // fix 278
+ }
+ 
+ // Fix 157: each round of the idle wait for new commands.
+@@ -8342,11 +8350,19 @@ void VulkanCommandProcessor::OnMemexportSyncPoint(uint32_t cause,
+                                                   uint32_t address,
+                                                   uint32_t length) {
+   namespace mb = xbox360ps5::memexport_batch;
++  if (XE_UNLIKELY(wt_on_)) {
++    // Fix 278: a waiting thread's close, or a deferred period the GPU has finished.
++    MemexportWaitTouchServe(cause == mb::kIdle || cause == mb::kGuestWait || cause == mb::kSwap);
++  }
+   if (XE_LIKELY(mb_batch_.empty()) || mb_closing_) {
+     return;
+   }
+   if (mb::AlwaysCloses(cause, mb_settings_) ||
+       (length && mb_batch_.Overlaps(address, length))) {
++    // Fix 278: the guest only learns of progress here; the period stays open and watched.
++    if (XE_UNLIKELY(wt_on_) && MemexportDefer(cause, address, length)) {
++      return;
++    }
+     FlushMemexportBatch(cause);
+   }
+ }
+@@ -8494,6 +8510,13 @@ void VulkanCommandProcessor::FlushMemexportBatch(uint32_t cause) {
+     return;
+   }
+   mb_closing_ = true;
++  // Fix 278: whether this period had been deferred (threads may be waiting for this close).
++  const bool wt_was_deferred =
++      xbox360ps5::wait_on_touch::Global().deferred.load(std::memory_order_relaxed);
++  if (wt_was_deferred) {
++    xbox360ps5::wait_on_touch::Global().closing.store(true, std::memory_order_relaxed);
++  }
++  const uint64_t wt_wait_before = mb_stats_.wait_ns;
+   ++mb_stats_.closes[cause < mb::kCauseCount ? cause : mb::kLifecycle];
+   ++mb_stats_.periods;
+   const std::vector<mb::Piece>& pieces = mb_batch_.pieces();
+@@ -8546,6 +8569,9 @@ void VulkanCommandProcessor::FlushMemexportBatch(uint32_t cause) {
+   if (!ok) {
+     // Device lost or no submission: nothing reaches guest memory (as today's failed wait).
+     MemexportBatchLatch("the wait for the GPU failed", pieces.front().start);
++    if (wt_was_deferred) {
++      xbox360ps5::wait_on_touch::Closed(xbox360ps5::wait_on_touch::Global());  // fix 278
++    }
+     shared_memory_->EndBatchPeriod(nullptr);
+     mb_batch_.Reset();
+     mb_exports_.clear();
+@@ -8690,6 +8716,15 @@ void VulkanCommandProcessor::FlushMemexportBatch(uint32_t cause) {
+   if (XE_UNLIKELY(mt_on_)) {
+     MemexportTouchAfterClose(pieces, cause);
+   }
++  // Fix 278: the period's bytes are in guest memory: threads waiting for them go on.
++  if (XE_UNLIKELY(wt_on_)) {
++    ++wt_window_.closes;
++    wt_window_.close_wait_ns += mb_stats_.wait_ns - wt_wait_before;
++  }
++  if (XE_UNLIKELY(wt_was_deferred)) {
++    xbox360ps5::wait_on_touch::NoteDeferredClose(wt_window_, cause);
++    xbox360ps5::wait_on_touch::Closed(xbox360ps5::wait_on_touch::Global());
++  }
+   mb_batch_.Reset();
+   mb_exports_.clear();
+   mb_verify_period_ = false;
+@@ -8806,6 +8841,33 @@ void VulkanCommandProcessor::DrawMemoRefresh() {
+ // In the fault handler, under the global critical region: only noted in the ring.
+ void VulkanCommandProcessor::MemexportTouchHook(uint32_t address, bool is_write, bool fault) {
+   namespace mt = xbox360ps5::memexport_touch;
++  {
++    // Fix 278: while a period is deferred, the first access to its watched pages waits here
++    // (the global lock let go) until the GPU thread closed it; the access then sees its bytes.
++    namespace wt = xbox360ps5::wait_on_touch;
++    wt::Gate& gate = wt::Global();
++    if (gate.deferred.load(std::memory_order_seq_cst)) {
++      const bool gpu = xbox360ps5::frame_cost::OnGpuThread();
++      (is_write ? gate.writes : gate.reads).fetch_add(1, std::memory_order_relaxed);
++      if (!fault) gate.forced.fetch_add(1, std::memory_order_relaxed);
++      if (!gpu) {
++        (xe::cpu::Thread::IsInThread() ? gate.by_guest : gate.by_host)
++            .fetch_add(1, std::memory_order_relaxed);
++      }
++      wt::Touch(
++          gate, gpu, uint64_t(wt::timeout_ms.load(std::memory_order_relaxed)) * 1000000ull,
++          [] { xe::global_critical_region::mutex().unlock(); },
++          [] { xe::global_critical_region::mutex().lock(); },
++          [] { return xbox360ps5::frame_cost::NowNs(); },
++          [](uint32_t round) {
++            if (round < 64) {
++              std::this_thread::yield();
++            } else {
++              std::this_thread::sleep_for(std::chrono::microseconds(50));
++            }
++          });
++    }
++  }
+   mt::Event e;
+   e.address = address;
+   e.write = is_write ? 1 : 0;
+@@ -8891,6 +8953,163 @@ void VulkanCommandProcessor::MemexportTouchSelftest(
+          address, chosen);
+ }
+ 
++// Fix 278: at a sync point the guest only learns of progress from, the period stays open: the
++// deferral starts (a fault from now on waits), then every pending piece gets the probes' read
++// watch, then the watches are checked in every view. Not covered in full: the caller closes.
++bool VulkanCommandProcessor::MemexportDefer(uint32_t cause, uint32_t address, uint32_t length) {
++  namespace mb = xbox360ps5::memexport_batch;
++  namespace mt = xbox360ps5::memexport_touch;
++  namespace wt = xbox360ps5::wait_on_touch;
++  if (!wt::Deferrable(cause) || (length && mb_batch_.Overlaps(address, length))) {
++    return false;
++  }
++  wt::Gate& gate = wt::Global();
++  if (gate.latch.load(std::memory_order_relaxed)) {
++    ++wt_window_.latched;
++    return false;
++  }
++  if (memory_->user_virtual_membase()) {
++    ++wt_window_.user_views;  // fix 191's user-mode views are never watched
++    return false;
++  }
++  const bool was = gate.deferred.load(std::memory_order_relaxed);
++  const std::vector<mb::Piece>& pieces = mb_batch_.pieces();
++  wt::BeginDeferral(gate);
++  if (!was || pieces.size() != wt_armed_count_ || mb_batch_.bytes() != wt_armed_bytes_) {
++    const uint64_t arm_start = xbox360ps5::frame_cost::NowNs();
++    bool covered = true;
++    {
++      auto global_lock = xe::global_critical_region::Acquire();
++      xbox360ps5::memexport_touch::arming = true;
++      for (const mb::Piece& piece : pieces) {
++        memory_->EnablePhysicalMemoryAccessCallbacks(piece.start, piece.length, false, true);
++      }
++      xbox360ps5::memexport_touch::arming = false;
++      for (const mb::Piece& piece : pieces) {
++        covered = covered && memory_->MemexportTouchCovered(piece.start, piece.length);
++      }
++    }
++    wt_window_.arm_ns += xbox360ps5::frame_cost::NowNs() - arm_start;
++    ++wt_window_.arm_calls;
++    if (!covered) {
++      ++wt_window_.not_covered;
++      wt_armed_count_ = 0;
++      return false;  // the caller closes, which ends the deferral
++    }
++    wt_armed_count_ = pieces.size();
++    wt_armed_bytes_ = mb_batch_.bytes();
++  }
++  if (!was) {
++    ++wt_window_.deferrals;
++  }
++  ++wt_window_.deferred[cause < mb::kCauseCount ? cause : mb::kLifecycle];
++  return true;
++}
++
++// Fix 278 (GPU thread): a thread waits for a deferred period, 278 gave up or went off, or (at an
++// idle point, with `lazy on`) the GPU finished the period's work: the period closes now.
++void VulkanCommandProcessor::MemexportWaitTouchServe(bool idle_point) {
++  namespace mb = xbox360ps5::memexport_batch;
++  namespace wt = xbox360ps5::wait_on_touch;
++  wt::Gate& gate = wt::Global();
++  if (!gate.deferred.load(std::memory_order_seq_cst)) {
++    return;
++  }
++  if (mb_closing_) {
++    return;
++  }
++  if (mb_batch_.empty()) {
++    wt::Closed(gate);  // nothing pending (cannot happen: a close ends every deferral)
++    return;
++  }
++  if (!wt_on_) {
++    FlushMemexportBatch(mb::kLifecycle);
++    return;
++  }
++  if (gate.request.load(std::memory_order_acquire) ||
++      gate.latch.load(std::memory_order_relaxed)) {
++    FlushMemexportBatch(mb::kTouch);
++    return;
++  }
++  if (idle_point && wt_settings_.lazy) {
++    const uint64_t now = xbox360ps5::frame_cost::NowNs();
++    if (now - wt_lazy_checked_ns_ < 100000) {
++      return;
++    }
++    wt_lazy_checked_ns_ = now;
++    if (completion_timeline_.UpdateAndGetCompletedSubmission() >= wt_last_export_submission_) {
++      FlushMemexportBatch(mb::kGpuDone);
++    }
++  }
++}
++
++// Fix 278: the switch file at most once a second (logged at each change), the switch-off after
++// a waiter gave up, and the lines every 30 s.
++void VulkanCommandProcessor::MemexportWaitTouchRefresh() {
++  namespace mt = xbox360ps5::memexport_touch;
++  namespace wt = xbox360ps5::wait_on_touch;
++  const auto now = std::chrono::steady_clock::now();
++  if (wt_logged_ && now - wt_checked_ < std::chrono::seconds(1)) {
++    return;
++  }
++  wt_checked_ = now;
++  wt::Gate& gate = wt::Global();
++  std::string from;
++  const wt::Settings next =
++      wt::LoadSwitch(XBOX360PS5_DATA_ROOT "/memexport-wait-touch.txt", &from);
++  if (!wt_logged_ || next != wt_file_settings_) {
++    wt_file_settings_ = next;
++    wt_settings_ = next;
++    gate.latch.store(false, std::memory_order_relaxed);
++    wt_latch_logged_ = false;
++    XELOGW(
++        "Memexport wait on touch (fix 278): {}; export cap {} while deferring; lazy close {}; a "
++        "waiting thread gives up after {} ms; {} words not understood; from {}",
++        wt_settings_.on ? "on (the guest's sync points do not wait; the first touch does)"
++                        : "off (fix 235 closes as before)",
++        wt_settings_.exports, wt_settings_.lazy ? "on" : "off", wt_settings_.timeout_ms,
++        wt_settings_.not_understood, from);
++    if (wt_settings_.on && !wt_on_) {
++      wt_summary_ = now;
++      wt_window_ = wt::Window();
++      wt::Lines(wt_window_, gate, 1.0);  // the gate's counters start over
++      wt_window_ = wt::Window();
++    }
++    wt_logged_ = true;
++  }
++  bool on = wt_settings_.on;
++  if (on && gate.latch.load(std::memory_order_relaxed)) {
++    if (!wt_latch_logged_) {
++      wt_latch_logged_ = true;
++      XELOGE(
++          "Memexport wait on touch (fix 278): switched off for this run: a waiting thread gave "
++          "up after {} ms ({} times) or the GPU thread touched a deferred page ({} times); fix "
++          "235 closes as before; change memexport-wait-touch.txt to try again",
++          wt_settings_.timeout_ms, gate.timeouts.load(std::memory_order_relaxed),
++          gate.gpu_thread_touches.load(std::memory_order_relaxed));
++    }
++    on = false;
++  }
++  wt::timeout_ms.store(wt_settings_.timeout_ms, std::memory_order_relaxed);
++  if (on) {
++    mt::used.store(true, std::memory_order_relaxed);
++    mt::hook.store(&VulkanCommandProcessor::MemexportTouchHook, std::memory_order_relaxed);
++  }
++  wt_on_ = on;  // a deferral still open after "off" closes at the next draw (lifecycle)
++  if (!wt_on_) {
++    return;
++  }
++  const double window = std::chrono::duration<double>(now - wt_summary_).count();
++  if (window < 30.0) {
++    return;
++  }
++  for (const std::string& line : wt::Lines(wt_window_, gate, window)) {
++    XELOGW("{}", line);
++  }
++  wt_window_ = wt::Window();
++  wt_summary_ = now;
++}
++
+ // The ring into the tracker; the selftest's verdict when it is known.
+ void VulkanCommandProcessor::MemexportTouchDrain() {
+   namespace mt = xbox360ps5::memexport_touch;
+@@ -10089,6 +10308,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+   Fix142iDeliver();    // fix 142i: the copies the GPU has made since
+   MemexportBatchRefresh();  // fix 235: the switch and the line
+   MemexportTouchRefresh();  // fix 277: the probe's switch and lines
++  MemexportWaitTouchRefresh();  // fix 278: the switch and lines
+   DrawMemoRefresh();  // fix 268: the switch and the line
+   if (submission_open_) {
+     mb_exports_in_submission_ = 0;

@@ -1,0 +1,145 @@
+diff --git a/include/xbox360ps5/readback_keys.hpp b/include/xbox360ps5/readback_keys.hpp
+--- a/include/xbox360ps5/readback_keys.hpp
++++ b/include/xbox360ps5/readback_keys.hpp
+@@ -175,6 +175,35 @@ inline const char* Name(Mode mode) {
+   return mode == Mode::kFull ? "full" : mode == Mode::kFast ? "fast" : "as set";
+ }
+ 
++// Fix 284: the rules a title gets when readback-keys.txt is absent. Halo: Reach (4D53085B):
++// "occasional off" (fix 91i's rule: an occasional key gets its own copy only when the CPU is
++// seen reading it), as tested on the console (1.0.10-work-fix282: the fight from about 20 to
++// 27-30 fps, own-copy waits gone, no flicker). Every other title (and no title yet, 0): the
++// defaults. The file, when present, decides alone ("occasional own" in it restores fix 91k's rule).
++#define XBOX360PS5_FIX284_READBACK_PRESET 1
++inline constexpr uint32_t kHaloReachTitle = 0x4D53085B;
++inline const char* PresetName(uint32_t title_id) {
++  return title_id == kHaloReachTitle ? "the preset for title 4D53085B (fix 284)" : nullptr;
++}
++inline Rules PresetFor(uint32_t title_id) {
++  Rules rules;
++  if (title_id == kHaloReachTitle) rules.occasional_own = false;
++  return rules;
++}
++// Which rules apply: the file's text when a file was found, else the title's preset. `preset`
++// gets the preset's name, or null when the file or the defaults apply.
++inline Rules Choose(bool file_found, const std::string& text, uint32_t title_id,
++                    const char** preset) {
++  *preset = nullptr;
++  if (file_found) return Parse(text);
++  *preset = PresetName(title_id);
++  return PresetFor(title_id);
++}
++// Whether a title change must read the rules again: only when the preset differs.
++inline bool TitleChangeMatters(uint32_t loaded_title, uint32_t title_id) {
++  return loaded_title != title_id && (PresetName(loaded_title) || PresetName(title_id));
++}
++
+ }  // namespace xbox360ps5::readback_keys
+ 
+ namespace xbox360ps5 {
+diff --git a/include/xbox360ps5/draw_memo.hpp b/include/xbox360ps5/draw_memo.hpp
+--- a/include/xbox360ps5/draw_memo.hpp
++++ b/include/xbox360ps5/draw_memo.hpp
+@@ -115,6 +115,21 @@ inline Settings Parse(const char* text, size_t size) {
+   return s;
+ }
+ 
++// Fix 284: the pieces a title gets when draw-memo.txt is absent. Halo: Reach (4D53085B): state,
++// targets and noop, not textures (as tested on the console, 1.0.10-work-fix282 at the heavy spot:
++// about +1 fps, draws 258 -> 238 ms/s, no artefacts). Every other title (and no title yet, 0):
++// off. The file, when present, decides alone ("0" in it switches the memo off for Halo too).
++#define XBOX360PS5_FIX284_DRAW_MEMO_PRESET 1
++inline constexpr uint32_t kHaloReachTitle = 0x4D53085B;
++inline const char* PresetName(uint32_t title_id) {
++  return title_id == kHaloReachTitle ? "the preset for title 4D53085B (fix 284)" : nullptr;
++}
++inline Settings PresetFor(uint32_t title_id) {
++  Settings s;
++  if (title_id == kHaloReachTitle) s.pieces = kState | kTargets | kNoop;
++  return s;
++}
++
+ inline std::string Describe(const Settings& s, const char* from, double at_s) {
+   std::string on, off;
+   for (const PieceWord& p : PieceWords()) {
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -7016,11 +7016,12 @@ bool AutoReadbackAllowed() {
+ // The rules read from readback-keys.txt (also the watch and occasional switches, fix 91g).
+ xbox360ps5::readback_keys::Rules g_readback_rules;
+ void ReadbackKeysDiagnostic(uint32_t address, uint32_t length, uint32_t format, uint32_t endian,
+-                            bool automatic, ReadbackResolveMode& mode) {
++                            bool automatic, ReadbackResolveMode& mode, uint32_t title_id) {
+   namespace rk = xbox360ps5::readback_keys;
+   rk::Rules& rules = g_readback_rules;
+   static std::string loaded_from;
+   static long long loaded_stamp = -1;
++  static uint32_t loaded_title = 0;  // fix 284: the title whose preset applies without a file
+   static auto checked = std::chrono::steady_clock::time_point();
+   const auto now = std::chrono::steady_clock::now();
+   if (now - checked >= std::chrono::seconds(1)) {
+@@ -7036,6 +7037,10 @@ void ReadbackKeysDiagnostic(uint32_t address, uint32_t length, uint32_t format,
+         break;
+       }
+     }
++    if (rk::TitleChangeMatters(loaded_title, title_id)) {  // fix 284: another title's preset
++      loaded_stamp = -2;  // read again
++    }
++    loaded_title = title_id;
+     if (found != loaded_from || stamp != loaded_stamp) {
+       loaded_from = found;
+       loaded_stamp = stamp;
+@@ -7048,11 +7053,15 @@ void ReadbackKeysDiagnostic(uint32_t address, uint32_t length, uint32_t format,
+           std::fclose(file);
+         }
+       }
+-      rules = rk::Parse(text);
++      const char* preset = nullptr;  // fix 284: without a file, the title's preset
++      rules = rk::Choose(!found.empty(), text, title_id, &preset);
+       XELOGW(
+           "Readback keys: {}: default {}, {} keys listed, {} lines not understood (fix 91 "
+           "diagnostic)",
+-          found.empty() ? std::string("no readback-keys.txt") : found, rk::Name(rules.default_mode),
++          !found.empty() ? found
++          : preset       ? std::string("no readback-keys.txt, from ") + preset
++                         : std::string("no readback-keys.txt"),
++          rk::Name(rules.default_mode),
+           rules.keys.size(), rules.not_understood);
+       for (const rk::Rule& rule : rules.keys) {
+         XELOGW("Readback keys:   {:08X}/{} {}", rule.address,
+@@ -7239,7 +7248,8 @@ bool VulkanCommandProcessor::IssueCopy() {
+   ReadbackKeysDiagnostic(written_address, written_length,
+                          uint32_t(copy_dest_info.copy_dest_format),
+                          uint32_t(copy_dest_info.copy_dest_endian), auto_readback,
+-                         readback_mode);
++                         readback_mode,
++                         kernel_state_ ? kernel_state_->title_id() : 0);  // fix 284
+   const bool show_resolve = ShowResolve(written_length);
+   const DrawsSinceResolve draws = draws_since_resolve_;
+   draws_since_resolve_ = DrawsSinceResolve();
+@@ -8836,16 +8846,23 @@ void VulkanCommandProcessor::DrawMemoRefresh() {
+   const char* const path = XBOX360PS5_DATA_ROOT "/draw-memo.txt";
+   dm::Settings next;
+   const char* from = "the default (no file)";
++  const uint32_t title_id = kernel_state_ ? kernel_state_->title_id() : 0;  // fix 284
+   if (FILE* file = std::fopen(path, "rb")) {
+     char text[512] = {};
+     const size_t got = std::fread(text, 1, sizeof(text) - 1, file);
+     std::fclose(file);
+     next = dm::Parse(text, got);
+     from = path;
++  } else if (const char* preset = dm::PresetName(title_id)) {
++    next = dm::PresetFor(title_id);  // fix 284: without a file, the title's preset
++    from = preset;
+   }
+   const double at_s =
+       std::chrono::duration<double>(now - draw_memo_start_).count();
+-  if (!draw_memo_logged_ || next != draw_memo_settings_) {
++  // Fix 284: a change of the source alone (file <-> preset) is logged too.
++  static const char* draw_memo_from = nullptr;
++  if (!draw_memo_logged_ || next != draw_memo_settings_ || from != draw_memo_from) {
++    draw_memo_from = from;
+     XELOGW("{}", dm::Describe(next, from, at_s));
+     draw_memo_settings_ = next;
+     draw_memo_logged_ = true;

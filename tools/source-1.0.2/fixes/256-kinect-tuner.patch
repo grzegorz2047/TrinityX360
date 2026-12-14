@@ -1,0 +1,148 @@
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xam/xam_ui.cc b/.deps/xenia-canary/src/xenia/kernel/xam/xam_ui.cc
+--- a/.deps/xenia-canary/src/xenia/kernel/xam/xam_ui.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xam/xam_ui.cc
+@@ -31,6 +31,8 @@
+ #include "xenia/kernel/XLiveAPI.h"
+ #include "xenia/kernel/kernel_state.h"
+ #include "xenia/kernel/kinect_title.h"  // fix 241
++#include "xbox360ps5/kinect_tuner.hpp"  // fix 256
++#include "xbox360ps5/motion_input.hpp"  // fix 256: Camera motion, the camera's state
+ #include "xenia/kernel/user_module.h"
+ #include "xenia/kernel/util/friends_util.h"
+ #include "xenia/kernel/util/shim_utils.h"
+@@ -2986,6 +2988,22 @@ dword_result_t XamShowNuiTroubleshooterUI_entry(dword_t user_index,
+       xbox360ps5::kinect_optional::troubleshooter_notice();
+   }
+ 
++  // Xbox360PS5 fix 256 (issue #110): this call starts the Kinect Tuner on a real console (Child of
++  // Eden: RS). While the phone serves the game as its Kinect (VirtualNuiMode: Camera motion on and
++  // VirtualKinectTitle) and its camera is open, the sensor is fine: answered as a tuner that opened
++  // and closed at once, without the stock "problem with NUI" dialog that held the game until OK
++  // (xbox360ps5/kinect_tuner.hpp). Any other case keeps the dialog below.
++  if (xbox360ps5::kinect_tuner::Decide(
++          xbox360ps5::motion::enabled.load() && VirtualKinectTitle(kernel_state()),
++          xbox360ps5::motion::guest_camera_open.load()) == xbox360ps5::kinect_tuner::Answer::tuner_closed) {
++    const uint32_t call = xbox360ps5::kinect_tuner::CountCall();
++    if (xbox360ps5::kinect_tuner::Logged(call))
++      XELOGW("{}", xbox360ps5::kinect_tuner::LogLine(uint32_t(user_index), uint32_t(tracking_id), uint32_t(flags), call));
++    if (xbox360ps5::kinect_tuner::TakeNotice() && xbox360ps5::kinect_tuner::notice)
++      xbox360ps5::kinect_tuner::notice();
++    return X_ERROR_SUCCESS;
++  }
++
+   if (cvars::headless) {
+     return 0;
+   }
+diff --git a/include/xbox360ps5/kinect_tuner.hpp b/include/xbox360ps5/kinect_tuner.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/kinect_tuner.hpp
+@@ -0,0 +1,66 @@
++// SPDX-License-Identifier: MIT
++// Fix 256 (issue #110): the Kinect Tuner of a game the phone serves as its Kinect.
++//
++// On a real console XamShowNuiTroubleshooterUI starts the Kinect Tuner system app (Canary's notes
++// in xam_ui.cc: XamAppRequestLoadEx); games call it from a button (Child of Eden, 5553084C: RS in
++// controller mode, from its main thread right after XamInputGetKeystrokeEx, user FF, tracking id 0,
++// flags 0) and XamShowNuiHardwareRequiredUI calls it with flags 0x400000. Canary answers every call
++// with a modal "NUI Troubleshooter: The game has indicated there is a problem with NUI (Kinect)."
++// that blocks the game's thread until OK, even when the phone serves the game as its Kinect and the
++// game's camera is open (fix 241's opted-in Child of Eden: hands worked, RS still showed the error).
++//
++// Now, while the virtual Kinect serves the running game (kinect_title.h VirtualKinectTitle, with
++// Camera motion on: xam_nui.cc VirtualNuiMode) and the game has its camera open, the call is
++// answered as a tuner that opened and closed at once: no dialog, success, the game goes on. The log
++// says so (the first kMaxLogLines calls of a game start) and one console notification per game
++// start tells the player the tuner is the phone page. Every other call (no virtual Kinect, Camera
++// motion off, camera not open yet) keeps the stock dialog and fix 241's hint.
++// Pure logic and std only: the core and the host check include it.
++#pragma once
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <string>
++
++namespace xbox360ps5::kinect_tuner {
++
++// XamShowNuiHardwareRequiredUI's call into the troubleshooter (xam_ui.cc).
++inline constexpr uint32_t kHardwareRequiredFlags = 0x00400000;
++inline constexpr uint32_t kMaxLogLines = 20;
++
++enum class Answer { stock_dialog, tuner_closed };
++
++// served: the virtual Kinect serves the running game and Camera motion is on (VirtualNuiMode);
++// camera_open: the game's virtual camera is open (motion::guest_camera_open).
++inline Answer Decide(bool served, bool camera_open) {
++  return served && camera_open ? Answer::tuner_closed : Answer::stock_dialog;
++}
++
++// The title's notice (a console notification), set by canary_game_main.cpp; once per game start.
++inline void (*notice)() = nullptr;
++inline std::atomic<bool> notice_given{false};
++inline std::atomic<uint32_t> calls{0};
++
++inline bool TakeNotice() { return !notice_given.exchange(true); }
++// The number of this call in the game start (1 = first).
++inline uint32_t CountCall() { return calls.fetch_add(1) + 1; }
++inline bool Logged(uint32_t call) { return call <= kMaxLogLines; }
++
++// Before each launch: the notice may be given again and the calls count from 1.
++inline void BeginGame() {
++  notice_given.store(false);
++  calls.store(0);
++}
++
++inline std::string LogLine(uint32_t user_index, uint32_t tracking_id, uint32_t flags, uint32_t call) {
++  char text[320];
++  std::snprintf(text, sizeof(text),
++                "Kinect (fix 256): the game opened the Kinect Tuner (NUI Troubleshooter, user %02X, "
++                "tracking id %08X, flags %08X, call %u%s); the phone is its Kinect and its camera is "
++                "open: answered as a tuner that opened and closed, no dialog",
++                unsigned(user_index & 0xFF), unsigned(tracking_id), unsigned(flags), unsigned(call),
++                call == kMaxLogLines ? ", the last line of this game start" : "");
++  return text;
++}
++
++}  // namespace xbox360ps5::kinect_tuner
+diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
+--- a/src/canary_game_main.cpp
++++ b/src/canary_game_main.cpp
+@@ -157,6 +157,7 @@ int PictureState();  // 1: a picture with content was shown; -1: only black for
+ #include "xbox360ps5/motion_input.hpp"
+ #include "xbox360ps5/camera_picture.hpp"  // fix 119: the camera picture setting
+ #include "xbox360ps5/virtual_nui.hpp"  // fix 57: kinect_needed
++#include "xbox360ps5/kinect_tuner.hpp"  // fix 256: the Kinect Tuner's notice
+ #include "xbox360ps5/display_surface.hpp"
+ #include "xbox360ps5/dualsense_input.hpp"
+ #include "xbox360ps5/focus_gate.hpp"  // fix 190: the pad rests while the system's UI is on top
+@@ -2940,6 +2941,14 @@ static void OptionalKinectNotice() {
+                 Tr("Phone as Kinect (optional Kinect)"));
+   xbox360ps5::Notify({XBOX360PS5_PRODUCT_NAME, text, "", false});
+ }
++// Fix 256 (issue #110): a game the phone serves as its Kinect opened the Kinect Tuner (the NUI
++// Troubleshooter); the core answered it as a tuner that opened and closed, without the error
++// dialog. Once per game start.
++static void KinectTunerNotice() {
++  xbox360ps5::Notify({XBOX360PS5_PRODUCT_NAME,
++                      Tr("Kinect Tuner is not needed: the phone is this game's Kinect. Adjust the camera on the phone page."),
++                      "", false});
++}
+ // Fix 241: fix 162f's Kinect title rule (Automatic at 1x, the Kinect library's camera classes at
+ // 1x at 2x) follows the virtual Kinect's (kinect_optional.hpp): a game that requires Kinect, or
+ // supports it and has its own "Phone as Kinect" on; its Kinect library then runs the same passes.
+@@ -2964,6 +2973,7 @@ int main(int argc, char** argv) {
+   config::config_folder = "/app0/assets";
+   xbox360ps5::motion::kinect_needed = &KinectNeededNotice;
+   xbox360ps5::kinect_optional::troubleshooter_notice = &OptionalKinectNotice;  // fix 241
++  xbox360ps5::kinect_tuner::notice = &KinectTunerNotice;  // fix 256
+   // A window each time a game asks where to save (the core chose the hard drive without one),
+   // and the system windows in the emulator's language.
+   cvars::storage_selection_dialog = true;
+@@ -4312,6 +4322,7 @@ int main(int argc, char** argv) {
+         try {
+           xbox360ps5::motion::SetEnabled(settings.motion_phone != 0);
+           xbox360ps5::motion::picture_wanted.store(settings.motion_picture != 0);  // fix 119
++          xbox360ps5::kinect_tuner::BeginGame();  // fix 256: the Kinect Tuner's notice and lines again
+           // Fix 241: this game's own "Phone as Kinect (optional Kinect)", read by the core's
+           // virtual Kinect (kinect_title.h VirtualKinectTitle) from the game's first instruction.
+           xbox360ps5::kinect_optional::BeginGame(xbox360ps5::kinect_optional::OptedIn(overrides));
