@@ -231,8 +231,12 @@ emulator's own logs.
 
 - **No OpenGL renderer** ([#6](https://github.com/grzegorz2047/TrinityX360/issues/6)): its
   sources were never published. Choosing OpenGL in a game's settings falls back to Vulkan.
-- **No games from the PS5 disc drive** ([#7](https://github.com/grzegorz2047/TrinityX360/issues/7)):
-  a disc in the drive is not listed, and the `disc-helper.elf` relay does not work.
+- **PS5 disc drive / USB DVD drive** ([#7](https://github.com/grzegorz2047/TrinityX360/issues/7)):
+  direct `/dev/cd*` scanning and the `127.0.0.1:9302` relay client are reconstructed and
+  host-tested (fix 237), with an optional test-only `disc-helper.elf` CI artifact (not packaged in
+  releases; sent to `elfldr` on port 9021 when the app sandbox hides `/dev/cd*`), but neither path
+  has been verified on console hardware yet. Pressed retail Xbox 360 discs cannot be read by a
+  regular drive (only burned Xbox 360 discs and data DVDs with `.iso` files).
 - **Physical USB Kinect** ([#8](https://github.com/grzegorz2047/TrinityX360/issues/8)): the
   USB camera and relay client are back (fix 44) and the relay client works on the console with a
   test relay, but nobody has tried it with a real Kinect for Xbox 360 (model 1414/1473) yet.

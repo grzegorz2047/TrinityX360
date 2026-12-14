@@ -290,6 +290,7 @@ checks=(
   check-cover-cache.cpp            # fixes 231, 231b
   check-resolve-slots.cpp          # fix 233
   check-memexport-cpu.cpp          # fix 234
+  check-disc-drive.cpp             # fix 237
   check-god-multidisc.cpp          # fix 239
   check-circle-exit.cpp            # fix 240
   check-kinect-optional.cpp        # fix 241
@@ -605,6 +606,7 @@ declare -A fix_of=(
   [check-cover-cache.cpp]="231 231b"
   [check-resolve-slots.cpp]=233
   [check-memexport-cpu.cpp]=234
+  [check-disc-drive.cpp]=237
   [check-god-multidisc.cpp]=239
   [check-circle-exit.cpp]=240
   [check-kinect-optional.cpp]=241
@@ -997,6 +999,16 @@ if "$python" -I "$repo/tools/check-kinect-fake-relay.py"; then
   echo "pass check-kinect-fake-relay.py"
 else
   echo "FAIL check-kinect-fake-relay.py"
+  status=1
+fi
+# Fix 237: standalone disc-helper.elf relay test payload (tools/source-1.0.2/disc-helper/disc_helper.c).
+echo "=== check-disc-helper.py"
+if [[ " $skipped_fixes " == *" 237 "* ]]; then
+  echo "skip check-disc-helper.py (fix 237 left out of this build)"
+elif "$python" -I "$repo/tools/check-disc-helper.py"; then
+  echo "pass check-disc-helper.py"
+else
+  echo "FAIL check-disc-helper.py"
   status=1
 fi
 # Fix 56: the phone camera page and its pairing state (port/phone_camera_page.hpp), with node.

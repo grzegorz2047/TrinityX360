@@ -292,6 +292,8 @@ on:
       - 'tools/check-cover-cache.cpp'
       - 'tools/check-resolve-slots.cpp'
       - 'tools/check-memexport-cpu.cpp'
+      - 'tools/check-disc-drive.cpp'
+      - 'tools/check-disc-helper.py'
       - 'tools/check-god-multidisc.cpp'
       - 'tools/check-circle-exit.cpp'
       - 'tools/check-kinect-optional.cpp'
