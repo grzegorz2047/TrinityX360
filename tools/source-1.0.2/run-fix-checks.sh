@@ -302,6 +302,7 @@ checks=(
   check-kinect-tuner.cpp           # fix 256
   check-mem-guest-offsets.cpp      # fix 263
   check-mem-lazy-commit.cpp        # fix 264
+  check-log-shutdown.cpp           # fix 266
   check-gpu-ring-reinit.cpp        # fix 274
   check-user-apc-kapc.cpp          # fix 275
   check-firmware-return.cpp        # fix 276
@@ -620,6 +621,7 @@ declare -A fix_of=(
   [check-kinect-tuner.cpp]=256
   [check-mem-guest-offsets.cpp]=263
   [check-mem-lazy-commit.cpp]=264
+  [check-log-shutdown.cpp]=266
   [check-gpu-ring-reinit.cpp]=274
   [check-user-apc-kapc.cpp]=275
   [check-firmware-return.cpp]=276

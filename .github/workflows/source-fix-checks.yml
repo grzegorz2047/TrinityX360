@@ -298,6 +298,7 @@ on:
       - 'tools/check-kinect-tuner.cpp'
       - 'tools/check-mem-guest-offsets.cpp'
       - 'tools/check-mem-lazy-commit.cpp'
+      - 'tools/check-log-shutdown.cpp'
       - 'tools/check-gpu-ring-reinit.cpp'
       - 'tools/check-user-apc-kapc.cpp'
       - 'tools/check-firmware-return.cpp'

@@ -1,0 +1,586 @@
+diff --git a/.deps/xenia-canary/src/xenia/base/logging.cc b/.deps/xenia-canary/src/xenia/base/logging.cc
+--- a/.deps/xenia-canary/src/xenia/base/logging.cc
++++ b/.deps/xenia-canary/src/xenia/base/logging.cc
+@@ -42,6 +42,7 @@
+ #include "xbox360ps5/net_share_store.hpp"  // fix 250: network-share passwords never reach the log
+ #endif
+ #include "xbox360ps5/log_ring.hpp"    // fix 154: a full ring drops lines
++#include "xbox360ps5/log_slot.hpp"    // fix 266: the log shut down while threads log
+ #endif
+ 
+ // TODO(benvanik): generic API? logging_win.cc?
+@@ -83,7 +84,16 @@ namespace xe {
+ 
+ class Logger;
+ 
++#if XE_PLATFORM_PS5
++// Xbox360PS5 (fix 266): the logger in a slot that threads enter to log and ShutdownLogging takes
++// it from, waiting for the threads inside. 1.0.10 kept a plain pointer, which ShutdownLogging
++// cleared and freed while a thread past its null check went on to use it: on the way back to the
++// launcher the title is not terminated, and GTA V in System Link logged 115,000 lines a second
++// from a guest thread; the process ended inside ShutdownLogging, before LoadExec.
++xbox360ps5::log_slot::Slot<Logger> logger_slot_;
++#else
+ Logger* logger_ = nullptr;
++#endif
+ 
+ struct LogLine {
+   size_t buffer_length;
+@@ -516,13 +526,13 @@ class Logger {
+ 
+ void InitializeLogging(const std::string_view app_name) {
+   auto mem = memory::AlignedAlloc<Logger>(0x10);
+-  logger_ = new (mem) Logger(app_name);
++  Logger* logger = new (mem) Logger(app_name);
+ 
+ #if XE_PLATFORM_ANDROID
+   // TODO(Triang3l): Enable file logging, but not by default as logs may be
+   // huge.
+   if (cvars::log_to_logcat) {
+-    logger_->AddLogSink(std::make_unique<AndroidLogSink>(app_name));
++    logger->AddLogSink(std::make_unique<AndroidLogSink>(app_name));
+   }
+ #else
+   FILE* log_file = nullptr;
+@@ -535,39 +545,83 @@ void InitializeLogging(const std::string_view app_name) {
+     xe::filesystem::CreateParentFolder(cvars::log_file);
+     log_file = xe::filesystem::OpenFile(cvars::log_file, "wt");
+   }
+-  logger_->AddLogSink(std::make_unique<FileLogSink>(log_file, true));
++  logger->AddLogSink(std::make_unique<FileLogSink>(log_file, true));
+ 
+   if (cvars::log_to_stdout) {
+-    logger_->AddLogSink(std::make_unique<FileLogSink>(stdout, false));
++    logger->AddLogSink(std::make_unique<FileLogSink>(stdout, false));
+   }
+ 
+   if (cvars::log_to_debugprint) {
+-    logger_->AddLogSink(std::make_unique<DebugPrintLogSink>());
++    logger->AddLogSink(std::make_unique<DebugPrintLogSink>());
+   }
+ #endif  // XE_PLATFORM_ANDROID
++  // Fix 266: published once its sinks are in.
++#if XE_PLATFORM_PS5
++  logger_slot_.Set(logger);
++#else
++  logger_ = logger;
++#endif
+ }
+ 
+ void AddLogSink(std::unique_ptr<LogSink> sink) {
+-  if (logger_) {
+-    logger_->AddLogSink(std::move(sink));
++#if XE_PLATFORM_PS5
++  auto logger = logger_slot_.Enter();  // fix 266
++#else
++  Logger* logger = logger_;
++#endif
++  if (logger) {
++    logger->AddLogSink(std::move(sink));
+   }
+ }
+ 
+ void ShutdownLogging() {
++#if XE_PLATFORM_PS5
++  // Xbox360PS5 (fix 266): no thread gets the logger after this, and it is destroyed only once the
++  // threads already writing a line have left (each line takes microseconds: AppendLine never
++  // waits for the writer since fix 154, and a thread is not suspended inside it, fix 45). If one
++  // is still inside after 1 s, the logger is left alive rather than freed under it. A second call
++  // (the restart refused after the restart path shut the log down) finds the slot empty.
++  bool drained = false;
++  Logger* logger = logger_slot_.Take(
++      1000, [] { xe::threading::Sleep(std::chrono::milliseconds(1)); },
++      &drained);
++  if (!logger) {
++    return;
++  }
++  if (!drained) {
++    xbox360ps5::hang_watch::Raw(
++        "LOG shutdown: a thread was still writing a line after 1 s; the log is left open (fix 266)");
++    return;
++  }
++#else
+   Logger* logger = logger_;
+   logger_ = nullptr;
++#endif
+ 
+   logger->~Logger();
+   memory::AlignedFree(logger);
+ }
+ 
+ void FlushLog() {
++#if XE_PLATFORM_PS5
++  if (!logger_slot_.Peek()) {
++    return;
++  }
++
++  xe::threading::Sleep(10ms);
++  auto logger = logger_slot_.Enter();  // fix 266: the log may have closed meanwhile
++  if (!logger) {
++    return;
++  }
++#else
+   if (!logger_) {
+     return;
+   }
+ 
+   xe::threading::Sleep(10ms);
+-  logger_->FlushAllSinks();
++  Logger* logger = logger_;
++#endif
++  logger->FlushAllSinks();
+ }
+ 
+ static int g_saved_loglevel = static_cast<int>(LogLevel::Disabled);
+@@ -663,7 +717,12 @@ void logging::WriteRecentLines() {
+     recent_end_ = 0;
+     recent_wrapped_ = false;
+   }
+-  if (!logger_) {
++#if XE_PLATFORM_PS5
++  auto logger = logger_slot_.Enter();  // fix 266
++#else
++  Logger* logger = logger_;
++#endif
++  if (!logger) {
+     return;
+   }
+   size_t at = 0;
+@@ -679,7 +738,7 @@ void logging::WriteRecentLines() {
+       end = lines.size();
+     }
+     if (end > at) {
+-      logger_->AppendLine(writer, 'r', lines.data() + at, end - at);
++      logger->AppendLine(writer, 'r', lines.data() + at, end - at);
+     }
+     at = end + 1;
+   }
+@@ -724,9 +783,20 @@ std::pair<char*, size_t> logging::internal::GetThreadBuffer() {
+ XE_NOALIAS
+ void logging::internal::AppendLogLine(LogLevel log_level,
+                                       const char prefix_char, size_t written) {
++#if XE_PLATFORM_PS5
++  if (!written) {
++    return;
++  }
++  if (!logger_slot_.Peek()) {
++    // Fix 266: the log is closed (or not open yet); the line is counted.
++    xbox360ps5::log_slot::lines_after_close.fetch_add(1, std::memory_order_relaxed);
++    return;
++  }
++#else
+   if (!logger_ || !written) {
+     return;
+   }
++#endif
+ #if XE_PLATFORM_PS5
+   // TrinityX360 fix 250: a stored share password or a pasted "smb://user:password@" never reaches
+   // the log or the recent lines (bug reports).
+@@ -748,8 +818,16 @@ void logging::internal::AppendLogLine(LogLevel log_level,
+   if (log_level == LogLevel::Debug && !xbox360ps5::hang_watch::TakeCaptureDebugLine()) {
+     return;  // fix 76
+   }
++  // Fix 266: held until the line is in the ring; ShutdownLogging waits for it.
++  auto logger = logger_slot_.Enter();
++  if (!logger) {
++    xbox360ps5::log_slot::lines_after_close.fetch_add(1, std::memory_order_relaxed);
++    return;
++  }
++#else
++  Logger* logger = logger_;
+ #endif
+-  logger_->AppendLine(xe::threading::current_thread_id(), prefix_char,
++  logger->AppendLine(xe::threading::current_thread_id(), prefix_char,
+                       thread_log_buffer_, written);
+ }
+ 
+@@ -775,8 +853,16 @@ void logging::AppendLogLine(LogLevel log_level, const char prefix_char,
+   if (log_level == LogLevel::Debug && !xbox360ps5::hang_watch::TakeCaptureDebugLine()) {
+     return;  // fix 76
+   }
++  // Fix 266: held until the line is in the ring; ShutdownLogging waits for it.
++  auto logger = logger_slot_.Enter();
++  if (!logger) {
++    xbox360ps5::log_slot::lines_after_close.fetch_add(1, std::memory_order_relaxed);
++    return;
++  }
++#else
++  Logger* logger = logger_;
+ #endif
+-  logger_->AppendLine(xe::threading::current_thread_id(), prefix_char,
++  logger->AppendLine(xe::threading::current_thread_id(), prefix_char,
+                       line.data(), line.size());
+ }
+ 
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xam/xam_net.cc b/.deps/xenia-canary/src/xenia/kernel/xam/xam_net.cc
+--- a/.deps/xenia-canary/src/xenia/kernel/xam/xam_net.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xam/xam_net.cc
+@@ -45,6 +45,27 @@
+ #include <sys/socket.h>
+ #endif
+ 
++#if XE_PLATFORM_PS5
++// Xbox360PS5 (fix 266): every error, warning and info line of this file goes
++// through a gate of its own call site (net_log_repeat.h): a line identical to
++// the site's previous one is written 4 times in a row, then once every 5 s as
++// a count. GTA V in System Link logged "NetDll_WSAGetLastError: 10009" and
++// "Unsupported X_WSA_ERROR: 10009" 115,000 times a second.
++#include "xenia/kernel/net_log_repeat.h"
++#define XELOGE(...)                                                          \
++  XE_NET_LOG_COLLAPSED(::xe::LogSrc::Uncategorized, ::xe::LogLevel::Error,   \
++                       ::xe::logging::kPrefixCharError, __VA_ARGS__)
++#define XELOGW(...)                                                          \
++  XE_NET_LOG_COLLAPSED(::xe::LogSrc::Uncategorized, ::xe::LogLevel::Warning, \
++                       ::xe::logging::kPrefixCharWarning, __VA_ARGS__)
++#define XELOGI(...)                                                          \
++  XE_NET_LOG_COLLAPSED(::xe::LogSrc::Uncategorized, ::xe::LogLevel::Info,    \
++                       ::xe::logging::kPrefixCharInfo, __VA_ARGS__)
++#define XELOGNET(...)                                                        \
++  XE_NET_LOG_COLLAPSED(::xe::LogSrc::Network, ::xe::LogLevel::Info, 'N',     \
++                       __VA_ARGS__)
++#endif
++
+ DECLARE_bool(xhttp);
+ 
+ DECLARE_bool(log_mask_ips);
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xsocket.cc b/.deps/xenia-canary/src/xenia/kernel/xsocket.cc
+--- a/.deps/xenia-canary/src/xenia/kernel/xsocket.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xsocket.cc
+@@ -29,6 +29,27 @@
+ #include <sys/ioctl.h>
+ #endif
+ 
++#if XE_PLATFORM_PS5
++// Xbox360PS5 (fix 266): every error, warning and info line of this file goes
++// through a gate of its own call site (net_log_repeat.h): a line identical to
++// the site's previous one is written 4 times in a row, then once every 5 s as
++// a count. GTA V in System Link logged "NetDll_WSAGetLastError: 10009" and
++// "Unsupported X_WSA_ERROR: 10009" 115,000 times a second.
++#include "xenia/kernel/net_log_repeat.h"
++#define XELOGE(...)                                                          \
++  XE_NET_LOG_COLLAPSED(::xe::LogSrc::Uncategorized, ::xe::LogLevel::Error,   \
++                       ::xe::logging::kPrefixCharError, __VA_ARGS__)
++#define XELOGW(...)                                                          \
++  XE_NET_LOG_COLLAPSED(::xe::LogSrc::Uncategorized, ::xe::LogLevel::Warning, \
++                       ::xe::logging::kPrefixCharWarning, __VA_ARGS__)
++#define XELOGI(...)                                                          \
++  XE_NET_LOG_COLLAPSED(::xe::LogSrc::Uncategorized, ::xe::LogLevel::Info,    \
++                       ::xe::logging::kPrefixCharInfo, __VA_ARGS__)
++#define XELOGNET(...)                                                        \
++  XE_NET_LOG_COLLAPSED(::xe::LogSrc::Network, ::xe::LogLevel::Info, 'N',     \
++                       __VA_ARGS__)
++#endif
++
+ DECLARE_bool(bind_interface);
+ 
+ using namespace std::chrono_literals;
+diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
+--- a/src/canary_game_main.cpp
++++ b/src/canary_game_main.cpp
+@@ -216,6 +216,7 @@ int PictureState();  // 1: a picture with content was shown; -1: only black for
+ #include "xbox360ps5/elevate_probe.hpp"  // fix 186c: optional UID-0 elevation probe (issue #80)
+ #include "xbox360ps5/net_path_io.hpp"  // fix 250: games on a network share (issue #89)
+ #include "xbox360ps5/net_share_web.hpp"  // fix 252: the settings page's network shares
++#include "xbox360ps5/log_slot.hpp"  // fix 266: lines that came after the log's close
+ #include "third_party/imgui/imgui.h"
+ #include <algorithm>
+ #include <atomic>
+@@ -5339,6 +5340,13 @@ int main(int argc, char** argv) {
+         while (!stopped->load(std::memory_order_acquire) && std::chrono::steady_clock::now() < until)
+           std::this_thread::sleep_for(std::chrono::milliseconds(10));
+         if (!stopped->load()) Stage("BOOT the log's writer is still busy after 3 s; restarting without it");
++        // Fix 266: guest threads still running (the title is not terminated on this path) find the
++        // log closed and leave their lines out instead of using the freed logger.
++        char closed[160];
++        std::snprintf(closed, sizeof(closed), "BOOT the log is %s; %llu lines came after its close and were left out (fix 266)",
++                      stopped->load() ? "closed" : "closing",
++                      (unsigned long long)xbox360ps5::log_slot::lines_after_close.load(std::memory_order_relaxed));
++        Stage(closed);
+       }
+       const int refused = sceSystemServiceLoadExec("/app0/eboot.bin", nullptr);
+       char text[64];
+diff --git a/.deps/xenia-canary/src/xenia/kernel/net_log_repeat.h b/.deps/xenia-canary/src/xenia/kernel/net_log_repeat.h
+new file mode 100644
+--- /dev/null
++++ b/.deps/xenia-canary/src/xenia/kernel/net_log_repeat.h
+@@ -0,0 +1,78 @@
++/**
++ ******************************************************************************
++ * Xbox360PS5 (fix 266): the network shim's repeated lines, collapsed.        *
++ ******************************************************************************
++ * A title that asks the same thing in a tight loop logged the same line each *
++ * time: GTA V in System Link called NetDll_WSAGetLastError about 115,000     *
++ * times a second, and each call logged "NetDll_WSAGetLastError: 10009" and   *
++ * "Unsupported X_WSA_ERROR: 10009" (13.7 million lines in 4 minutes; the     *
++ * rotating game log kept only the last seconds). xam_net.cc and xsocket.cc   *
++ * route their error, warning and info lines through XE_NET_LOG_COLLAPSED: a  *
++ * gate of its own for each call site writes a line identical to the site's  *
++ * previous one 4 times in a row, then once every 5 s as a count             *
++ * (xbox360ps5/log_repeat.hpp).                                               *
++ ******************************************************************************
++ */
++
++#ifndef XENIA_KERNEL_NET_LOG_REPEAT_H_
++#define XENIA_KERNEL_NET_LOG_REPEAT_H_
++
++#include <algorithm>
++#include <chrono>
++#include <cstdint>
++#include <string>
++#include <string_view>
++
++#include "xbox360ps5/log_repeat.hpp"
++#include "xenia/base/logging.h"
++#include "xenia/base/threading.h"
++
++namespace xe {
++namespace kernel {
++namespace net_log {
++
++template <typename... Args>
++XE_NOINLINE XE_COLD void Collapsed(xbox360ps5::log_repeat::Gate& gate,
++                                   uint32_t log_src_mask, LogLevel log_level,
++                                   const char prefix_char,
++                                   std::string_view format,
++                                   const Args&... args) noexcept {
++  auto target = logging::internal::GetThreadBuffer();
++  auto result = fmt::format_to_n(target.first, target.second,
++                                 fmt::runtime(format), args...);
++  const size_t written = std::min<size_t>(result.size, target.second);
++  const int64_t now_ms =
++      std::chrono::duration_cast<std::chrono::milliseconds>(
++          std::chrono::steady_clock::now().time_since_epoch())
++          .count();
++  std::string note;
++  bool write;
++  {
++    // As the log's own locks (fix 45): a thread suspended while it holds the
++    // gate's lock would stop every other thread logging at this site.
++    xe::threading::SuspensionDeferral deferral;
++    write = gate.Check(std::string_view(target.first, written), now_ms, &note);
++  }
++  if (!note.empty()) {
++    logging::AppendLogLine(log_level, prefix_char, note, log_src_mask);
++  }
++  if (write) {
++    logging::internal::AppendLogLine(log_level, prefix_char, written);
++  }
++}
++
++}  // namespace net_log
++}  // namespace kernel
++}  // namespace xe
++
++// One gate for each place the macro is written (a function-local static).
++#define XE_NET_LOG_COLLAPSED(log_src_mask, log_level, prefix_char, ...)     \
++  do {                                                                      \
++    if (::xe::logging::ShouldLog(log_level, log_src_mask)) {                \
++      static ::xbox360ps5::log_repeat::Gate xe_net_log_gate_;               \
++      ::xe::kernel::net_log::Collapsed(xe_net_log_gate_, log_src_mask,      \
++                                       log_level, prefix_char, __VA_ARGS__); \
++    }                                                                       \
++  } while (false)
++
++#endif  // XENIA_KERNEL_NET_LOG_REPEAT_H_
+diff --git a/include/xbox360ps5/log_repeat.hpp b/include/xbox360ps5/log_repeat.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/log_repeat.hpp
+@@ -0,0 +1,91 @@
++// SPDX-License-Identifier: MIT
++// Fix 266: a line the network shim logs over and over is written a few times, then as a count
++// (header-only, no Xenia headers).
++//
++// GTA V in System Link (2026-12-04) asked NetDll_WSAGetLastError about 115,000 times a second from
++// one thread; each call logged "NetDll_WSAGetLastError: 10009" and "Unsupported X_WSA_ERROR: 10009"
++// (13.7 million lines in 4 minutes). The game log rotates at 8 MiB, so everything before the last
++// seconds was gone, and the log's writer was busy with the flood when the title was left.
++//
++// Gate belongs to one log call site (xam_net.cc, xsocket.cc). A line identical to the site's
++// previous one is written the first kFirst times in a row; after that it is left out and counted,
++// and every kNoteMs one note stands for the lines left out: "<line> [the same line N more times in
++// S s, left out (fix 266)]". When the site logs a different line, or the same one after a
++// pause of kNoteMs or more, the count left out of the previous run is written first, with that
++// line's text. A line that comes less often than once in kNoteMs is always written.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <mutex>
++#include <string>
++#include <string_view>
++
++namespace xbox360ps5::log_repeat {
++
++constexpr uint32_t kFirst = 4;
++constexpr int64_t kNoteMs = 5000;
++
++// `span_ms`: from the last line written for the run to its last line left out.
++inline std::string Note(std::string_view line, uint64_t left_out, int64_t span_ms) {
++  char tail[128];
++  std::snprintf(tail, sizeof(tail), " [the same line %llu more times in %.1f s, left out (fix 266)]",
++                (unsigned long long)left_out, double(span_ms < 0 ? 0 : span_ms) / 1000.0);
++  std::string note(line);
++  note += tail;
++  return note;
++}
++
++class Gate {
++ public:
++  Gate() = default;
++  Gate(const Gate&) = delete;
++  Gate& operator=(const Gate&) = delete;
++
++  // `line` is about to be logged at `now_ms`. Returns whether to write it; `*note` (cleared first)
++  // gets a line to write before it, or instead of it, when one is due.
++  bool Check(std::string_view line, int64_t now_ms, std::string* note) {
++    note->clear();
++    std::lock_guard<std::mutex> lock(mutex_);
++    const bool same = has_last_ && line == std::string_view(last_);
++    if (!same || now_ms - last_ms_ >= kNoteMs) {
++      if (left_out_) *note = Note(last_, left_out_, last_ms_ - since_ms_);
++      last_.assign(line.data(), line.size());
++      has_last_ = true;
++      run_ = 1;
++      left_out_ = 0;
++      last_ms_ = now_ms;
++      since_ms_ = now_ms;
++      return true;
++    }
++    last_ms_ = now_ms;
++    if (++run_ <= kFirst) {
++      since_ms_ = now_ms;
++      return true;
++    }
++    ++left_out_;
++    if (now_ms - since_ms_ >= kNoteMs) {
++      *note = Note(last_, left_out_, now_ms - since_ms_);
++      left_out_ = 0;
++      since_ms_ = now_ms;
++    }
++    return false;
++  }
++
++  uint64_t left_out() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return left_out_;
++  }
++
++ private:
++  mutable std::mutex mutex_;
++  std::string last_;
++  bool has_last_ = false;
++  uint64_t run_ = 0;
++  uint64_t left_out_ = 0;
++  int64_t last_ms_ = 0;   // the last call with this line
++  int64_t since_ms_ = 0;  // the last line or note written for this run
++};
++
++}  // namespace xbox360ps5::log_repeat
+diff --git a/include/xbox360ps5/log_slot.hpp b/include/xbox360ps5/log_slot.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/log_slot.hpp
+@@ -0,0 +1,101 @@
++// SPDX-License-Identifier: MIT
++// Fix 266: the core logger can be shut down while other threads still log (header-only, no Xenia
++// headers).
++//
++// xenia/base/logging.cc kept the logger in a plain global. ShutdownLogging set it to null and then
++// destroyed and freed the logger, while AppendLogLine read the global once to test it and again to
++// use it, with nothing in between: a thread logging during the shutdown used a null or freed
++// logger. On the way back to the launcher the title is not terminated (the process is replaced by
++// LoadExec), so guest threads keep logging. GTA V in System Link (2026-12-04, 1.0.10-work-fix263)
++// logged "NetDll_WSAGetLastError: 10009" about 115,000 times a second from one thread; the process
++// ended inside the 3 s ShutdownLogging window, before its LoadExec line and before the logger's
++// last line.
++//
++// Slot holds the logger. A thread that logs enters it (Enter: counted, then the pointer read); the
++// shutdown takes the pointer away (Take: null stored, then the threads still inside waited for), so
++// after Take no thread holds the logger and it can be destroyed. The count is raised before the
++// pointer is read and the pointer is cleared before the count is read, both sequentially
++// consistent: either the thread sees null, or Take sees it inside and waits for it.
++// A thread that finds the slot empty does not log; the line is counted (lines_after_close).
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++
++namespace xbox360ps5::log_slot {
++
++// Lines that found the log already closed (after ShutdownLogging) and were left out.
++inline std::atomic<uint64_t> lines_after_close{0};
++
++template <class T>
++class Slot {
++ public:
++  Slot() = default;
++  Slot(const Slot&) = delete;
++  Slot& operator=(const Slot&) = delete;
++
++  // A thread's use of the object; empty (false) when the slot was empty. While a Use holds the
++  // object, Take waits for it.
++  class Use {
++   public:
++    Use(const Use&) = delete;
++    Use& operator=(const Use&) = delete;
++    Use(Use&& other) noexcept : slot_(other.slot_), object_(other.object_) {
++      other.slot_ = nullptr;
++      other.object_ = nullptr;
++    }
++    ~Use() {
++      if (slot_) slot_->users_.fetch_sub(1, std::memory_order_seq_cst);
++    }
++    explicit operator bool() const { return object_ != nullptr; }
++    bool operator!() const { return object_ == nullptr; }
++    T* operator->() const { return object_; }
++    T& operator*() const { return *object_; }
++    T* get() const { return object_; }
++
++   private:
++    friend class Slot;
++    Use(Slot* slot, T* object) : slot_(slot), object_(object) {}
++    Slot* slot_;
++    T* object_;
++  };
++
++  // Publishes the object (after it is fully made).
++  void Set(T* object) { object_.store(object, std::memory_order_seq_cst); }
++
++  // Enters the slot: the object, held until the Use ends, or an empty Use.
++  Use Enter() {
++    users_.fetch_add(1, std::memory_order_seq_cst);
++    T* object = object_.load(std::memory_order_seq_cst);
++    if (!object) {
++      users_.fetch_sub(1, std::memory_order_seq_cst);
++      return Use(nullptr, nullptr);
++    }
++    return Use(this, object);
++  }
++
++  // Takes the object away: no Enter after this gets it. Then waits for the threads already inside,
++  // calling `pause()` between looks, at most `max_pauses` times. Returns the object (null if the
++  // slot was already empty); *drained says whether every thread left, so the object may be
++  // destroyed. When it is false, the caller must leave the object alive.
++  template <class Pause>
++  T* Take(uint32_t max_pauses, Pause&& pause, bool* drained) {
++    T* object = object_.exchange(nullptr, std::memory_order_seq_cst);
++    bool empty = users_.load(std::memory_order_seq_cst) == 0;
++    for (uint32_t i = 0; !empty && i < max_pauses; ++i) {
++      pause();
++      empty = users_.load(std::memory_order_seq_cst) == 0;
++    }
++    if (drained) *drained = empty;
++    return object;
++  }
++
++  T* Peek() const { return object_.load(std::memory_order_acquire); }
++  uint32_t users() const { return users_.load(std::memory_order_acquire); }
++
++ private:
++  std::atomic<T*> object_{nullptr};
++  std::atomic<uint32_t> users_{0};
++};
++
++}  // namespace xbox360ps5::log_slot
