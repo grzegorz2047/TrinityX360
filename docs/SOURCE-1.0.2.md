@@ -496,6 +496,7 @@ also listed here.
 | 309 (`309-resting-arm`) | issue #95: in Dragon Ball Z's menus an arm resting by the body no longer counts as a reach down, so the selection no longer moves by itself while the other hand is held out; a hand taken down and forward or out to the side still moves it down. `elbow-gate.txt` in the data folder: `old` brings back the 1.0.10 line's behaviour for both 306c and 309, `old-rule` only 306c's, `old-arm` only 309's (for comparison). |
 | 307 (`307-pose-model-close`) | issue #114: the phone camera page keeps only the pose model it uses; changing the quality closes the old one first. Phones (Safari) no longer reload the page after a few quality changes. |
 | 308 (`308-phone-tilt`) | issue #114: "Phone tilt correction" on the phone camera page, off by default: with a phone on the floor or tilted up or down, the phone's motion sensor straightens the body the console gets (taken at calibration and at each re-centre), so it no longer leans or rises as the player steps closer. |
+| 310 (`310-lan-moved-ports`) | issue #127 (upstream BrinooTk/PS5X360#145): System Link between two PS5s on the same local network translates privileged UDP ports that the PS5 moved by +10000 (such as 1000 -> 11000) on local send and receive, while probing both ports until a peer replies so mixed LAN play with a PC or real Xbox 360 stays working. | host-checked (`tools/check-lan-port-map.cpp`) |
 
 ## Comparison with the official executable
 

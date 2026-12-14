@@ -335,6 +335,7 @@ checks=(
   check-arm-guard.cpp              # fix 305
   check-elbow-gate.cpp             # fix 306
   check-resting-arm.cpp            # fix 309
+  check-lan-port-map.cpp           # fix 310
 )
 declare -A arguments=(
   [check-english-fallback.cpp]="$repo/tools/source-1.0.2/english/lang"
@@ -655,6 +656,7 @@ declare -A fix_of=(
   [check-arm-guard.cpp]=305
   [check-elbow-gate.cpp]="303 305 306"
   [check-resting-arm.cpp]="306c 309"
+  [check-lan-port-map.cpp]=310
 )
 # Include roots a check needs beyond the common ones (paths from the tree's root), one per
 # line in build/fix-checks/<check>.includes for compile-one.sh.

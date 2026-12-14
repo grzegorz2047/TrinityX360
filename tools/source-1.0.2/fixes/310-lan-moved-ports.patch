@@ -1,0 +1,502 @@
+diff --git a/include/xbox360ps5/lan_port_map.hpp b/include/xbox360ps5/lan_port_map.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/xbox360ps5/lan_port_map.hpp
+@@ -0,0 +1,277 @@
++// SPDX-License-Identifier: MIT
++// Fix 310 (tools/source-1.0.2/fixes/310-lan-moved-ports.patch):
++// System Link over a local network when the PS5 moved a privileged UDP port (< 1024).
++//
++// Background (issue #127; upstream BrinooTk/PS5X360#145 by kaden762):
++// The PS5 refuses binds on ports below 1024 (errno 13 / EACCES), so XSocket::Bind moves a title's
++// port by +10000 (e.g. 1000 -> 11000) and calls RecordMovedBindPort. For internet peers, UPnP maps
++// external 1000 -> internal 11000 on the router. On a local network (System Link), traffic goes
++// directly between hosts with no router in between: a second PS5 running the same title also moved
++// 1000 -> 11000, while the title still sends UDP/VDP packets to port 1000, where nothing listens
++// on the other PS5. Sessions discovered on an unmoved port (e.g. 3074) therefore fail to join.
++//
++// Mixed-LAN safety:
++// A local peer may be another PS5 (listening on 11000) or a PC Xenia / real Xbox 360 (listening on
++// 1000 natively). Unconditionally rewriting 1000 -> 11000 would break PS5 -> PC/Xbox 360 System
++// Link. Therefore:
++//   - Only deterministic +10000 port moves (guest_port != 0 && guest_port <= 55535 &&
++//     host_port == guest_port + 10000) enter this map; an ephemeral port-0 fallback never enters
++//     or overwrites it.
++//   - Addresses outside the local network (not RFC1918, link-local, loopback or 255.255.255.255)
++//     are never touched.
++//   - Per (local peer IP, guest_port), OnRecv records whether the peer actually sent from the moved
++//     port (kMoved -> send only to 11000) or the native port (kNative -> send only to 1000). While
++//     a peer is still unknown (or for 255.255.255.255 broadcast), PlanSend targets moved_port first
++//     and guest_port second so either peer kind receives one copy and locks in its kind on reply.
++//   - On receive from a local peer on a moved host port (11000), the source port is shown to the
++//     title as guest_port (1000) so the title's replies keep targeting guest_port.
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <mutex>
++
++namespace xbox360ps5::lan_port_map {
++
++constexpr uint16_t kMoveOffset = 10000;
++
++inline bool IsLoopback(uint32_t ip_host) { return (ip_host >> 24) == 127u; }
++
++inline bool IsBroadcast(uint32_t ip_host) { return ip_host == 0xFFFFFFFFu; }
++
++inline bool IsLocalNetwork(uint32_t ip_host) {
++  return (ip_host >> 24) == 10u ||       // 10.0.0.0/8 (RFC1918)
++         (ip_host >> 20) == 0xAC1u ||    // 172.16.0.0/12 (RFC1918)
++         (ip_host >> 16) == 0xC0A8u ||   // 192.168.0.0/16 (RFC1918)
++         (ip_host >> 16) == 0xA9FEu ||   // 169.254.0.0/16 (link-local)
++         IsLoopback(ip_host) ||          // 127.0.0.0/8 (loopback)
++         IsBroadcast(ip_host);           // 255.255.255.255 (limited broadcast)
++}
++
++inline bool IsDeterministicMove(uint16_t guest_port, uint16_t host_port) {
++  return guest_port != 0 && guest_port <= 55535 &&
++         host_port == static_cast<uint16_t>(guest_port + kMoveOffset);
++}
++
++inline void FormatIpv4(uint32_t ip_host, char out[16]) {
++  std::snprintf(out, 16, "%u.%u.%u.%u", (ip_host >> 24) & 0xFFu, (ip_host >> 16) & 0xFFu,
++                (ip_host >> 8) & 0xFFu, ip_host & 0xFFu);
++}
++
++enum class PeerKind : uint8_t {
++  kUnknown = 0,
++  kMoved = 1,
++  kNative = 2,
++};
++
++struct SendPlan {
++  uint16_t primary_port = 0;    // port to send to first (host byte order)
++  uint16_t secondary_port = 0;  // optional probe/broadcast second port (0 = single send)
++  bool translated = false;      // true if primary_port != requested port
++  bool log_first = false;       // true once per new local peer/port (up to kMaxSendLogs)
++};
++
++struct RecvResult {
++  uint16_t guest_port = 0;              // source port to show the title (host byte order)
++  bool translated = false;              // true if rewritten from moved host port to guest port
++  PeerKind learned = PeerKind::kUnknown;  // non-kUnknown when peer kind was newly learned/changed
++};
++
++class Map {
++ public:
++  static constexpr size_t kMaxPorts = 16;
++  static constexpr size_t kMaxPeers = 64;
++  static constexpr size_t kMaxSendLogs = 8;
++
++  Map() = default;
++  Map(const Map&) = delete;
++  Map& operator=(const Map&) = delete;
++
++  // Records a deterministic +10000 port move (e.g. 1000 -> 11000).
++  // Returns true if newly recorded; false if rejected, already present, or full.
++  bool RecordMovedPort(uint16_t guest_port, uint16_t host_port) {
++    if (!IsDeterministicMove(guest_port, host_port)) {
++      return false;
++    }
++    std::lock_guard lock(mutex_);
++    for (size_t i = 0; i < port_count_; ++i) {
++      if (ports_[i].guest == guest_port) {
++        return false;
++      }
++    }
++    if (port_count_ >= kMaxPorts) {
++      return false;
++    }
++    ports_[port_count_++] = PortEntry{guest_port, host_port};
++    has_ports_.store(true, std::memory_order_release);
++    return true;
++  }
++
++  uint16_t MovedHostPort(uint16_t guest_port) const {
++    if (!has_ports_.load(std::memory_order_acquire)) {
++      return 0;
++    }
++    std::lock_guard lock(mutex_);
++    return FindHostLocked(guest_port);
++  }
++
++  uint16_t MovedGuestPort(uint16_t host_port) const {
++    if (!has_ports_.load(std::memory_order_acquire)) {
++      return 0;
++    }
++    std::lock_guard lock(mutex_);
++    return FindGuestLocked(host_port);
++  }
++
++  PeerKind KnownPeer(uint32_t peer_ip_host, uint16_t guest_port) const {
++    if (!has_ports_.load(std::memory_order_acquire)) {
++      return PeerKind::kUnknown;
++    }
++    std::lock_guard lock(mutex_);
++    for (size_t i = 0; i < peer_count_; ++i) {
++      if (peers_[i].ip == peer_ip_host && peers_[i].guest_port == guest_port) {
++        return peers_[i].kind;
++      }
++    }
++    return PeerKind::kUnknown;
++  }
++
++  SendPlan PlanSend(uint32_t peer_ip_host, uint16_t dst_port_host) {
++    if (!has_ports_.load(std::memory_order_acquire) || !IsLocalNetwork(peer_ip_host)) {
++      return SendPlan{dst_port_host, 0, false, false};
++    }
++    std::lock_guard lock(mutex_);
++    const uint16_t moved = FindHostLocked(dst_port_host);
++    if (!moved) {
++      return SendPlan{dst_port_host, 0, false, false};
++    }
++    if (IsLoopback(peer_ip_host)) {
++      return SendPlan{moved, 0, true, TakeSendLogLocked(peer_ip_host, dst_port_host)};
++    }
++    if (IsBroadcast(peer_ip_host)) {
++      return SendPlan{moved, dst_port_host, true, TakeSendLogLocked(peer_ip_host, dst_port_host)};
++    }
++    for (size_t i = 0; i < peer_count_; ++i) {
++      if (peers_[i].ip == peer_ip_host && peers_[i].guest_port == dst_port_host) {
++        peers_[i].tick = ++tick_;
++        if (peers_[i].kind == PeerKind::kMoved) {
++          return SendPlan{moved, 0, true, false};
++        }
++        return SendPlan{dst_port_host, 0, false, false};
++      }
++    }
++    return SendPlan{moved, dst_port_host, true, TakeSendLogLocked(peer_ip_host, dst_port_host)};
++  }
++
++  RecvResult OnRecv(uint32_t peer_ip_host, uint16_t src_port_host) {
++    if (!has_ports_.load(std::memory_order_acquire) || !IsLocalNetwork(peer_ip_host) ||
++        IsBroadcast(peer_ip_host)) {
++      return RecvResult{src_port_host, false, PeerKind::kUnknown};
++    }
++    std::lock_guard lock(mutex_);
++    if (const uint16_t guest = FindGuestLocked(src_port_host); guest != 0) {
++      const bool changed = SetPeerLocked(peer_ip_host, guest, PeerKind::kMoved);
++      return RecvResult{guest, true, changed ? PeerKind::kMoved : PeerKind::kUnknown};
++    }
++    if (FindHostLocked(src_port_host) != 0) {
++      const bool changed = SetPeerLocked(peer_ip_host, src_port_host, PeerKind::kNative);
++      return RecvResult{src_port_host, false, changed ? PeerKind::kNative : PeerKind::kUnknown};
++    }
++    return RecvResult{src_port_host, false, PeerKind::kUnknown};
++  }
++
++  void Reset() {
++    std::lock_guard lock(mutex_);
++    port_count_ = 0;
++    peer_count_ = 0;
++    send_log_count_ = 0;
++    tick_ = 0;
++    has_ports_.store(false, std::memory_order_release);
++  }
++
++ private:
++  struct PortEntry {
++    uint16_t guest = 0;
++    uint16_t host = 0;
++  };
++  struct PeerEntry {
++    uint32_t ip = 0;
++    uint16_t guest_port = 0;
++    PeerKind kind = PeerKind::kUnknown;
++    uint64_t tick = 0;
++  };
++  struct LogKey {
++    uint32_t ip = 0;
++    uint16_t guest_port = 0;
++  };
++
++  uint16_t FindHostLocked(uint16_t guest_port) const {
++    for (size_t i = 0; i < port_count_; ++i) {
++      if (ports_[i].guest == guest_port) {
++        return ports_[i].host;
++      }
++    }
++    return 0;
++  }
++
++  uint16_t FindGuestLocked(uint16_t host_port) const {
++    for (size_t i = 0; i < port_count_; ++i) {
++      if (ports_[i].host == host_port) {
++        return ports_[i].guest;
++      }
++    }
++    return 0;
++  }
++
++  bool SetPeerLocked(uint32_t ip, uint16_t guest_port, PeerKind kind) {
++    const uint64_t now = ++tick_;
++    size_t oldest = 0;
++    for (size_t i = 0; i < peer_count_; ++i) {
++      if (peers_[i].ip == ip && peers_[i].guest_port == guest_port) {
++        const bool changed = peers_[i].kind != kind;
++        peers_[i].kind = kind;
++        peers_[i].tick = now;
++        return changed;
++      }
++      if (peers_[i].tick < peers_[oldest].tick) {
++        oldest = i;
++      }
++    }
++    const size_t slot = peer_count_ < kMaxPeers ? peer_count_++ : oldest;
++    peers_[slot] = PeerEntry{ip, guest_port, kind, now};
++    return true;
++  }
++
++  bool TakeSendLogLocked(uint32_t ip, uint16_t guest_port) {
++    for (size_t i = 0; i < send_log_count_; ++i) {
++      if (send_logs_[i].ip == ip && send_logs_[i].guest_port == guest_port) {
++        return false;
++      }
++    }
++    if (send_log_count_ >= kMaxSendLogs) {
++      return false;
++    }
++    send_logs_[send_log_count_++] = LogKey{ip, guest_port};
++    return true;
++  }
++
++  mutable std::mutex mutex_;
++  std::atomic<bool> has_ports_{false};
++  std::array<PortEntry, kMaxPorts> ports_{};
++  size_t port_count_ = 0;
++  std::array<PeerEntry, kMaxPeers> peers_{};
++  size_t peer_count_ = 0;
++  std::array<LogKey, kMaxSendLogs> send_logs_{};
++  size_t send_log_count_ = 0;
++  uint64_t tick_ = 0;
++};
++
++inline Map& Global() {
++  static Map map;
++  return map;
++}
++
++}  // namespace xbox360ps5::lan_port_map
+diff --git a/.deps/xenia-canary/src/xenia/kernel/xsocket.cc b/.deps/xenia-canary/src/xenia/kernel/xsocket.cc
+--- a/.deps/xenia-canary/src/xenia/kernel/xsocket.cc
++++ b/.deps/xenia-canary/src/xenia/kernel/xsocket.cc
+@@ -18,6 +18,7 @@
+ #include "socket_errno.h"
+ 
+ #include "xenia/base/platform.h"
++#include "xbox360ps5/lan_port_map.hpp"  // fix 310: System Link LAN moved ports (#127)
+ #include "xenia/kernel/kernel_state.h"
+ #include "xenia/kernel/util/socket_option_posix.h"
+ #include "xenia/kernel/xam/xam_module.h"
+@@ -104,6 +105,76 @@ static int NoWait(uint64_t handle) {
+   std::lock_guard lock(nonblocking_mutex);
+   return nonblocking_sockets.count(handle) ? MSG_DONTWAIT : 0;
+ }
++
++// Xbox360PS5 (fix 310, #127 / BrinooTk/PS5X360#145): System Link over a local
++// network when XSocket::Bind moved a privileged UDP port (< 1024) up by 10000
++// (e.g. 1000 -> 11000). Two PS5s on one LAN both move the same port with no
++// router in between; lan_port_map translates moved ports for local peers and
++// learns per peer whether it replies on the moved port (PS5) or native port
++// (PC Xenia / Xbox 360) by probing both until the first reply arrives.
++static xbox360ps5::lan_port_map::SendPlan PlanLanSend(
++    const sockaddr* addr, socklen_t addr_len, uint32_t type, uint32_t proto) {
++  if (!addr || addr_len < static_cast<socklen_t>(sizeof(sockaddr_in)) ||
++      type != XSocket::X_SOCK_DGRAM || proto == XSocket::X_IPPROTO_TCP) {
++    return {};
++  }
++  const auto* in = reinterpret_cast<const sockaddr_in*>(addr);
++  if (in->sin_family != AF_INET) {
++    return {};
++  }
++  const uint32_t ip_host = ntohl(in->sin_addr.s_addr);
++  const uint16_t port_host = ntohs(in->sin_port);
++  const auto plan =
++      xbox360ps5::lan_port_map::Global().PlanSend(ip_host, port_host);
++  if (plan.log_first) {
++    char ip_str[16];
++    xbox360ps5::lan_port_map::FormatIpv4(ip_host, ip_str);
++    if (plan.secondary_port) {
++      XELOGW(
++          "XSocket (fix 310): local peer {}: moved port {} -> {} (also probing "
++          "{} until peer replies)",
++          ip_str, port_host, plan.primary_port, plan.secondary_port);
++    } else {
++      XELOGW("XSocket (fix 310): local peer {}: moved port {} -> {}", ip_str,
++             port_host, plan.primary_port);
++    }
++  }
++  return plan;
++}
++
++static void TranslateLanRecv(sockaddr* addr, socklen_t addr_len, uint32_t type,
++                             uint32_t proto) {
++  if (!addr || addr_len < static_cast<socklen_t>(sizeof(sockaddr_in)) ||
++      type != XSocket::X_SOCK_DGRAM || proto == XSocket::X_IPPROTO_TCP) {
++    return;
++  }
++  auto* in = reinterpret_cast<sockaddr_in*>(addr);
++  if (in->sin_family != AF_INET) {
++    return;
++  }
++  const uint32_t ip_host = ntohl(in->sin_addr.s_addr);
++  const uint16_t src_port = ntohs(in->sin_port);
++  const auto res =
++      xbox360ps5::lan_port_map::Global().OnRecv(ip_host, src_port);
++  if (res.translated) {
++    in->sin_port = htons(res.guest_port);
++  }
++  if (res.learned == xbox360ps5::lan_port_map::PeerKind::kMoved) {
++    char ip_str[16];
++    xbox360ps5::lan_port_map::FormatIpv4(ip_host, ip_str);
++    XELOGW(
++        "XSocket (fix 310): local peer {}: received on moved port {} -> shown "
++        "as {} (learned moved-port peer)",
++        ip_str, src_port, res.guest_port);
++  } else if (res.learned == xbox360ps5::lan_port_map::PeerKind::kNative) {
++    char ip_str[16];
++    xbox360ps5::lan_port_map::FormatIpv4(ip_host, ip_str);
++    XELOGW(
++        "XSocket (fix 310): local peer {}: received on native port {} (learned "
++        "native-port peer; keeping {})",
++        ip_str, src_port, res.guest_port);
++  }
++}
+ #else
+ static int NoWait(uint64_t) { return 0; }
+ #endif
+@@ -469,6 +540,11 @@ X_STATUS XSocket::Bind(const XSOCKADDR_IN* name, int name_len) {
+              refused, ntohl(got.sin_addr.s_addr), ntohs(got.sin_port));
+       // UPnP then opens the title's port on the router towards this one.
+       RecordMovedBindPort(port, ntohs(got.sin_port));
++      // Fix 310: local System Link peers have no router between them.
++      if (type_ == X_SOCK_DGRAM && proto_ != X_IPPROTO_TCP) {
++        xbox360ps5::lan_port_map::Global().RecordMovedPort(port,
++                                                           ntohs(got.sin_port));
++      }
+     } else {
+       XELOGE("XSocket::Bind: no endpoint accepted after the console refused port {} (last errno {})",
+              port, last);
+@@ -603,6 +679,15 @@ int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags,
+   int ret = recvfrom(native_handle_, reinterpret_cast<char*>(buf), buf_len,
+                      flags | NoWait(native_handle_), from ? &sa : nullptr,
+                      from_len);
++#if XE_PLATFORM_PS5
++  if (ret >= 0 && from && from_len &&
++      *from_len >= static_cast<socklen_t>(sizeof(sockaddr_in))) {
++    const int saved_errno = errno;
++    TranslateLanRecv(&sa, static_cast<socklen_t>(sizeof(sockaddr_in)),
++                     uint32_t(type_), uint32_t(proto_));
++    errno = saved_errno;
++  }
++#endif
+ 
+   // 555307EE expects port even with TCP, include IP anyway.
+   // Verified on console.
+@@ -764,14 +849,45 @@ int XSocket::PollWSASendTo(bool wait, WSASendToData send_async_data,
+ #else
+   msghdr message = {};
+ 
+-  message.msg_name = &saddr;
++  message.msg_name = saddr_ptr;
+   message.msg_namelen = saddr_len;
+ 
+   // Set scatter-gather buffers (Equivalent to WSABUF array)
+   message.msg_iov = const_cast<iovec*>(buffers.data());
+   message.msg_iovlen = buffers.size();
+ 
++#if XE_PLATFORM_PS5
++  const auto lan_plan =
++      PlanLanSend(saddr_ptr, static_cast<socklen_t>(saddr_len), uint32_t(type_),
++                  uint32_t(proto_));
++  if (lan_plan.translated) {
++    reinterpret_cast<sockaddr_in*>(&saddr)->sin_port =
++        htons(lan_plan.primary_port);
++  }
++#endif
++
+   ssize_t sent_bytes = sendmsg(native_handle_, &message, NoWait(native_handle_));
++#if XE_PLATFORM_PS5
++  if (lan_plan.secondary_port) {
++    const int first_errno = errno;
++    if (sent_bytes >= 0) {
++      reinterpret_cast<sockaddr_in*>(&saddr)->sin_port =
++          htons(lan_plan.secondary_port);
++      (void)sendmsg(native_handle_, &message, NoWait(native_handle_));
++      errno = first_errno;
++    } else if (first_errno != EWOULDBLOCK && first_errno != EAGAIN) {
++      reinterpret_cast<sockaddr_in*>(&saddr)->sin_port =
++          htons(lan_plan.secondary_port);
++      const ssize_t alt_bytes =
++          sendmsg(native_handle_, &message, NoWait(native_handle_));
++      if (alt_bytes >= 0) {
++        sent_bytes = alt_bytes;
++      } else {
++        errno = first_errno;
++      }
++    }
++  }
++#endif
+ 
+   if (sent_bytes >= 0) {
+     bytes_sent = sent_bytes;
+@@ -1063,6 +1179,15 @@ int XSocket::PollWSARecvFrom(bool wait, WSARecvFromData receive_async_data) {
+ 
+   ssize_t received_bytes =
+       recvmsg(native_handle_, &message, flags | NoWait(native_handle_));
++#if XE_PLATFORM_PS5
++  if (received_bytes >= 0 && message.msg_name &&
++      message.msg_namelen >= sizeof(sockaddr_in)) {
++    const int saved_errno = errno;
++    TranslateLanRecv(reinterpret_cast<sockaddr*>(message.msg_name),
++                     message.msg_namelen, uint32_t(type_), uint32_t(proto_));
++    errno = saved_errno;
++  }
++#endif
+ 
+   // Posix flags are not the same as Windows flags.
+   // flags = message.msg_flags;
+@@ -1518,8 +1643,40 @@ int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags,
+     addr_ptr = &addr;
+   }
+ 
++#if XE_PLATFORM_PS5
++  const auto lan_plan = PlanLanSend(
++      addr_ptr, to ? static_cast<socklen_t>(to_len) : 0, uint32_t(type_),
++      uint32_t(proto_));
++  if (lan_plan.translated) {
++    reinterpret_cast<sockaddr_in*>(&addr)->sin_port =
++        htons(lan_plan.primary_port);
++  }
++#endif
+   int ret = sendto(native_handle_, reinterpret_cast<char*>(buf), buf_len,
+                    flags | NoWait(native_handle_), addr_ptr, to ? to_len : 0);
++#if XE_PLATFORM_PS5
++  if (lan_plan.secondary_port) {
++    const int first_errno = errno;
++    if (ret >= 0) {
++      reinterpret_cast<sockaddr_in*>(&addr)->sin_port =
++          htons(lan_plan.secondary_port);
++      (void)sendto(native_handle_, reinterpret_cast<char*>(buf), buf_len,
++                   flags | NoWait(native_handle_), addr_ptr, to ? to_len : 0);
++      errno = first_errno;
++    } else if (first_errno != EWOULDBLOCK && first_errno != EAGAIN) {
++      reinterpret_cast<sockaddr_in*>(&addr)->sin_port =
++          htons(lan_plan.secondary_port);
++      const int alt_ret =
++          sendto(native_handle_, reinterpret_cast<char*>(buf), buf_len,
++                 flags | NoWait(native_handle_), addr_ptr, to ? to_len : 0);
++      if (alt_ret >= 0) {
++        ret = alt_ret;
++      } else {
++        errno = first_errno;
++      }
++    }
++  }
++#endif
+ 
+   // Implicit Bind
+   if (!bound_port_) {
