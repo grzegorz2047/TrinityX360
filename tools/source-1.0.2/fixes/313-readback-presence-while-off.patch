@@ -1,0 +1,72 @@
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/readback_slots.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/readback_slots.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/readback_slots.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/readback_slots.h
+@@ -138,6 +138,18 @@ inline float Presence(uint64_t previous_frame, uint64_t frame, float presence) {
+   return presence * std::pow(1.0f - kPresenceRate, float(frame - previous_frame)) + kPresenceRate;
+ }
+ inline bool SteadyPresence(float presence) { return presence >= kSteadyPresence; }
++// Fix 313: advances a key's use history for one resolve in `frame` and reports `Occasional`.
++#define XBOX360PS5_FIX313_PRESENCE_WHILE_OFF 1
++inline bool AdvanceUseHistory(uint64_t frame, uint64_t& last_used_frame,
++                              float& gap_average, uint32_t& streak,
++                              float& presence) {
++  const uint64_t previous_frame = last_used_frame;
++  last_used_frame = frame;
++  const bool occasional = Occasional(previous_frame, frame, gap_average);
++  streak = Streak(previous_frame, frame, streak);
++  presence = Presence(previous_frame, frame, presence);
++  return occasional;
++}
+ inline bool Overlaps(uint32_t a, uint32_t a_length, uint32_t b, uint32_t b_length) {
+   return a_length && b_length && a < b + b_length && b < a + a_length;
+ }
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.cc
+@@ -4185,6 +4185,9 @@ bool VulkanCommandProcessor::IssueCopy() {
+                 "back then)"
+               : "the option is off");
+     }
++    if (written_length) {  // fix 313: keep key and family presence warm while off
++      NoteDisabledResolvePresence(written_address, written_length);
++    }
+     return true;
+   }
+ 
+@@ -7100,6 +7103,24 @@ bool VulkanCommandProcessor::IssueCopy() {
+   return true;
+ }
+ 
++// Fix 313: updates key and end-address family presence when a resolve is skipped in off mode
++// so switching to fast readback live does not trigger a ~260-frame own-copy warmup stall.
++void VulkanCommandProcessor::NoteDisabledResolvePresence(
++    uint32_t written_address, uint32_t written_length) {
++  const uint64_t resolve_key =
++      MakeReadbackResolveKey(written_address, written_length);
++  ReadbackBuffer& rb = readback_buffers_[resolve_key];
++  readback_slots::AdvanceUseHistory(frame_current_, rb.last_used_frame,
++                                    rb.gap_average, rb.streak, rb.presence);
++  readback_batching::Family& family =
++      readback_families_[readback_batching::FamilyKey(written_address,
++                                                     written_length)];
++  const uint64_t family_previous_frame = family.last_used_frame;
++  family.last_used_frame = frame_current_;
++  family.presence = readback_slots::Presence(
++      family_previous_frame, frame_current_, family.presence);
++}
++
+ #if XE_PLATFORM_PS5
+ // Fix 142i: a CPU read of a copy still queued (read before the copy was put in memory).
+ // Counted once per read, and once per key it covers (a 16 KiB read can cover two 8 KiB keys).
+diff --git a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+--- a/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
++++ b/.deps/xenia-canary/src/xenia/gpu/vulkan/vulkan_command_processor.h
+@@ -555,6 +555,8 @@ class VulkanCommandProcessor final : public CommandProcessor {
+   // the GPU has made them (instead of a wait for the GPU at the resolve).
+   void Fix142iDeliver();
+   bool Fix142iEarlyRead(uint32_t read_address, uint32_t read_length);
++  // Xbox360PS5, fix 313: keep key/family presence updated while readback is off.
++  void NoteDisabledResolvePresence(uint32_t written_address, uint32_t written_length);
+ #if XE_PLATFORM_PS5
+   // Xbox360PS5, fix 157 (reader_wait.h): while a reading thread waits for a queued copy, the
+   // copies the GPU has made go to guest memory at each draw and each wait for the guest, and a
