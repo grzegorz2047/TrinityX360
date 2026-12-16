@@ -313,6 +313,7 @@ on:
       - 'tools/check-arm-guard.cpp'
       - 'tools/check-elbow-gate.cpp'
       - 'tools/check-resting-arm.cpp'
+      - 'tools/check-readback-presence-off.cpp'
       - 'tools/check-memexport-touch-probe.cpp'
       - 'tools/check-memexport-wait-touch.cpp'
       - 'tools/check-memexport-hazard-upload.cpp'

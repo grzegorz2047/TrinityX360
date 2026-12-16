@@ -496,6 +496,7 @@ also listed here.
 | 309 (`309-resting-arm`) | issue #95: in Dragon Ball Z's menus an arm resting by the body no longer counts as a reach down, so the selection no longer moves by itself while the other hand is held out; a hand taken down and forward or out to the side still moves it down. `elbow-gate.txt` in the data folder: `old` brings back the 1.0.10 line's behaviour for both 306c and 309, `old-rule` only 306c's, `old-arm` only 309's (for comparison). |
 | 307 (`307-pose-model-close`) | issue #114: the phone camera page keeps only the pose model it uses; changing the quality closes the old one first. Phones (Safari) no longer reload the page after a few quality changes. |
 | 308 (`308-phone-tilt`) | issue #114: "Phone tilt correction" on the phone camera page, off by default: with a phone on the floor or tilted up or down, the phone's motion sensor straightens the body the console gets (taken at calibration and at each re-centre), so it no longer leans or rises as the player steps closer. |
+| 313 (`313-readback-presence-while-off`) | issue #113: switching Resolve readback from `Off` to `Fast` while a game is already running no longer stalls for ~50 seconds on ~5 FPS warmup waits: key and family presence (`readback_buffers_`, `readback_families_`) now stay warm while `Off` without allocating readback buffers. | host-checked (`tools/check-readback-presence-off.cpp`) |
 
 ## Comparison with the official executable
 
