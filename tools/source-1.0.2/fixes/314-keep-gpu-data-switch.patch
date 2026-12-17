@@ -1,0 +1,248 @@
+diff --git a/.deps/xenia-canary/src/xenia/gpu/keep_gpu_data.h b/.deps/xenia-canary/src/xenia/gpu/keep_gpu_data.h
+new file mode 100644
+--- /dev/null
++++ b/.deps/xenia-canary/src/xenia/gpu/keep_gpu_data.h
+@@ -0,0 +1,102 @@
++// SPDX-License-Identifier: MIT
++// Xbox360PS5, fix 314: safe kept-unit sweep and data-folder switch (keep-gpu-data.txt)
++// for GPU-written 4 KiB units that share a 16 KiB PS5 host page with a CPU write.
++//
++// In issue #113 (Star Ocean: The Last Hope, 535107DD at 1x), dynamic vertex/index writes to
++// E8F2F000-E8F2FFFF (physical 08F30000) and E9662000-E966DAEF (physical 09662000) fault the
++// shared 16 KiB host pages 08F30000-08F33FFF and 09660000-09663FFF, invalidating the first 8 KiB
++// (64x32 top-left) of swap buffer 08F32000 and the last 8 KiB (64x16 bottom-right) of 092CA000.
++// SharedMemory already has kept_units/kept_sweep, disabled by default unless /app0/keep-gpu-data.on
++// exists. Fix 314 adds:
++//  (1) a data-folder switch keep-gpu-data.txt (on/off, default off) for safe A/B testing;
++//  (2) immediate sweep in RequestRange whenever the requested range overlaps [kept_min, kept_max],
++//      closing the < 4 ms stale-data window if the CPU wrote a kept unit while its page was open;
++//  (3) host-page deduplication in kept_sweep so sibling 4 KiB units trigger one mprotect pass.
++#ifndef XENIA_GPU_KEEP_GPU_DATA_H_
++#define XENIA_GPU_KEEP_GPU_DATA_H_
++
++#include <algorithm>
++#include <cctype>
++#include <cstdint>
++
++#define XBOX360PS5_FIX314_KEEP_GPU_DATA 1
++
++namespace xe {
++namespace gpu {
++namespace keep_gpu_data {
++
++enum class Switch { kDefault, kOff, kOn };
++
++// Parses keep-gpu-data.txt: whitespace-separated words, '#' line comments, case-insensitive,
++// last recognized word wins ('on'/'1' -> kOn, 'off'/'0' -> kOff).
++inline Switch ParseSwitch(const char* text) {
++  if (!text) return Switch::kDefault;
++  Switch result = Switch::kDefault;
++  const char* p = text;
++  while (*p) {
++    while (*p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
++    if (!*p) break;
++    if (*p == '#') {
++      while (*p && *p != '\n') ++p;
++      continue;
++    }
++    const char* start = p;
++    while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && *p != '#') ++p;
++    const size_t len = size_t(p - start);
++    char word[16] = {};
++    if (len < sizeof(word)) {
++      for (size_t i = 0; i < len; ++i) {
++        word[i] = char(std::tolower(static_cast<unsigned char>(start[i])));
++      }
++      if ((len == 2 && word[0] == 'o' && word[1] == 'n') ||
++          (len == 1 && word[0] == '1')) {
++        result = Switch::kOn;
++      } else if ((len == 3 && word[0] == 'o' && word[1] == 'f' && word[2] == 'f') ||
++                 (len == 1 && word[0] == '0')) {
++        result = Switch::kOff;
++      }
++    }
++  }
++  return result;
++}
++
++inline bool ResolveEnabled(uint32_t host_units, Switch data_switch, bool app_marker) {
++  if (host_units <= 1) return false;
++  if (data_switch == Switch::kOn) return true;
++  if (data_switch == Switch::kOff) return false;
++  return app_marker;
++}
++
++// Sweep kept units once interval_ns has elapsed OR immediately when RequestRange overlaps
++// [kept_min, kept_max] so a CPU write during the open-page window is never missed.
++inline bool ShouldSweepNow(uint64_t now_ns, uint64_t last_ns, uint64_t interval_ns,
++                           uint32_t req_first, uint32_t req_last,
++                           uint32_t kept_min, uint32_t kept_max) {
++  if (now_ns - last_ns >= interval_ns) return true;
++  return kept_min <= kept_max && req_first <= kept_max && req_last >= kept_min;
++}
++
++// Deduplicates 4 KiB unit indices by host page (e.g. 16 KiB -> 4 units per host page) in place.
++inline uint32_t DedupeHostPages(uint32_t* units, uint32_t count,
++                                uint32_t host_page_size, uint32_t unit_size) {
++  if (count <= 1 || !unit_size || host_page_size <= unit_size) return count;
++  const uint32_t host_units = host_page_size / unit_size;
++  if (host_units <= 1) return count;
++  std::sort(units, units + count);
++  uint32_t out = 0;
++  uint32_t last_host_page = UINT32_MAX;
++  for (uint32_t i = 0; i < count; ++i) {
++    const uint32_t hp = units[i] / host_units;
++    if (out == 0 || hp != last_host_page) {
++      units[out++] = units[i];
++      last_host_page = hp;
++    }
++  }
++  return out;
++}
++
++}  // namespace keep_gpu_data
++}  // namespace gpu
++}  // namespace xe
++
++#endif  // XENIA_GPU_KEEP_GPU_DATA_H_
+diff --git a/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc b/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc
+@@ -16,6 +16,8 @@
+ #include "xbox360ps5/frame_cost.hpp"  // fix 87: the parts of the ring
+ #include "xbox360ps5/memexport_loss.hpp"  // fix 48
+ #include "xbox360ps5/memexport_batch.hpp"  // fix 235
++#include "xbox360ps5/app_identity.hpp"  // fix 314: XBOX360PS5_DATA_ROOT
++#include "xenia/gpu/keep_gpu_data.h"  // fix 314: kept-unit sweep and switch
+ #endif
+ 
+ #include <cstdlib>
+@@ -70,26 +72,39 @@
+ KeptUnit kept_units[kMaxKeptUnits];
+ uint32_t kept_count = 0;
+ std::atomic<uint32_t> kept_pending{0};
++std::atomic<uint32_t> kept_min_unit{UINT32_MAX};  // fix 314
++std::atomic<uint32_t> kept_max_unit{0};  // fix 314
+ std::atomic<uint64_t> kept_last_sweep_ns{0};
+ bool keep_enabled = false;
+ uint64_t kept_total = 0, kept_changed = 0, kept_watched = 0, kept_refused = 0;
+ void (*kept_sweep)(SharedMemory& shared_memory) = nullptr;
+ 
+ uint64_t KeptNowNs() {
+   return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                       .count());
+ }
+ 
++void SyncKeptBounds() {  // fix 314
++  uint32_t lo = UINT32_MAX, hi = 0;
++  for (uint32_t i = 0; i < kept_count; ++i) {
++    if (kept_units[i].unit < lo) lo = kept_units[i].unit;
++    if (kept_units[i].unit > hi) hi = kept_units[i].unit;
++  }
++  kept_min_unit.store(lo, std::memory_order_relaxed);
++  kept_max_unit.store(hi, std::memory_order_relaxed);
++  kept_pending.store(kept_count, std::memory_order_relaxed);
++}
++
+ // Forgets the kept units in [first, last]: they were invalidated or made valid
+ // again with new data, and their old hash means nothing any more.
+ void ForgetKeptUnits(uint32_t first, uint32_t last) {
+   uint32_t n = 0;
+   for (uint32_t i = 0; i < kept_count; ++i) {
+     if (kept_units[i].unit < first || kept_units[i].unit > last) {
+       kept_units[n++] = kept_units[i];
+     }
+   }
+   kept_count = n;
+-  kept_pending.store(n, std::memory_order_relaxed);
++  SyncKeptBounds();
+ }
+@@ -185,16 +200,32 @@ bool SharedMemory::InitializeCommon() {
+     const uint32_t host_units =
+         uint32_t(xe::memory::page_size()) >> page_size_log2_;
+-    bool switched_off = true;
++    keep_gpu_data::Switch data_switch = keep_gpu_data::Switch::kDefault;
++    if (FILE* f = std::fopen(XBOX360PS5_DATA_ROOT "/keep-gpu-data.txt", "rb")) {
++      char buf[1024] = {};
++      const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
++      std::fclose(f);
++      buf[n] = '\0';
++      data_switch = keep_gpu_data::ParseSwitch(buf);
++    }
++    bool app_marker = false;
+     if (FILE* marker = std::fopen("/app0/keep-gpu-data.on", "rb")) {
+       std::fclose(marker);
+-      switched_off = false;
++      app_marker = true;
+     }
+-    keep_enabled = host_units > 1 && !switched_off;
++    keep_enabled =
++        keep_gpu_data::ResolveEnabled(host_units, data_switch, app_marker);
+     kept_count = 0;
+-    kept_pending.store(0, std::memory_order_relaxed);
++    SyncKeptBounds();
+     XELOGW(
+         "GPU memory: data drawn by the GPU is {} when the game writes next to "
+         "it ({} KiB protection pages, {} KiB units)",
+-        keep_enabled ? "kept" : (switched_off ? "not kept (switched off)"
+-                                              : "not kept (not needed)"),
++        keep_enabled
++            ? (data_switch == keep_gpu_data::Switch::kOn
++                   ? "kept (keep-gpu-data.txt, fix 314)"
++                   : "kept (/app0/keep-gpu-data.on)")
++            : (host_units <= 1
++                   ? "not kept (not needed)"
++                   : (data_switch == keep_gpu_data::Switch::kOff
++                          ? "not kept (keep-gpu-data.txt off, fix 314)"
++                          : "not kept (switched off)")),
+         xe::memory::page_size() >> 10, (1u << page_size_log2_) >> 10);
+@@ -225,7 +257,11 @@ bool SharedMemory::InitializeCommon() {
+       kept_count = 0;
+-      kept_pending.store(0, std::memory_order_relaxed);
++      SyncKeptBounds();
+       self.request_cache_.Invalidate();
+       // Unchanged: watched again, which protects the page once more.
++      // Fix 314: deduplicate by host page so sibling 4 KiB units trigger one mprotect pass.
++      watch_count = keep_gpu_data::DedupeHostPages(
++          watch, watch_count, uint32_t(xe::memory::page_size()),
++          uint32_t(unit_bytes));
+       for (uint32_t i = 0; i < watch_count; ++i) {
+         self.memory().EnablePhysicalMemoryAccessCallbacks(
+             watch[i] << log2, uint32_t(unit_bytes), true, false);
+@@ -615,6 +651,6 @@ void SharedMemory::ClearCache() {
+     // Every unit becomes invalid below; nothing kept is left to check.
+     kept_count = 0;
+-    kept_pending.store(0, std::memory_order_relaxed);
++    SyncKeptBounds();
+   }
+ #endif
+   // Keeping GPU-written data, so "invalidated by GPU".
+@@ -1120,9 +1156,14 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length,
+   if (kept_pending.load(std::memory_order_relaxed)) {
+     const uint64_t now = KeptNowNs();
+     uint64_t last = kept_last_sweep_ns.load(std::memory_order_relaxed);
+-    if (now - last >= kKeptSweepIntervalNs &&
++    const uint32_t req_first = start >> page_size_log2_;
++    const uint32_t req_last = (start + length - 1) >> page_size_log2_;
++    if (keep_gpu_data::ShouldSweepNow(
++            now, last, kKeptSweepIntervalNs, req_first, req_last,
++            kept_min_unit.load(std::memory_order_relaxed),
++            kept_max_unit.load(std::memory_order_relaxed)) &&
+         kept_last_sweep_ns.compare_exchange_strong(last, now,
+                                                    std::memory_order_relaxed)) {
+       kept_sweep(*this);
+     }
+   }
+@@ -1615,4 +1656,4 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
+           ++kept_count;
+-          kept_pending.store(kept_count, std::memory_order_relaxed);
++          SyncKeptBounds();
+         }
+         ++kept_total;
+@@ -1725,4 +1766,4 @@ std::pair<uint32_t, uint32_t> SharedMemory::MemoryInvalidationCallback(
+     kept_count = n;
+-    kept_pending.store(n, std::memory_order_relaxed);
++    SyncKeptBounds();
+   }
+ #else
