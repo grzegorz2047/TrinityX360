@@ -497,6 +497,7 @@ also listed here.
 | 307 (`307-pose-model-close`) | issue #114: the phone camera page keeps only the pose model it uses; changing the quality closes the old one first. Phones (Safari) no longer reload the page after a few quality changes. |
 | 308 (`308-phone-tilt`) | issue #114: "Phone tilt correction" on the phone camera page, off by default: with a phone on the floor or tilted up or down, the phone's motion sensor straightens the body the console gets (taken at calibration and at each re-centre), so it no longer leans or rises as the player steps closer. |
 | 313 (`313-readback-presence-while-off`) | issue #113: switching Resolve readback from `Off` to `Fast` while a game is already running no longer stalls for ~50 seconds on ~5 FPS warmup waits: key and family presence (`readback_buffers_`, `readback_families_`) now stay warm while `Off` without allocating readback buffers. | host-checked (`tools/check-readback-presence-off.cpp`) |
+| 314 (`314-keep-gpu-data-switch`) | issue #113: safe A/B switch (`keep-gpu-data.txt` in the data folder, off by default) for keeping GPU-written 4 KiB units valid across neighboring 16 KiB host-page writes, with immediate overlap sweep in `RequestRange` and host-page deduplication in `kept_sweep`. | host-checked (`tools/check-keep-gpu-data.cpp`) |
 
 ## Comparison with the official executable
 
