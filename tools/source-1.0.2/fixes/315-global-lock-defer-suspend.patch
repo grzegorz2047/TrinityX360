@@ -1,0 +1,193 @@
+diff --git a/.deps/xenia-canary/src/xenia/base/global_lock_defer.h b/.deps/xenia-canary/src/xenia/base/global_lock_defer.h
+new file mode 100644
+--- /dev/null
++++ b/.deps/xenia-canary/src/xenia/base/global_lock_defer.h
+@@ -0,0 +1,69 @@
++// SPDX-License-Identifier: MIT
++// Xbox360PS5, fix 315: zero-syscall suspension deferral for xe_global_mutex
++// (global_critical_region_).
++//
++// In issue #113 (Star Ocean: The Last Hope, session 20261218-034540-UTC), the main guest thread
++// called NtSuspendThread on a freshly started guest thread (F8000038) while that thread held
++// xe_global_mutex: the POSIX kThreadSuspend signal froze the holder inside WaitSuspended(),
++// deadlocking every other thread (including ReportStall's ObjectTable::GetObjectsByType).
++//
++// Unlike SuspensionDeferral (fix 45, which calls pthread_sigmask per lock), xe_global_mutex is
++// acquired 20k-100k+ times per second, so deferral uses an async-signal-safe per-PosixThread
++// counter + deferred flag with std::atomic_signal_fence(seq_cst): zero syscalls in the common
++// path, and WaitSuspended() runs immediately after the outermost unlock if a suspend signal
++// arrived while the lock was held.
++#ifndef XENIA_BASE_GLOBAL_LOCK_DEFER_H_
++#define XENIA_BASE_GLOBAL_LOCK_DEFER_H_
++
++#include <atomic>
++#include <cstdint>
++
++#define XBOX360PS5_FIX315_GLOBAL_LOCK_DEFER 1
++
++namespace xe {
++namespace threading {
++namespace global_lock_defer {
++
++struct State {
++  uint32_t depth = 0;
++  bool deferred = false;
++};
++
++// Called before acquiring xe_global_mutex.
++inline void Enter(State& state) {
++  ++state.depth;
++  std::atomic_signal_fence(std::memory_order_seq_cst);
++}
++
++// Called from the kThreadSuspend signal handler on the target thread.
++// Returns true if suspension must be deferred until the outermost unlock.
++inline bool OnSuspendSignal(State& state) {
++  std::atomic_signal_fence(std::memory_order_seq_cst);
++  if (state.depth > 0) {
++    state.deferred = true;
++    return true;
++  }
++  return false;
++}
++
++// Called right after releasing xe_global_mutex (or after a failed try_lock).
++// Returns true if the outermost lock just ended and a suspend signal was deferred.
++inline bool Leave(State& state) {
++  std::atomic_signal_fence(std::memory_order_seq_cst);
++  if (state.depth == 0) {
++    return false;
++  }
++  --state.depth;
++  std::atomic_signal_fence(std::memory_order_seq_cst);
++  if (state.depth == 0 && state.deferred) {
++    state.deferred = false;
++    return true;
++  }
++  return false;
++}
++
++}  // namespace global_lock_defer
++}  // namespace threading
++}  // namespace xe
++
++#endif  // XENIA_BASE_GLOBAL_LOCK_DEFER_H_
+diff --git a/.deps/xenia-canary/src/xenia/base/threading.h b/.deps/xenia-canary/src/xenia/base/threading.h
+--- a/.deps/xenia-canary/src/xenia/base/threading.h
++++ b/.deps/xenia-canary/src/xenia/base/threading.h
+@@ -475,6 +475,12 @@
+  private:
+   [[maybe_unused]] bool was_deferred_ = false;
+ };
++
++#if !XE_PLATFORM_WIN32
++// Xbox360PS5 (fix 315): zero-syscall suspension deferral for xe_global_mutex.
++void EnterGlobalLockDefer();
++void LeaveGlobalLockDefer();
++#endif
+ 
+ // Models a Win32-like thread object.
+ // https://msdn.microsoft.com/en-us/library/windows/desktop/ms682453(v=vs.85).aspx
+diff --git a/.deps/xenia-canary/src/xenia/base/threading_posix.cc b/.deps/xenia-canary/src/xenia/base/threading_posix.cc
+--- a/.deps/xenia-canary/src/xenia/base/threading_posix.cc
++++ b/.deps/xenia-canary/src/xenia/base/threading_posix.cc
+@@ -11,4 +11,5 @@
+ #include "xenia/base/assert.h"
+ #include "xenia/base/chrono_steady_cast.h"
++#include "xenia/base/global_lock_defer.h"  // fix 315
+ #include "xenia/base/platform.h"
+ #include "xenia/base/threading_timer_queue.h"
+@@ -1523,10 +1524,25 @@ class PosixThread : public Thread {
+   void ExitWithCleanup(int exit_code, std::function<void()> cleanup) {
+     handle_.Terminate(exit_code, std::move(cleanup));
+   }
+ 
+   void WaitSuspended() { handle_.WaitSuspended(); }
++  global_lock_defer::State global_lock_defer_;  // fix 315
+ };
+ 
+ thread_local PosixThread* current_thread_ = nullptr;
++
++// Xbox360PS5 (fix 315): zero-syscall suspension deferral for xe_global_mutex.
++void EnterGlobalLockDefer() {
++  if (current_thread_) {
++    global_lock_defer::Enter(current_thread_->global_lock_defer_);
++  }
++}
++
++void LeaveGlobalLockDefer() {
++  if (current_thread_ &&
++      global_lock_defer::Leave(current_thread_->global_lock_defer_)) {
++    current_thread_->WaitSuspended();
++  }
++}
+ 
+ #if XE_PLATFORM_PS5
+@@ -1681,9 +1697,13 @@ static void signal_handler(int signal, siginfo_t* info, void* context) {
+     case SignalType::kThreadSuspend: {
+       if (!current_thread_) {
+         // current_thread_ is NULL - this can happen if the signal arrives
+         // before the thread has initialized or after it has exited
+         return;
+       }
++      if (global_lock_defer::OnSuspendSignal(
++              current_thread_->global_lock_defer_)) {  // fix 315
++        return;
++      }
+       current_thread_->WaitSuspended();
+     } break;
+     case SignalType::kThreadUserCallback: {
+diff --git a/.deps/xenia-canary/src/xenia/base/mutex.cc b/.deps/xenia-canary/src/xenia/base/mutex.cc
+--- a/.deps/xenia-canary/src/xenia/base/mutex.cc
++++ b/.deps/xenia-canary/src/xenia/base/mutex.cc
+@@ -258,5 +258,6 @@
+ #include <sched.h>
+ #include <time.h>
+ #include "xbox360ps5/global_lock_spin.hpp"  // fix 55: the GPU thread spins for the lock
++#include "xenia/base/threading.h"  // fix 315: defer suspension while holding global lock
+ namespace xe {
+ std::atomic<bool> ps5_spin_mutexes{false};
+@@ -295,4 +296,5 @@
+ void xe_global_mutex::lock() {
++  xe::threading::EnterGlobalLockDefer();  // fix 315
+   if (!ps5_spin_mutexes.load(std::memory_order_relaxed)) {
+     // Fix 55: the GPU command thread tries on its own core for ~37 us before it sleeps; every
+     // other thread locks as before.
+@@ -327,23 +329,29 @@
+ void xe_global_mutex::unlock() {
+   // Fix 128: still held; the outermost release ends the timed hold.
+   xbox360ps5::global_lock_holds::Releasing(holds_, __rdtsc());
+   if (!ps5_spin_mutexes.load(std::memory_order_relaxed)) {
+     blocking_.unlock();
++    xe::threading::LeaveGlobalLockDefer();  // fix 315
+     return;
+   }
+   if (--recursion_count_ == 0) {
+     owner_.store(0, std::memory_order_relaxed);
+     state_.store(0, std::memory_order_release);
+   }
++  xe::threading::LeaveGlobalLockDefer();  // fix 315
+ }
+ 
+ bool xe_global_mutex::try_lock() {
++  xe::threading::EnterGlobalLockDefer();  // fix 315
+   // Fix 128: a hold won here is timed as one from lock().
+   const uintptr_t caller =
+       reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+   if (!ps5_spin_mutexes.load(std::memory_order_relaxed)) {
+-    if (!blocking_.try_lock()) return false;
++    if (!blocking_.try_lock()) {
++      xe::threading::LeaveGlobalLockDefer();  // fix 315
++      return false;
++    }
+     xbox360ps5::global_lock_holds::Acquired(holds_, ps5_thread_id(), caller,
+                                             __rdtsc());
+     return true;
+   }
+@@ -363,5 +371,6 @@ bool xe_global_mutex::try_lock() {
+     xbox360ps5::global_lock_holds::Acquired(holds_, self, caller, __rdtsc());
+     return true;
+   }
++  xe::threading::LeaveGlobalLockDefer();  // fix 315
+   return false;
+ }
