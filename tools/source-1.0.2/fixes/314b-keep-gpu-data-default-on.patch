@@ -1,0 +1,41 @@
+diff --git a/.deps/xenia-canary/src/xenia/gpu/keep_gpu_data.h b/.deps/xenia-canary/src/xenia/gpu/keep_gpu_data.h
+--- a/.deps/xenia-canary/src/xenia/gpu/keep_gpu_data.h
++++ b/.deps/xenia-canary/src/xenia/gpu/keep_gpu_data.h
+@@ -20,6 +20,7 @@
+ #include <cstdint>
+ 
+ #define XBOX360PS5_FIX314_KEEP_GPU_DATA 1
++#define XBOX360PS5_FIX314B_KEEP_GPU_DATA_DEFAULT_ON 1
+ 
+ namespace xe {
+ namespace gpu {
+@@ -61,11 +62,15 @@ inline Switch ParseSwitch(const char* text) {
+   return result;
+ }
+ 
++// Fix 314b (issue #113): enabled by default on 16 KiB hosts (PS5) after A/B
++// confirmation on Star Ocean: The Last Hope (535107DD); keep-gpu-data.txt
++// with 'off'/'0' still disables it for diagnostics.
+ inline bool ResolveEnabled(uint32_t host_units, Switch data_switch, bool app_marker) {
+   if (host_units <= 1) return false;
+   if (data_switch == Switch::kOn) return true;
+   if (data_switch == Switch::kOff) return false;
+-  return app_marker;
++  (void)app_marker;
++  return true;
+ }
+ 
+ // Sweep kept units once interval_ns has elapsed OR immediately when RequestRange overlaps
+diff --git a/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc b/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc
+--- a/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc
++++ b/.deps/xenia-canary/src/xenia/gpu/shared_memory.cc
+@@ -218,7 +218,8 @@ bool SharedMemory::InitializeCommon() {
+         keep_enabled
+             ? (data_switch == keep_gpu_data::Switch::kOn
+                    ? "kept (keep-gpu-data.txt, fix 314)"
+-                   : "kept (/app0/keep-gpu-data.on)")
++                   : (app_marker ? "kept (/app0/keep-gpu-data.on)"
++                                 : "kept (default, fix 314b)"))
+             : (host_units <= 1
+                    ? "not kept (not needed)"
+                    : (data_switch == keep_gpu_data::Switch::kOff
