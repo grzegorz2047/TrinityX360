@@ -100,6 +100,16 @@ void CheckParseAndResolve() {
 
   Expect(!kgd::ResolveEnabled(1, kgd::Switch::kOn, true),
          "host_units <= 1 always disabled");
+#if defined(XBOX360PS5_FIX314B_KEEP_GPU_DATA_DEFAULT_ON)
+  Expect(kgd::ResolveEnabled(4, kgd::Switch::kDefault, false),
+         "fix 314b: default ON on 16 KiB host without app marker");
+  Expect(kgd::ResolveEnabled(4, kgd::Switch::kDefault, true),
+         "fix 314b: default ON on 16 KiB host with app marker");
+  Expect(kgd::ResolveEnabled(4, kgd::Switch::kOn, false),
+         "keep-gpu-data.txt on enables on 16 KiB host");
+  Expect(!kgd::ResolveEnabled(4, kgd::Switch::kOff, true),
+         "keep-gpu-data.txt off disables even with default-on and app marker");
+#else
   Expect(!kgd::ResolveEnabled(4, kgd::Switch::kDefault, false),
          "default off without app marker");
   Expect(kgd::ResolveEnabled(4, kgd::Switch::kDefault, true),
@@ -108,6 +118,7 @@ void CheckParseAndResolve() {
          "keep-gpu-data.txt on enables on 16 KiB host");
   Expect(!kgd::ResolveEnabled(4, kgd::Switch::kOff, true),
          "keep-gpu-data.txt off overrides /app0/keep-gpu-data.on");
+#endif
 }
 
 void CheckSweepAndDedupe() {
@@ -161,6 +172,10 @@ void CheckTree() {
          "RequestRange uses ShouldSweepNow");
   Expect(Has(sm, "void SyncKeptBounds()"),
          "SyncKeptBounds keeps min/max bounds and pending count in sync");
+#if defined(XBOX360PS5_FIX314B_KEEP_GPU_DATA_DEFAULT_ON)
+  Expect(Has(sm, "kept (default, fix 314b)"),
+         "shared_memory.cc logs default-on status (fix 314b)");
+#endif
 }
 
 }  // namespace
