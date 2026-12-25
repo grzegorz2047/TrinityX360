@@ -32,11 +32,49 @@ recipe_pin() {
 }
 recipe_pin tools/build-radv.sh mesa_revision "$mesa_revision"
 recipe_pin tools/setup-native-dependencies.sh sdk_revision "$sdk_revision"
+# The driver identifier in every saved shader cache (*.vk.bin). The recipe passes the Mesa commit
+# id, so a new id with the same compiler makes every player's games build all shaders again.
+# shader_id therefore stays as it is until shader_tree changes: the hash of the Mesa files that can
+# change compiled shaders (all but window system, docs and CI) and of the recipe's build options.
+# When it changes, set shader_id to the new Mesa commit id. Never go back to an id used before.
+shader_id=7b59ef27c1b09b9671bc4153c41940c3155c3af2
+shader_tree=f57743777674d67c625084a2e50ce08c380c2e60edafb4e7c56952ea89d7ae2c
+shader_tree_of() {
+  local options files
+  options=$(sed -n '/^options=(/,/)$/p' "$2")
+  [[ $options == *-Dvulkan-drivers=amd* && $options == *')' ]] || { echo "No build options in $2" >&2; return 1; }
+  files=$(git -C "$1" ls-tree -r --full-tree "$mesa_revision" |
+    grep -vE $'\t(src/vulkan/wsi|docs|licenses|\\.gitlab|\\.gitlab-ci|\\.github)/')
+  [[ $files == *$'\tsrc/amd/compiler/'* ]] || { echo 'No shader compiler in the Mesa tree' >&2; return 1; }
+  printf '%s\n%s\n' "$files" "$options" | sha256sum | cut -d' ' -f1
+}
+found_tree=$(shader_tree_of "$PS5_MESA_FORK" "$reference/tools/build-radv.sh")
+[[ $found_tree == "$shader_tree" ]] ||
+  { echo "Files that can change compiled shaders are different: shader_tree is now $found_tree. Set it, and shader_id to $mesa_revision" >&2; exit 1; }
 mkdir -p "$reference/.deps/work"
+real_meson=${MESON:-$(command -v meson || echo "$HOME/.local/bin/meson")}
+cat > "$reference/.deps/work/meson-shader-id" <<SHIM
+#!/usr/bin/env bash
+args=()
+for arg in "\$@"; do
+  [[ \$arg == -Dradv-build-id=* ]] && arg=-Dradv-build-id=$shader_id
+  args+=("\$arg")
+done
+exec "$real_meson" "\${args[@]}"
+SHIM
+chmod +x "$reference/.deps/work/meson-shader-id"
+export MESON="$reference/.deps/work/meson-shader-id"
+# The recipe keeps a finished build of the same Mesa commit; one with another identifier must go.
+native="$reference/.deps/native/radv-release"
+if [[ $(cat "$native/SHADER_ID" 2>/dev/null) != "$shader_id" ]]; then
+  rm -f "$native/PROVENANCE.txt" "$reference/.deps/work/radv-build-ps5-release/.radv-build-id"
+fi
 wrapper="$reference/.deps/work/ninja-limited"
 printf '#!/bin/sh\nexec ninja -j 4 "$@"\n' > "$wrapper"
 chmod +x "$wrapper"
 export NINJA="$wrapper" BUILD_JOBS=4
 bash "$reference/tools/setup-native-dependencies.sh"
 bash "$reference/tools/build-radv.sh" release
+printf '%s\n' "$shader_id" > "$native/SHADER_ID"
 cp "$reference/.deps/native/radv-release/PROVENANCE.txt" "$root/build/radv-provenance.txt"
+printf 'shader cache identifier: %s\n' "$shader_id" >> "$root/build/radv-provenance.txt"

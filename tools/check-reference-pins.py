@@ -20,7 +20,12 @@ fetches exactly what the recipe names and rewrites nothing. This checks:
   (CI has it);
 - the RADV cache key of build-source-1.0.2.yml changes with each of the three pins and with
   build-radv-platform.sh, and tools/repin-radv-recipe.sh (the rewrite the previous pin needed)
-  is gone and named nowhere.
+  is gone and named nowhere;
+- the driver identifier in the players' shader caches (`shader_id`, `shader_tree`): each is set
+  once, to the reviewed values below, and compared before the recipe runs. With bash and git, the
+  functions of build-radv-platform.sh run on a small Mesa repository: a window system, docs or CI
+  change keeps the hash; a compiler, NIR or build option change does not, and stops the build with
+  the values to set; the meson stand-in replaces only -Dradv-build-id.
 """
 import os
 import re
@@ -44,6 +49,11 @@ MESA = '7b59ef27c1b09b9671bc4153c41940c3155c3af2'
 MESA_TREE = '35f9144adb13cc7e06ef0eb60f50d69d03225e98'
 SDK = 'b83202be73e930050e00de0f1b4d9ec46c0391bf'
 SDK_TREE = '4030745bd5a0ffabc3e16f6dbeb98e8c8d8bd5fa'
+# The driver identifier in every saved shader cache (*.vk.bin), and the hash of what it stands for.
+# A new SHADER_ID makes every player's games build all their shaders again: it changes only with
+# SHADER_TREE, to the Mesa commit of that build, and never back to an id used before.
+SHADER_ID = '7b59ef27c1b09b9671bc4153c41940c3155c3af2'
+SHADER_TREE = 'f57743777674d67c625084a2e50ce08c380c2e60edafb4e7c56952ea89d7ae2c'
 # Before the rewrite (Mesa, SDK), and the pins of the re-pin that PS5_Vulkan fde9e379 replaced.
 RETIRED = ('0b2d6d1a61d9bbf89cf8beb88a696144f67c61f8', '95c08f27386fc698f6bbe21dde3030140a41d10b',
            '3f3ee69607013b345d2baa6d6a37c86745649a08', '504adad77f969258b6deffd4ae85902fb66135aa')
@@ -76,7 +86,11 @@ def check_pins():
     assert one(r'^mesa_tree=([0-9a-f]{40})$', platform, 'mesa tree') == MESA_TREE
     assert one(r'^sdk_revision=([0-9a-f]{40})$', platform, 'sdk') == SDK
     assert one(r'^sdk_tree=([0-9a-f]{40})$', platform, 'sdk tree') == SDK_TREE
-    for path, text in ((SOURCE_WF, source), (PS5_WF, ps5), (PLATFORM, platform)):
+    assert one(r'^shader_id=(.*)$', platform, 'shader id') == SHADER_ID
+    assert one(r'^shader_tree=(.*)$', platform, 'shader tree') == SHADER_TREE
+    # shader_id outlives the Mesa pin it was named after, so it may be a retired id.
+    pinned = re.sub(r'^shader_id=.*$', '', platform, flags=re.M)
+    for path, text in ((SOURCE_WF, source), (PS5_WF, ps5), (PLATFORM, pinned)):
         for old in RETIRED:
             assert old not in text, f'{path.name} still names the retired id {old}'
     # The tree checks and the recipe's pins come before the recipe runs.
@@ -96,6 +110,9 @@ def check_pins():
     build = at('bash "$reference/tools/build-radv.sh" release')
     assert max(vulkan_check, vulkan_tree, mesa_check, sdk_check) < min(mesa_pin, sdk_pin), lines
     assert max(mesa_pin, sdk_pin) < setup < build, (mesa_pin, sdk_pin, setup, build)
+    shader_check = at('[[ $found_tree == "$shader_tree" ]]')
+    meson = at('export MESON="$reference/.deps/work/meson-shader-id"')
+    assert max(mesa_pin, sdk_pin) < shader_check < meson < setup, (shader_check, meson, setup)
     print('  pins: workflows and build-radv-platform.sh agree, no retired id, tree and recipe checks first')
     return platform
 
@@ -194,11 +211,102 @@ def check_recipe_pin(platform, scratch):
     print('  recipe_pin: fde9e379 passes; old ids, an override, another id, a second line or no file fail')
 
 
+# Mesa in small: one file for each kind of path the hash takes or leaves out.
+MESA_FILES = ('VERSION', 'meson.build', 'src/amd/compiler/aco_ir.h', 'src/amd/vulkan/radv_shader.c',
+              'src/compiler/nir/nir.c', 'src/vulkan/runtime/vk_pipeline.c', 'src/vulkan/wsi/wsi_common.c',
+              'docs/index.rst', 'licenses/MIT', '.gitlab-ci/build.yml', '.github/ci.yml')
+OPTIONS_SH = ('options=(-Dvulkan-drivers=amd -Dplatforms=\n'
+              '    -Dbuildtype=debugoptimized -Db_ndebug="$ndebug")\n'
+              'if true; then\n')
+
+
+def block(platform, first, last):
+    match = re.search(rf'^{re.escape(first)}.*?^{re.escape(last)}\n', platform, re.M | re.S)
+    assert match, f'build-radv-platform.sh: nothing from {first!r} to {last!r}'
+    return match.group(0)
+
+
+def check_shader_id(platform, scratch):
+    bash, git = find_bash(), shutil.which('git')
+    if not bash or not git:
+        print('  notice: no bash or git found, the shader id functions not run (CI runs them)')
+        return
+    function = block(platform, 'shader_tree_of() {', '}')
+    guard = one(r'^(\[\[ \$found_tree == "\$shader_tree" \]\] \|\|\n.*\n)', platform, 'shader tree guard')
+    stand_in = block(platform, 'real_meson=', 'export MESON="$reference/.deps/work/meson-shader-id"')
+    mesa = scratch / 'mesa'
+    mesa.mkdir(parents=True)
+
+    def run_git(*args):
+        return subprocess.run([git, '-C', str(mesa), '-c', 'core.autocrlf=false', *args], check=True,
+                              capture_output=True, text=True, timeout=60).stdout.strip()
+    run_git('init', '-q')
+
+    def tree(changed=None, without=()):
+        """The id of the small Mesa tree with one file changed, or some left out."""
+        run_git('read-tree', '--empty')
+        for name in MESA_FILES:
+            if name in without:
+                continue
+            path = mesa / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes((name + (' changed\n' if name == changed else '\n')).encode())
+            run_git('add', '-f', name)
+        return run_git('write-tree')
+
+    def bash_run(script):
+        return subprocess.run([bash, '-c', 'set -euo pipefail\n' + script], capture_output=True, text=True,
+                              timeout=60)
+
+    def tree_hash(revision, options=OPTIONS_SH):
+        recipe = scratch / 'build-radv.sh'
+        recipe.write_bytes(options.encode())
+        return bash_run(f'mesa_revision={revision}\n{function}'
+                        f'found=$(shader_tree_of "{mesa.as_posix()}" "{recipe.as_posix()}")\n'
+                        'echo "$found"\n')
+
+    def hashed(*args, **kwargs):
+        result = tree_hash(*args, **kwargs)
+        assert result.returncode == 0 and re.fullmatch(r'[0-9a-f]{64}\n', result.stdout), result
+        return result.stdout.strip()
+    base = tree()
+    want = hashed(base)
+    for name in MESA_FILES:
+        same = name.startswith(('src/vulkan/wsi/', 'docs/', 'licenses/', '.git'))
+        assert (hashed(tree(changed=name)) == want) == same, name
+    assert hashed(base, OPTIONS_SH.replace('debugoptimized', 'release')) != want, 'build options not hashed'
+    for revision, options, needle in ((base, 'if true; then\n', 'No build options'),
+                                      (tree(without=('src/amd/compiler/aco_ir.h',)), OPTIONS_SH,
+                                       'No shader compiler'),
+                                      ('0' * 40, OPTIONS_SH, '')):
+        result = tree_hash(revision, options)
+        assert result.returncode != 0 and not result.stdout and needle in result.stderr, (needle, result)
+
+    values = f'mesa_revision={MESA}\nshader_tree={SHADER_TREE}\n'
+    result = bash_run(f'{values}found_tree={SHADER_TREE}\n{guard}echo go-on\n')
+    assert result.returncode == 0 and result.stdout == 'go-on\n', result
+    result = bash_run(f'{values}found_tree={want}\n{guard}echo go-on\n')
+    assert result.returncode != 0 and not result.stdout, result
+    assert want in result.stderr and MESA in result.stderr, result.stderr
+
+    work = scratch / 'reference/.deps/work'
+    work.mkdir(parents=True)
+    meson = scratch / 'meson'
+    meson.write_bytes(b'#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n')
+    result = bash_run(f'chmod +x "{meson.as_posix()}"\nMESON="{meson.as_posix()}"\n'
+                      f'reference="{(scratch / "reference").as_posix()}"\nshader_id={SHADER_ID}\n{stand_in}'
+                      '"$MESON" setup "a b" -Dradv-build-id=ffff -Dtools=\n')
+    assert result.returncode == 0, result
+    assert result.stdout.splitlines() == ['setup', 'a b', f'-Dradv-build-id={SHADER_ID}', '-Dtools='], result
+    print('  shader id: kept over window system, docs and CI changes; a compiler or option change stops the build')
+
+
 def main():
     platform = check_pins()
     check_cache_key_and_repin()
     with tempfile.TemporaryDirectory() as scratch:
-        check_recipe_pin(platform, Path(scratch))
+        check_recipe_pin(platform, Path(scratch) / 'recipe')
+        check_shader_id(platform, Path(scratch) / 'shader-id')
     print('PASS: PS5_Vulkan fde9e379 and the PS5_Mesa and PS5_PayloadSDK commits its recipe names')
 
 

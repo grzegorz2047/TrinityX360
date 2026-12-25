@@ -29,6 +29,23 @@ gain. Upstream xenia-canary `cfd00b498a` moved `Modification::kVersion` to a dat
 The stored pipelines are translated again from the stored ucode at each load, so a change of
 the translator's output that keeps both layouts (a new system constant, say) needs no new version.
 
+**Rule: driver identifier of the shader caches.** The compiled shaders are in a second file,
+`<title id>.vk.bin`, with the RADV driver's identifier in its header. A driver with another
+identifier rejects the file ("rejected damaged or incompatible header" in the log), and the game
+builds all its shaders again. PS5_Vulkan's recipe makes that identifier from the Mesa commit id,
+so a new id with the same compiler threw away every player's shaders (1.0.7 -> 1.0.8: only
+`wsi_common_videoout.c` differed). `tools/build-radv-platform.sh` therefore passes its own
+`shader_id`, and stops the build when `shader_tree` differs: the hash of the Mesa files that can
+change compiled shaders and of the recipe's build options. When Mesa's pin moves:
+
+- the build goes on: leave `shader_id` as it is, even though it names an older Mesa commit;
+- the build stops: set `shader_tree` to the value it prints and `shader_id` to the new Mesa commit
+  id, in that script and in `tools/check-reference-pins.py`. Never go back to an id used before
+  with another compiler: a player's old shaders would then be accepted.
+
+The hash does not cover the build tools (LLVM/Clang, the payload SDK, `ps5-cross.ini`): when one of
+them changes the compiled shaders, set a new `shader_id` by hand.
+
 | Patch | Group |
 |---|---|
 | `01-jit-reserved-barriers` | 1: no `mfence` around `ldarx`/`lwarx`/`stdcx.`/`stwcx.`, word-sized `stwcx.` |
