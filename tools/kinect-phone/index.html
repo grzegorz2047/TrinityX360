@@ -7,13 +7,29 @@
 <p>Camera motion research. Sends your pose to PS5X360, which hands it to a Kinect game as its skeleton. Experimental.</p>
 <label>PS5 pairing key <input id="key" type="password" maxlength="6" autocomplete="off" placeholder="Six characters"></label><button id="connect">Connect PS5</button><button id="disconnect">Disconnect PS5</button><p id="relay" role="status">Console disconnected.</p><p id="game" role="status"></p>
 <button id="start">Start camera</button><button id="stop" disabled>Stop</button><button id="save" disabled>Export pose</button>
+<p><label><input id="picture" type="checkbox"> Camera picture for the game</label> <small>Games such as Kinect Sports show it in their replays, and may keep photos. Sends small pictures from this camera to the console while the game asks for them.</small></p>
 <p id="status" role="status">Camera off. No connection to the emulator.</p>
 <video id="video" autoplay muted playsinline></video><canvas id="canvas"></canvas>
-<small>Processing stays in this browser. Models download from Google and jsDelivr. No video upload. Pose transmission to your LAN PS5 is opt-in. Use HTTPS on your phone, or localhost on a computer.</small>
+<small>Processing stays in this browser. Models download from Google and jsDelivr. No picture leaves this computer unless you turn on "Camera picture for the game". Pose transmission to your LAN PS5 is opt-in. Use HTTPS on your phone, or localhost on a computer.</small>
 <script type="module">
 import {skeleton} from './pose.mjs';
 const start=document.querySelector('#start'), stop=document.querySelector('#stop'), save=document.querySelector('#save'), status=document.querySelector('#status'), video=document.querySelector('#video'), canvas=document.querySelector('#canvas'), ctx=canvas.getContext('2d');
 let stream,model,frame,latest,last=-1,active=false,busy=false,paired=false,sending=false,nextSend=0,sequence=0,session=0;
+// The picture for the game: 160x120, at most 20 a second, one on its way at a time.
+const PICTURE_WIDTH=160,PICTURE_HEIGHT=120,pictureChoice=document.querySelector('#picture'),pictureCanvas=Object.assign(document.createElement('canvas'),{width:PICTURE_WIDTH,height:PICTURE_HEIGHT});
+let pictureWanted=false,pictureBusy=false,nextPicture=0,pictureNumber=0;
+async function sendPicture(){
+ if(!pictureChoice.checked||!pictureWanted||!paired||pictureBusy||performance.now()<nextPicture)return;
+ pictureBusy=true;nextPicture=performance.now()+50;
+ try{const scale=Math.min(video.videoWidth/4,video.videoHeight/3),width=scale*4,height=scale*3;
+  pictureCanvas.getContext('2d').drawImage(video,(video.videoWidth-width)/2,(video.videoHeight-height)/2,width,height,0,0,PICTURE_WIDTH,PICTURE_HEIGHT);
+  const jpeg=await new Promise(done=>pictureCanvas.toBlob(done,'image/jpeg',.7));if(!jpeg||jpeg.size>65536)return;
+  const head=new DataView(new ArrayBuffer(16));[0x58,0x50,0x4a,0x31].forEach((byte,at)=>head.setUint8(at,byte));
+  head.setUint16(4,PICTURE_WIDTH,true);head.setUint16(6,PICTURE_HEIGHT,true);head.setUint32(8,++pictureNumber,true);head.setUint32(12,jpeg.size,true);
+  const response=await fetch('/relay/picture',{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:new Blob([head,jpeg])});
+  if(!response.ok)pictureWanted=false;
+ }catch(e){pictureWanted=false;}finally{pictureBusy=false;}
+}
 const relay=document.querySelector('#relay'), game=document.querySelector('#game');
 // What the game on the console is doing with the pose, asked every two seconds.
 setInterval(async()=>{if(!paired){game.textContent='';return;}try{const response=await fetch('/relay/status');if(!response.ok)return;const s=await response.json();
@@ -24,10 +40,11 @@ async function sendPose(pose){
  sending=true;
  try{const joints=pose?.joints||Array.from({length:20},()=>({x:0,y:0,z:0,confidence:0}));const response=await fetch('/relay/frame',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({session,sequence,tracked:!!pose,joints})});
  if(!response.ok){const result=await response.json();throw Error(response.status===403?'Pairing expired. Enter the current key shown on the PS5 and click Connect PS5.':response.status===502?'PS5 connection lost. Reopen the emulator and check the settings-page port.':result.error||'PS5 rejected frame ('+response.status+').');}
+ pictureWanted=(await response.json()).picture===1;
  relay.textContent='PS5 receiving '+(pose?'20 joints.':'body lost.');
  }catch(e){paired=false;relay.textContent=e.message;}finally{sending=false;}
 }
-document.querySelector('#connect').onclick=async()=>{try{const response=await fetch('/relay/connect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:document.querySelector('#key').value.trim().toLowerCase()})});const result=await response.json();if(!response.ok)throw Error(result.error||'Pairing failed');if(!result.enabled)throw Error('Enable Camera motion (research) on the PS5 first.');session=crypto.getRandomValues(new Uint32Array(1))[0]||1;sequence=0;paired=true;nextSend=0;relay.textContent='Paired. Start camera to send joints; no video is sent.';}catch(e){paired=false;relay.textContent=e.message;}};
+document.querySelector('#connect').onclick=async()=>{try{const response=await fetch('/relay/connect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:document.querySelector('#key').value.trim().toLowerCase()})});const result=await response.json();if(!response.ok)throw Error(result.error||'Pairing failed');if(!result.enabled)throw Error('Enable Camera motion (research) on the PS5 first.');session=crypto.getRandomValues(new Uint32Array(1))[0]||1;sequence=0;paired=true;nextSend=0;relay.textContent='Paired. Start camera to send joints.';}catch(e){paired=false;relay.textContent=e.message;}};
 document.querySelector('#disconnect').onclick=()=>{sendPose(null);paired=false;relay.textContent='Console disconnected; pose expires within 500 ms.';};
 function finish(){sendPose(null);active=false;cancelAnimationFrame(frame);stream?.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;stop.disabled=true;start.disabled=busy;save.disabled=true;latest=null;status.textContent='Camera off.';}
 start.onclick=async()=>{busy=true;start.disabled=true;try{
@@ -42,6 +59,7 @@ function loop(){if(!active)return;try{
     latest=result.worldLandmarks[0]?skeleton(result.worldLandmarks[0],performance.now()):null;
     save.disabled=!latest;status.textContent=latest?'Body detected — camera tracking active.':'Stand back so your full body is visible.';
     if(performance.now()>=nextSend){nextSend=performance.now()+33;sendPose(latest);}
+    sendPicture();
     if(points){ctx.fillStyle='#68f3a5';for(const p of points){if(p.visibility<.5)continue;ctx.beginPath();ctx.arc(p.x*canvas.width,p.y*canvas.height,4,0,Math.PI*2);ctx.fill();}}
   }
 }catch(e){finish();status.textContent=e.message;return;}frame=requestAnimationFrame(loop);}

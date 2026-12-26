@@ -6,9 +6,15 @@ This tool can send 20 estimated joints from a local PC camera to the PS5X360 res
 
 Enable Settings > System > Settings page for a phone on the console. Enable Controls > Camera motion (research), preferably for the target game only. Start `python tools/kinect-phone/server.py --console 192.168.0.19` on the PC (replace the IP for other consoles). If the settings page uses another port, pass `--console-port 8361` (8360–8367). Open http://localhost:8780. Enter the six-character key displayed on the PS5, click Connect PS5 and Start camera. Keys are kept in relay memory only. The console key changes after restarting the emulator.
 
-The PC relay binds only to 127.0.0.1 and forwards only joint data to one private LAN address. The browser never sends camera video. Stop, Disconnect or hiding the page stops tracking/transmission; the PS5 expires the last pose after 500 ms. Do not expose this development relay to the Internet. Pairing grants access over plain LAN HTTP; it is not encrypted transport.
+The PC relay binds only to 127.0.0.1 and forwards joint data, and camera pictures if you turn them on (below), to one private LAN address. Stop, Disconnect or hiding the page stops tracking/transmission; the PS5 expires the last pose after 500 ms. Do not expose this development relay to the Internet. Pairing grants access over plain LAN HTTP; it is not encrypted transport.
 
 For camera-only use, start the ordinary static server as before and skip Connect PS5. On a phone, trusted HTTPS is required for camera access. This loopback PC relay is not a phone transport; that remains a separate implementation step.
+
+## Camera picture for the game
+
+Off until you tick it on the page; it is off again each time the page loads. Kinect Sports shows the sensor's colour camera in its replays. With this on, the page sends 160x120 JPEG pictures, at most 20 a second, while the receiver asks for them: [UCL](https://github.com/grzegorz2047/ucl) does with `kinect_camera_picture = true` in the game's settings. They travel over plain LAN HTTP, and the game may keep photos of its own. Neither the page nor the relay stores them.
+
+`XPJ1`, posted to `/api/motion/picture`: 4 magic bytes, width and height uint16 LE, number uint32 LE, size uint32 LE, then a JPEG of at most 64 KiB. Sent only after an answer to a frame said `"picture": 1`; HTTP 409 means none is wanted.
 
 ## Protocol
 

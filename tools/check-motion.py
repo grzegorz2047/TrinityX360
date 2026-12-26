@@ -25,6 +25,18 @@ for bad in ([], {'sequence': True}, {'tracked': 'yes'}, {'joints': []}):
         pass
     else:
         raise AssertionError('malformed relay input accepted')
+jpeg = b'\xff\xd8' + bytes(100) + b'\xff\xd9'
+picture = b'XPJ1' + struct.pack('<HHII', 160, 120, 1, len(jpeg)) + jpeg
+assert relay.check_picture(picture) == picture
+for bad in (b'', picture[:17], picture[:-1], picture + b'x', b'XMP1' + picture[4:],
+            b'XPJ1' + struct.pack('<HHII', 640, 480, 1, len(jpeg)) + jpeg,
+            b'XPJ1' + struct.pack('<HHII', 160, 120, 1, 104) + bytes(104)):
+    try:
+        relay.check_picture(bad)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('malformed picture accepted')
 (out / 'harness.cpp').write_text(r'''
 #include "xbox360ps5/motion_input.hpp"
 #include "xbox360ps5/web_settings.hpp"

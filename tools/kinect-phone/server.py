@@ -1,6 +1,7 @@
 """Loopback camera research relay: poses only, to one explicit LAN PS5.
 
-No guest sensor is advertised. No camera images, cloud upload or pose files.
+No guest sensor is advertised. No cloud upload or pose files. Camera pictures only while the page has them
+turned on and the receiver asks for them (a frame's answer has "picture": 1), and never written anywhere.
 """
 import argparse
 import functools
@@ -37,6 +38,16 @@ def pack_frame(frame):
                 raise ValueError('coordinate outside bounds')
             values.append(value)
     return b'XMP1' + struct.pack('<III80f', sequence, session, int(tracked), *values)
+
+
+def check_picture(body):
+    """XPJ1, the width and height (u16), the number and size (u32) of a JPEG, then the JPEG."""
+    if len(body) < 18 or body[:4] != b'XPJ1':
+        raise ValueError('invalid picture')
+    width, height, _, size = struct.unpack_from('<HHII', body, 4)
+    if not (16 <= width <= 320 and 16 <= height <= 240) or size != len(body) - 16 or body[16:18] != b'\xff\xd8':
+        raise ValueError('invalid picture')
+    return body
 
 
 class Relay(ThreadingHTTPServer):
@@ -94,9 +105,15 @@ class Handler(SimpleHTTPRequestHandler):
             return self.reply(403, {'error': 'Local camera page required'})
         try:
             size = int(self.headers.get('Content-Length', '0'))
-            if not 0 < size <= 8192:
+            picture = self.path == '/relay/picture'
+            if not 0 < size <= (16 + 65536 if picture else 8192):
                 raise ValueError('invalid body size')
             self.connection.settimeout(3)
+            if picture:
+                body = check_picture(self.rfile.read(size))
+                if not self.server.key:
+                    return self.reply(409, {'error': 'Pair with the console first'})
+                return self.reply(*self.server.upstream('/api/motion/picture', body))
             data = json.loads(self.rfile.read(size))
             if not isinstance(data, dict):
                 raise ValueError('expected object')
@@ -133,7 +150,7 @@ def main():
     folder = str(Path(__file__).resolve().parent)
     server = Relay(('127.0.0.1', args.port), functools.partial(Handler, directory=folder))
     server.console = f'http://{ip}:{args.console_port}'
-    print(f'Motion research page: http://localhost:{args.port} (poses only; guest Kinect unavailable)', flush=True)
+    print(f'Motion research page: http://localhost:{args.port} (poses, and pictures if turned on there)', flush=True)
     server.serve_forever()
 
 
