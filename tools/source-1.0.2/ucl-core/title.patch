@@ -1,0 +1,173 @@
+diff --git a/platform/ps5/canary_system.cpp b/platform/ps5/canary_system.cpp
+index 702291f..d2abcb5 100644
+--- a/platform/ps5/canary_system.cpp
++++ b/platform/ps5/canary_system.cpp
+@@ -4,6 +4,7 @@
+ #include "xenia/base/system.h"
+ #include "xenia/base/logging.h"
+ #include "xenia/ui/file_picker.h"
++#include "xenia/ui/native_crash_dialog.h"
+ namespace xe {
+ void LaunchWebBrowser(const std::string_view url) { XELOGW("Not opened on the console: {}", url); }
+ void LaunchFileExplorer(const std::filesystem::path& path) { XELOGW("Not opened on the console: {}", path.string()); }
+@@ -13,8 +14,11 @@ void ShowSimpleMessageBox(SimpleMessageBoxType type, std::string_view message) {
+ }
+ bool SetProcessPriorityClass(const uint32_t) { return true; }
+ bool IsUseNexusForGameBarEnabled() { return false; }
++std::string GetPlatformDescription() { return "PlayStation 5"; }
+ namespace ui {
+ // No file browser on the console: games are chosen in the launcher.
+ std::unique_ptr<FilePicker> FilePicker::Create() { return nullptr; }
++// No dialog either: the caller hands the text to ShowSimpleMessageBox, the log.
++bool ShowPlatformNativeCrashDialog(const CrashReport&, const Window*) { return false; }
+ }
+ }
+diff --git a/port/kinect_home.inc b/port/kinect_home.inc
+index 638a441..8ee8ed9 100644
+--- a/port/kinect_home.inc
++++ b/port/kinect_home.inc
+@@ -305,7 +305,7 @@ float KinectLegend(const Launcher::Canvas& c, char button, const std::string& la
+   } else if (button == 'o') {
+     c.list->AddCircle(centre, k * 1.1f, ink, 24, t);
+   } else if (button == 's') {
+-    c.list->AddRect(ImVec2(centre.x - k, centre.y - k), ImVec2(centre.x + k, centre.y + k), ink, 0, 0, t);
++    c.list->AddRect(ImVec2(centre.x - k, centre.y - k), ImVec2(centre.x + k, centre.y + k), ink, 0, t);
+   } else {
+     c.list->AddTriangle(ImVec2(centre.x, centre.y - k * 1.2f), ImVec2(centre.x + k * 1.1f, centre.y + k * 0.8f),
+                         ImVec2(centre.x - k * 1.1f, centre.y + k * 0.8f), ink, t);
+diff --git a/src/canary_game_main.cpp b/src/canary_game_main.cpp
+index c0f5194..06f26e0 100644
+--- a/src/canary_game_main.cpp
++++ b/src/canary_game_main.cpp
+@@ -69,6 +69,7 @@ static std::vector<std::pair<uint32_t, uint32_t>> TakeSaveDriveChoices() {
+   return std::move(save_drive_choices);
+ }
+ DECLARE_bool(storage_selection_dialog);
++DECLARE_uint32(font_size);
+ DECLARE_uint32(draw_resolution_scale_threshold);  // fix 117e
+ DECLARE_int32(draw_resolution_scale_x);  // fix 213: integer scaling stays off above 1x
+ DECLARE_int32(draw_resolution_scale_y);
+@@ -725,7 +726,7 @@ class FpsOverlay final : public xe::ui::ImGuiDialog {
+     for (int n = 0; n < 4; ++n) outline[n] = at(view.corner[n]);
+     const ImVec2 sensor = at(ps::MapPoint(map, 0, 0));
+     draw->AddConvexPolyFilled(outline, 4, IM_COL32(120, 180, 255, 40));
+-    draw->AddPolyline(outline, 4, IM_COL32(120, 180, 255, 150), ImDrawFlags_Closed, 1.5f * scale);
++    draw->AddPolyline(outline, 4, IM_COL32(120, 180, 255, 150), 1.5f * scale, ImDrawFlags_Closed);
+     draw->AddLine(sensor, outline[0], IM_COL32(120, 180, 255, 90), 1.0f * scale);
+     draw->AddLine(sensor, outline[3], IM_COL32(120, 180, 255, 90), 1.0f * scale);
+     for (int metre = 1; metre <= 4; ++metre) {
+@@ -740,7 +741,7 @@ class FpsOverlay final : public xe::ui::ImGuiDialog {
+     }
+     const ps::Quad sweet = ps::SweetQuad(map);
+     draw->AddRectFilled(at(sweet.corner[0]), at(sweet.corner[2]), IM_COL32(100, 230, 120, 60), 3 * scale);
+-    draw->AddRect(at(sweet.corner[0]), at(sweet.corner[2]), IM_COL32(100, 230, 120, 200), 3 * scale, 0, 1.5f * scale);
++    draw->AddRect(at(sweet.corner[0]), at(sweet.corner[2]), IM_COL32(100, 230, 120, 200), 3 * scale, 1.5f * scale);
+     draw->AddRectFilled(ImVec2(sensor.x - 12 * scale, sensor.y - 4 * scale), ImVec2(sensor.x + 12 * scale, sensor.y + 1 * scale),
+                         IM_COL32(230, 230, 230, 255), 1 * scale);
+     if (place.body) {
+@@ -909,7 +910,7 @@ void DrawHelpCard(ImDrawList* list, ImFont* text_font, ImFont* title_font, float
+                         colour(0, 0, 0, 34), (10.0f + 2.0f * float(n)) * scale);
+   list->AddRectFilled(at(x, y0), at(x + width, y0 + height), colour(242, 243, 244), 12 * scale);
+   list->AddRectFilled(at(x, y0), at(x + 6, y0 + height), risk ? colour(222, 150, 40) : colour(60, 130, 28), 12 * scale,
+-                      ImDrawFlags_RoundCornersLeft);
++                      ImDrawFlags_RoundLeft);
+   float y = y0 + pad;
+   const auto text = [&](ImFont* font, float size, ImU32 ink, const char* s) {
+     list->AddText(font, size * scale, at(x + pad + 6, y), ink, s, nullptr, inner * scale);
+@@ -1181,7 +1182,7 @@ class Guide final : public xe::ui::ImGuiDialog {
+     } else if (glyph[0] == 'o' && !glyph[1]) {
+       list->AddCircle(centre, k * 1.1f, ink, 24, t);
+     } else if (glyph[0] == 's' && !glyph[1]) {
+-      list->AddRect(ImVec2(centre.x - k, centre.y - k), ImVec2(centre.x + k, centre.y + k), ink, 0, 0, t);
++      list->AddRect(ImVec2(centre.x - k, centre.y - k), ImVec2(centre.x + k, centre.y + k), ink, 0, t);
+     } else {
+       const ImVec2 size = font->CalcTextSizeA(18 * scale, 4096.0f, 0.0f, glyph);
+       list->AddText(font, 18 * scale, ImVec2(centre.x - size.x / 2, centre.y - size.y / 2), ink, glyph);
+@@ -1315,7 +1316,7 @@ class Guide final : public xe::ui::ImGuiDialog {
+         // Fix 149: the notice in amber over its whole row, in two lines; focused, a dark outline.
+         const ImVec2 from = at(page_left + strip + slide_x, y), to = at(page_right + slide_x, y + 62);
+         list->AddRectFilled(from, to, fade(255, 214, 120, a));
+-        if (focused) list->AddRect(from, to, fade(70, 56, 20, a), 0.0f, 0, 3.0f * scale);
++        if (focused) list->AddRect(from, to, fade(70, 56, 20, a), 0.0f, 3.0f * scale);
+         list->AddText(large, 32 * scale, at(page_left + strip + 22 + slide_x, y + 12), fade(150, 90, 0, a), "!");
+         // Fix 149b: one short line, about as large as the rows.
+         list->AddText(large, 28 * scale, at(page_left + strip + 56 + slide_x, y + 16), fade(60, 44, 10, a), items[size_t(n)].label.c_str());
+@@ -1356,11 +1357,11 @@ class Guide final : public xe::ui::ImGuiDialog {
+                             (round + n) * scale);
+       // The face: the lower grey under all of it, the light top cap, the gradient between them.
+       list->AddRectFilled(at(x, y), at(x + width, y + height), fade(214, 217, 221, a), round * scale);
+-      list->AddRectFilled(at(x, y), at(x + width, y + round), fade(246, 247, 249, a), round * scale, ImDrawFlags_RoundCornersTop);
++      list->AddRectFilled(at(x, y), at(x + width, y + round), fade(246, 247, 249, a), round * scale, ImDrawFlags_RoundTop);
+       list->AddRectFilledMultiColor(at(x, y + round), at(x + width, y + height - round), fade(246, 247, 249, a),
+                                     fade(246, 247, 249, a), fade(214, 217, 221, a), fade(214, 217, 221, a));
+       list->AddLine(at(x + round, y + 2), at(x + width - round, y + 2), fade(255, 255, 255, a * 86 / 100), 2.0f * scale);
+-      if (focused) list->AddRect(at(x, y), at(x + width, y + height), fade(70, 76, 84, a), round * scale, 0, 3.0f * scale);
++      if (focused) list->AddRect(at(x, y), at(x + width, y + height), fade(70, 76, 84, a), round * scale, 3.0f * scale);
+       list->AddText(medium, 26 * scale, ImVec2(at(x, y).x + (width * scale - size.x) / 2, at(x, y + 13).y), fade(44, 48, 54, a), label);
+     }
+     // Fix 115d: a shadow at the list's top or bottom edge while it has more rows that way.
+@@ -1382,7 +1383,7 @@ class Guide final : public xe::ui::ImGuiDialog {
+           list_top, bottom, focus_listed, focus_target, focus_target + 62);
+       // Fix 149b: one short line, large.
+       list->AddRectFilled(at(left + 24, banner_bottom - 60), at(right - 24, banner_bottom), fade(255, 214, 120, a), 12 * scale);
+-      list->AddRect(at(left + 24, banner_bottom - 60), at(right - 24, banner_bottom), fade(150, 90, 0, a), 12 * scale, 0, 2.0f * scale);
++      list->AddRect(at(left + 24, banner_bottom - 60), at(right - 24, banner_bottom), fade(150, 90, 0, a), 12 * scale, 2.0f * scale);
+       list->AddText(large, 32 * scale, at(left + 46, banner_bottom - 49), fade(150, 90, 0, a), "!");
+       list->AddText(large, 30 * scale, at(left + 78, banner_bottom - 47), fade(60, 44, 10, a), Tr(xbox360ps5::option_groups::kGuideChanged));
+     }
+@@ -3293,13 +3294,14 @@ int main(int argc, char** argv) {
+   if (!window.Open()) return 3;
+   Stage("BOOT imgui");
+   BootTiming("imgui");  // fix 93f
++  cvars::font_size = 28;  // Dear ImGui 1.92 sizes text by the style, not by the default font
+   xe::ui::ImGuiDrawer drawer(&window, 1);
+   drawer.GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+   xe::ui::controller_keyboard::SetAvailable(true);
+   // Text sized for a television; the emulator's own dialogs use it as well.
+   const auto fonts = xbox360ps5::Launcher::LoadFonts(drawer.GetIO());
+   if (fonts.f28) drawer.GetIO().FontDefault = fonts.f28;
+-  else { drawer.GetIO().FontGlobalScale = 2.5f; Stage("BOOT launcher font missing, using the built-in one"); }
++  else { ImGui::GetStyle().FontScaleMain = 2.5f; Stage("BOOT launcher font missing, using the built-in one"); }
+   BootTiming("fonts loaded");  // fix 93f
+   xbox360ps5::Launcher launcher(fonts, global);
+   BootTiming("launcher made");  // fix 93f
+diff --git a/src/launcher.cpp b/src/launcher.cpp
+index 296e6af..cec6033 100644
+--- a/src/launcher.cpp
++++ b/src/launcher.cpp
+@@ -3397,7 +3397,7 @@ struct Launcher::Canvas {
+     list->AddRectFilled(At(x, y), At(x + w, y + h), Color(rgb, a), round * scale);
+   }
+   void Edge(float x, float y, float w, float h, uint32_t rgb, float a, float round, float thickness = 1.5f) const {
+-    list->AddRect(At(x, y), At(x + w, y + h), Color(rgb, a), round * scale, 0, thickness * scale);
++    list->AddRect(At(x, y), At(x + w, y + h), Color(rgb, a), round * scale, thickness * scale);
+   }
+   // align: 0 left, 1 centre, 2 right. Text wider than `width` is cut with an ellipsis.
+   void Text(const std::string& text, float x, float y, float size, uint32_t rgb, float a = 1.0f,
+@@ -3455,7 +3455,7 @@ struct Launcher::Canvas {
+       list->AddTriangle(ImVec2(centre.x, centre.y - g - scale), ImVec2(centre.x + g, centre.y + g * 0.8f),
+                         ImVec2(centre.x - g, centre.y + g * 0.8f), ink, 2 * scale);
+     } else if (button == 's') {
+-      list->AddRect(ImVec2(centre.x - g, centre.y - g), ImVec2(centre.x + g, centre.y + g), ink, 0, 0, 2 * scale);
++      list->AddRect(ImVec2(centre.x - g, centre.y - g), ImVec2(centre.x + g, centre.y + g), ink, 0, 2 * scale);
+     } else if (button == 'm') {
+       // OPTIONS, as printed on the controller: three short lines.
+       for (float row : {-1.0f, 0.0f, 1.0f})
+@@ -3508,7 +3508,7 @@ struct Launcher::Canvas {
+     } else if (button == 'o') {
+       list->AddCircle(centre, g * 1.1f, ink, 24, t);
+     } else if (button == 's') {
+-      list->AddRect(ImVec2(centre.x - g, centre.y - g), ImVec2(centre.x + g, centre.y + g), ink, 0, 0, t);
++      list->AddRect(ImVec2(centre.x - g, centre.y - g), ImVec2(centre.x + g, centre.y + g), ink, 0, t);
+     } else {
+       list->AddTriangle(ImVec2(centre.x, centre.y - g - scale), ImVec2(centre.x + g, centre.y + g * 0.8f),
+                         ImVec2(centre.x - g, centre.y + g * 0.8f), ink, t);
+@@ -3858,7 +3858,7 @@ float NxeHint(const Launcher::Canvas& c, char button, const std::string& label,
+     c.list->AddTriangle(ImVec2(centre.x, centre.y - g - 1.5f * c.scale), ImVec2(centre.x + g + c.scale, centre.y + g * 0.85f),
+                         ImVec2(centre.x - g - c.scale, centre.y + g * 0.85f), col, 2.6f * c.scale);
+   } else if (button == 's') {
+-    c.list->AddRect(ImVec2(centre.x - g, centre.y - g), ImVec2(centre.x + g, centre.y + g), col, 0, 0, 2.6f * c.scale);
++    c.list->AddRect(ImVec2(centre.x - g, centre.y - g), ImVec2(centre.x + g, centre.y + g), col, 0, 2.6f * c.scale);
+   } else if (button == 'm') {
+     for (float row : {-1.0f, 0.0f, 1.0f})
+       c.list->AddLine(ImVec2(centre.x - g, centre.y + row * 5.0f * c.scale), ImVec2(centre.x + g, centre.y + row * 5.0f * c.scale),

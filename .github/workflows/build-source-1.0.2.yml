@@ -56,6 +56,15 @@ on:
         required: false
         type: boolean
         default: false
+      core:
+        description: ucl for the core on the base of UCL's (docs/UCL-CORE.md), empty for the shipped one
+        required: false
+        default: ''
+      image:
+        description: Also make the PPSA83600.ffpkg test image (artifact test-image-<label>)
+        required: false
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       version:
@@ -99,6 +108,11 @@ on:
         type: boolean
         required: false
         default: false
+      core:
+        description: ucl for the core on the base of UCL's (docs/UCL-CORE.md), empty for the shipped one
+        type: string
+        required: false
+        default: ''
     outputs:
       artifact:
         description: Name of the eboot artifact (eboot-<version>-from-source for a passed release)
@@ -208,6 +222,7 @@ jobs:
       - name: Assemble the 1.0.2 source tree
         env:
           PS5X360_SKIP_FIXES: ${{ inputs.skip_fixes }}
+          PS5X360_CORE: ${{ inputs.core }}
         run: python3 -I tools/source-1.0.2/assemble.py --out build/src102 --cache .deps/src102-cache
 
       - name: Host checks of the fixes
@@ -355,6 +370,7 @@ jobs:
           PS5X360_SKIP_FIXES: ${{ inputs.release != true && inputs.skip_fixes || '' }}
           PS5X360_BUILD_VERSION: ${{ inputs.version || '' }}
           PS5X360_RELEASE: ${{ inputs.release == true && '1' || '' }}
+          PS5X360_CORE: ${{ inputs.core }}
         run: python3 -I tools/source-1.0.2/assemble.py --out build/src102 --cache .deps/src102-cache
 
       - name: Build RADV platform and payload SDK
@@ -618,3 +634,56 @@ jobs:
           path: |
             dist/${{ steps.source.outputs.tarball }}
             dist/${{ steps.source.outputs.tarball }}.sha256
+
+  # The console image of a dispatched test build, as the release makes it (tools/binary-release/
+  # make_images.sh) from the staged package (tools/stage-reloaded-candidate.py). Never of a release:
+  # release-source.yml packs those itself, and a called run has no `image` input.
+  image:
+    name: Test image (PPSA83600.ffpkg)
+    needs: rebuild
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.image }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout PS5X360
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup .NET 8 for UFS2Tool (.ffpkg)
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Download the build
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.rebuild.outputs.artifact }}
+          path: dist/build
+
+      - name: Download the official v1.0.2 PPSA50011.zip
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/PPSA50011-v1.0.2.zip" \
+            https://github.com/BrinooTk/PS5X360/releases/download/v1.0.2/PPSA50011.zip
+          echo "230359c2638f99add3972147e1690e62d8984a37c00181501680bdda7c1096c8  $RUNNER_TEMP/PPSA50011-v1.0.2.zip" | sha256sum --check --strict
+          unzip -q "$RUNNER_TEMP/PPSA50011-v1.0.2.zip" -d dist/base
+
+      - name: Stage the package and make the image
+        id: image
+        run: |
+          set -euo pipefail
+          label=$(python3 -I -c 'import json;print(json.load(open("dist/build/src102/SOURCES.json"))["version"])')
+          python3 -I tools/stage-reloaded-candidate.py --base dist/base/PPSA50011 --artifact dist/build \
+            --label "$label" --package-repo . --out dist/stage
+          bash tools/binary-release/make_images.sh dist/stage/PPSA83600 dist/image PPSA83600
+          rm dist/image/PPSA83600.ffpfsc
+          (cd dist/image && sha256sum PPSA83600.ffpkg | tee PPSA83600.ffpkg.sha256)
+          echo "label=$label" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the test image
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-image-${{ steps.image.outputs.label }}
+          if-no-files-found: error
+          path: dist/image/

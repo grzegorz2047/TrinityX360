@@ -82,7 +82,11 @@ void CheckVfs() {
          "OpenFile creates in the parent it resolved, CreatePath only without one (a mount at Device paths; "
          "tools/check-content-create.sh creates through one)");
   const std::string resolve = Body(vfs, "Entry* VirtualFileSystem::ResolvePath(");
-  Expect(Has(resolve, "std::ranges::find_if(std::as_const(devices_)") && Has(resolve, "starts_with(normalized_path, d->mount_path())"),
+  // UCL's core (docs/UCL-CORE.md): the longest mount wins, the first of equal ones; the packages'
+  // folder is then the longest whatever the order.
+  Expect((Has(resolve, "std::ranges::find_if(std::as_const(devices_)") && Has(resolve, "starts_with(normalized_path, d->mount_path())")) ||
+             (Has(resolve, "xe::utf8::starts_with(normalized_path, d->mount_path())") &&
+              Has(resolve, "(!device || d->mount_path().size() > device->mount_path().size())")),
          "the first device whose mount is a prefix of the path takes it");
 }
 
@@ -116,6 +120,22 @@ void CheckMount() {
 void CheckResolve() {
   const std::string content = Read(X + "kernel/xam/xam_content.cc");
   const size_t branch = content.find("if (content_data.device_id != static_cast<uint32_t>(DummyDeviceId::ODD)) {");
+  if (Has(content, "const std::string folder =\n          kernel_state()->content_manager()->MountPackageFolder(")) {
+    // UCL's core (docs/UCL-CORE.md): the path is copied once for every device, and only saves are
+    // the profile's own.
+    const size_t folder = content.find("MountPackageFolder(\n              content_data.device_id,\n"
+                                       "              content_data.content_type == XContentType::kSavedGame ? xuid : 0,\n"
+                                       "              kernel_state()->title_id(),\n"
+                                       "              static_cast<uint32_t>(content_data.content_type.get()));",
+                                       branch);
+    const size_t none = content.find("if (folder.empty()) {\n        return X_ERROR_INVALID_PARAMETER;", folder);
+    const size_t name = content.find("path = folder + \"\\\\\" + content_data.file_name();", none);
+    const size_t copied = content.find("string_util::copy_truncating(path_ptr, path, path_size);", name);
+    Expect(branch != std::string::npos && folder != std::string::npos && none != std::string::npos &&
+               name != std::string::npos && copied != std::string::npos,
+           "XamContentResolve gives the mounted folder and the file name for every device but the disc");
+    return;
+  }
   const size_t mount = content.find("kernel_state()->content_manager()->MountPackageFolder(\n"
                                     "                content_data.device_id, xuid, kernel_state()->title_id(),\n"
                                     "                static_cast<uint32_t>(content_data.content_type.get()));",

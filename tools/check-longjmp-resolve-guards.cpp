@@ -680,6 +680,34 @@ void PartD() {
   Expect(emitter.find(include) != std::string::npos, "x64_emitter.cc includes the header");
   Expect(backend.find(include) != std::string::npos, "x64_backend.cc includes the header");
 
+  const std::string to_site = Body(emitter, "static uint64_t ResolveLongjmpToReturnSite(");
+  if (!to_site.empty()) {
+    // UCL's core (docs/UCL-CORE.md): ResolveFunction finds the frame a longjmp goes back to and the
+    // helper only puts the stack pointer there. The three guards, in its terms.
+    const size_t walk = to_site.find("while (frame && stackpoints[frame - 1].guest_stack_ <= guest_stack) {");
+    const size_t none = to_site.find("if (!frame || frame >= static_cast<uint64_t>(cvars::max_stackpoints)) {\n    return 0;", walk);
+    const size_t own = to_site.find("if (guest_stack != stackpoints[resumed + 1].guest_stack_) {\n    return 0;", none);
+    Expect(walk != std::string::npos && none != std::string::npos && own != std::string::npos,
+           "the walk stops at stackpoint 0, and a stack pointer with no frame to restore is declined");
+    const size_t start = to_site.find("if (function->address() == target_address) {\n      continue;");
+    const size_t map = to_site.find("function->MapGuestAddressToMachineCode(target_address);", start);
+    Expect(start != std::string::npos && map != std::string::npos,
+           "never a function's first instruction");
+    const size_t depth = to_site.find("backend_context->current_stackpoint_depth = resumed + 1 + pending_pops;", map);
+    Expect(depth != std::string::npos && to_site.find("1U << kX64BackendLongjmpPendingBit;", depth) != std::string::npos,
+           "the depth and the mark are set only for a landing that was found");
+    Expect(emitter.find("return ResolveLongjmpToReturnSite(guest_context, target_address,\n"
+                        "                                    pending_pops);") != std::string::npos,
+           "fix 191's ResolveDynamicReturn still falls back to the same");
+    const std::string sync =
+        Body(backend, "void* X64HelperEmitter::EmitGuestAndHostSynchronizeStackHelper() {");
+    const size_t unwind = sync.find("offsetof(X64BackendContext, unwind_host_stack)");
+    const size_t pending = sync.find("btr(GetBackendFlagsPtr(), kX64BackendLongjmpPendingBit);");
+    Expect(unwind != std::string::npos && pending != std::string::npos && unwind < pending &&
+               sync.find("DebugBreak") == std::string::npos,
+           "fix 191's unwind fast path, then the marked longjmp; anything else goes on, with no debug break");
+    return;
+  }
   const std::string resolve = Body(emitter, "static uint64_t ResolveLongjmp(");
   Expect(!resolve.empty(), "ResolveLongjmp is in x64_emitter.cc");
   Expect(resolve.find("LongjmpLandingInBody<X64Function>(") != std::string::npos &&

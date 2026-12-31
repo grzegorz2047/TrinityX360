@@ -37,7 +37,7 @@ fi
 
 flags="-std=c++20 -O1 -g -pthread -march=znver2 -DFMT_HEADER_ONLY $sanitize -I$core/src -I$tree/include
   -I$tree/reconstructed -I$tree/port -I$core -I$core/third_party/fmt/include -I$core/third_party/utfcpp/source
-  -I$core/third_party"
+  -I$core/third_party -idirafter $repo/tools/host-sdl3"
 # xenia/base once, in parallel (the same for both builds); xenia/vfs and the check for each.
 base=$(ls "$core"/src/xenia/base/*.cc |
   grep -vE '_(win|android|mac|arm64|gnulinux_x11|test[a-z_]*)\.cc$|/main_|/testing' |
@@ -71,6 +71,12 @@ ASAN_OPTIONS=detect_leaks=0 "$out/check" | tee "$out/fixed.log"
 
 if [ -z "$sanitize" ]; then
   echo "PASS (without the sanitizer, the tree without fix 139 is not run)"
+  exit 0
+fi
+
+if [ -d "$core/src/xenia/kernel" ] && grep -q 'open_file_count_' "$core/src/xenia/vfs/entry.h"; then
+  # UCL's core (docs/UCL-CORE.md): the fixes are merged with upstream's own changes to the same files.
+  echo "PASS (UCL's core: the fixes do not come out one by one, the tree without fix 139 is not run)"
   exit 0
 fi
 

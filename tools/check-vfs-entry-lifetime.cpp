@@ -120,6 +120,13 @@ bool OnHost(const std::string& name) {
   return std::filesystem::exists(host / name, error);
 }
 
+// UCL's core (docs/UCL-CORE.md) counts an entry's open files and deletes at the last close, as NT does.
+template <typename E>
+bool OneOfTwoClosed(const E* entry) {
+  if constexpr (requires { entry->open_file_count(); }) return entry->open_file_count() == 1;
+  return false;
+}
+
 // (a) Two handles of one delete-on-close file.
 void TwoHandles(vfs::VirtualFileSystem& fs) {
   for (int order = 0; order < 2; ++order) {
@@ -133,12 +140,19 @@ void TwoHandles(vfs::VirtualFileSystem& fs) {
     vfs::File* first = order == 0 ? a : b;
     vfs::File* second = order == 0 ? b : a;
     first->Destroy();
-    Expect(!OnHost(name), name + ": the host file deleted at the first close");
+    const bool at_last_close = OneOfTwoClosed(second->entry());
+    if (at_last_close) {
+      Expect(OnHost(name), name + ": the host file kept for the other handle");
+    } else {
+      Expect(!OnHost(name), name + ": the host file deleted at the first close");
+    }
 #ifdef XE_VFS_ENTRY_IO_TEST_HOOK
+    if (!at_last_close)
     Expect(second->entry()->is_removed(), name + ": the entry out of its directory, kept for the other handle");
 #endif
     Expect(Write(second, 2), name + ": the other handle still writes");
     second->Destroy();  // without fix 139: Entry::Delete of the freed entry (the console's crash)
+    Expect(!OnHost(name), name + ": gone once both are closed");
     vfs::File* again = Open(fs, name, vfs::FileDisposition::kCreate);
     Expect(again != nullptr, name + ": created again after both closed");
     if (again) {

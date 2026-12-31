@@ -32,7 +32,8 @@ base=$(ls "$core"/src/xenia/base/*.cc |
 mkdir -p "$out/base"
 base_flags="-std=c++20 -O1 -g -pthread -march=znver2 -DFMT_HEADER_ONLY
   -I$core/src -I$tree/include -I$tree/reconstructed -I$tree/port -I$core
-  -I$core/third_party/fmt/include -I$core/third_party/utfcpp/source -I$core/third_party"
+  -I$core/third_party/fmt/include -I$core/third_party/utfcpp/source -I$core/third_party
+    -idirafter $repo/tools/host-sdl3"
 export CXX launcher base_flags
 # shellcheck disable=SC2016,SC2086
 printf '%s\n' $base |
@@ -49,7 +50,8 @@ build() {
        $src/src/xenia/vfs/devices/null_entry.cc $src/src/xenia/vfs/devices/null_file.cc"
   local cflags="-std=c++20 -O1 -g -pthread -march=znver2 -DFMT_HEADER_ONLY
     -I$src/src -I$tree/include -I$tree/reconstructed -I$tree/port -I$core/src -I$core
-    -I$core/third_party/fmt/include -I$core/third_party/utfcpp/source -I$core/third_party"
+    -I$core/third_party/fmt/include -I$core/third_party/utfcpp/source -I$core/third_party
+    -idirafter $repo/tools/host-sdl3"
   export CXX launcher cflags
   # shellcheck disable=SC2016,SC2086
   printf '%s\n' "$repo/tools/check-content-create.cpp" $vfs |

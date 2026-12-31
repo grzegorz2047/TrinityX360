@@ -595,7 +595,13 @@ void CheckAssembledTree() {
     const std::string guards = ReadFile(guards_path);
     ExpectHas(guards, "e.jae(loopout, kNear)", "x64_longjmp_guards.h");
     ExpectNotHas(guards, "jge(loopout", "x64_longjmp_guards.h");
-    ExpectHas(x64_be, "EmitStackSyncSearch(", "x64_backend.cc");
+    // UCL's core (docs/UCL-CORE.md) finds the frame in ResolveFunction, comparing unsigned too.
+    if (x64_em.find("ResolveLongjmpToReturnSite(") != std::string::npos) {
+      ExpectHas(x64_em, "uint32_t guest_stack = static_cast<uint32_t>(guest_context->r[1]);", "x64_emitter.cc");
+      ExpectHas(x64_em, "stackpoints[frame - 1].guest_stack_ <= guest_stack", "x64_emitter.cc");
+    } else {
+      ExpectHas(x64_be, "EmitStackSyncSearch(", "x64_backend.cc");
+    }
     ExpectNotHas(x64_be, "jge(loopout", "x64_backend.cc");
   } else {
     ExpectHas(x64_be, "jae(loopout, T_NEAR)", "x64_backend.cc");

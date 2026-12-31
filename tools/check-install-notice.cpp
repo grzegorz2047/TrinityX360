@@ -101,7 +101,9 @@ void Notices(const fs::path& scratch) {
 
 void Tree(const fs::path& lang) {
   const std::string content = Read(".deps/xenia-canary/src/xenia/kernel/xam/content_manager.cc");
-  const size_t mount = content.find("auto package = OpenAndMountPackage(package_path, root_name, root_path);");
+  size_t mount = content.find("auto package = OpenAndMountPackage(package_path, root_name, root_path);");
+  if (mount == std::string::npos)  // UCL's core (docs/UCL-CORE.md)
+    mount = content.find("auto package = MountPackage(root_name, OpenPackage(package_path), root_path);");
   Expect(mount != std::string::npos &&
              content.find("xbox360ps5::install_notice::NoteRefused(package_path.string());", mount) <
                  content.find("package->set_device_id(", mount),

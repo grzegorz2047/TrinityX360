@@ -196,17 +196,24 @@ void TreeUsesIt() {
   // dump is built and flushed, and before Pause()); the guest function not trusted to be there.
   // The core's modal only without the hook.
   const std::string callback = Body(emulator, "bool Emulator::ExceptionCallback(Exception* ex) {");
+  // UCL's core (docs/UCL-CORE.md) makes the dump in FormatCrashDump and shows it in a dialog of its
+  // own, left out the same way.
+  const bool ucl = Has(callback, "FormatCrashDump(");
+  const char* const dump = ucl ? "std::string crash_dump =" : "std::string crash_msg;";
+  const char* const logged = ucl ? "XELOGE(\"{}\", crash_dump);" : "XELOGE(\"{}\", crash_msg);";
+  const char* const modal = ucl ? "if (!Xbox360PS5GuestCrashed) {"
+                                : "if (display_window_ && imgui_drawer_ && !Xbox360PS5GuestCrashed) {";
+  const char* const shown = ucl ? "ShowCrashDialog(" : "ShowMessageBox(";
   assert(InOrder(callback, {"auto guest_function = code_cache->LookupFunction(ex->pc());",
                             "if (Xbox360PS5GuestCrashed) {",
                             "guest_function ? guest_function->MapMachineCodeToGuestAddress(ex->pc())",
                             "ex->code() == Exception::Code::kAccessViolation ? ex->fault_address()",
                             "Xbox360PS5GuestCrashed(guest_pc,",
-                            "current_thread ? current_thread->handle() : 0", "std::string crash_msg;",
-                            "XELOGE(\"{}\", crash_msg);", "FlushLog();", "  Pause();",
-                            "if (display_window_ && imgui_drawer_ && !Xbox360PS5GuestCrashed) {",
-                            "ShowMessageBox(", "current_thread->Suspend(nullptr);"}));
+                            "current_thread ? current_thread->handle() : 0", dump,
+                            logged, "FlushLog();", "  Pause();", modal, shown,
+                            "current_thread->Suspend(nullptr);"}));
   assert(Count(callback, "Xbox360PS5GuestCrashed(") == 1);  // called once
-  assert(Count(callback, "display_window_ && imgui_drawer_") == 1);
+  assert(Count(callback, ucl ? "ShowCrashDialog(" : "display_window_ && imgui_drawer_") == 1);
 
   const std::string main = ReadTree("src/canary_game_main.cpp");
   // The include after the resolver's declaration, where fix 33's line above it is not context.

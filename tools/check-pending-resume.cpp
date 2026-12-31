@@ -379,7 +379,9 @@ void CheckTree() {
   const size_t resume = code.find("X_STATUS XThread::Resume(uint32_t* out_suspend_count) {");
   const size_t zero = code.find("suspend_trace_.Note(xbox360ps5::suspend_trace::kResumeFoundRunning, resumer, 0, now);", resume);
   const size_t note = code.find("pending_resume_.Note(", zero);
-  const size_t self = code.find("uint32_t XThread::SelfSuspend() {");
+  size_t self = code.find("uint32_t XThread::SelfSuspend() {");
+  if (self == std::string::npos)  // UCL's core (docs/UCL-CORE.md): the count goes out by pointer
+    self = code.find("X_STATUS XThread::SelfSuspend(uint32_t* out_suspend_count) {");
   Expect(resume != std::string::npos && zero != std::string::npos && note != std::string::npos && note < self,
          "a resume that finds a count of 0 leaves the credit");
   const size_t raise = code.find("const uint32_t previous = xbox360ps5::suspend_count::Raise(suspend_count);", self);
@@ -388,7 +390,8 @@ void CheckTree() {
   const size_t take = code.find("if (pending_resume_.Take(", lock);
   const size_t undo = code.find("const uint8_t before = xbox360ps5::suspend_count::Lower(suspend_count);", take);
   const size_t cancelled = code.find("suspend_trace_.Note(before ? xbox360ps5::suspend_trace::kSuspendCancelled", undo);
-  const size_t early_return = code.find("return previous;", cancelled);
+  const size_t early_return = std::min(code.find("return previous;", cancelled),
+                                       code.find("return X_STATUS_SUCCESS;", cancelled));
   const size_t wait = code.find("suspend_cv_.wait(lock,", lock);
   const size_t unflag = code.find("in_self_suspend_.store(false, std::memory_order_relaxed);", wait);
   Expect(self != std::string::npos && raise != std::string::npos && flag < lock && lock != std::string::npos &&
@@ -397,7 +400,7 @@ void CheckTree() {
          "SelfSuspend raises through Raise, takes the credit under the lock Resume reads the count under, "
          "lowers through Lower and returns at once, noted with the true count");
   const size_t self_end = code.find("#endif  // !XE_PLATFORM_WIN32", self);
-  const std::string self_body = code.substr(self, self_end - self);
+  const std::string self_body = self == std::string::npos ? "" : code.substr(self, self_end - self);
   Expect(self_body.find("suspend_count.fetch_add(") == std::string::npos &&
              self_body.find("suspend_count.fetch_sub(") == std::string::npos,
          "fix 151: SelfSuspend changes the count only through Raise and Lower");

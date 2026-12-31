@@ -7,6 +7,7 @@
 CMakeLists.txt text eol=lf
 # Patches against the assembled 1.0.2 tree: some of its drop files have CRLF lines, kept byte for byte.
 tools/source-1.0.2/fixes/*.patch -text
+tools/source-1.0.2/ucl-core/*.patch -text
 # Made by tools/source-1.0.2/english/rekey.py and compared byte for byte by its --check.
 tools/source-1.0.2/english/lang/*.txt -text
 tools/source-1.0.2/english/official-lang/* -text

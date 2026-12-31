@@ -89,7 +89,9 @@ void Wiring() {
   Expect(compensation != std::string::npos && reduction != std::string::npos && reduction_y != std::string::npos &&
              compensation < reduction,
          "(d) the reduction after the sample position compensation, on both axes");
-  Expect(code.find("boolfill_half_pixel_offset=xbox360ps5::half_pixel::ResolveFill(") != std::string::npos &&
+  Expect((code.find("boolfill_half_pixel_offset=xbox360ps5::half_pixel::ResolveFill(") != std::string::npos ||
+          // UCL's core (docs/UCL-CORE.md): a bit of the resolve's coordinate constants.
+          code.find("coordinate_info.fill_half_pixel_offset=xbox360ps5::half_pixel::ResolveFill(") != std::string::npos) &&
              code.find("cvars::resolution_scale_half_pixel_host);") != std::string::npos,
          "(d) the resolve fill through ResolveFill, with the switch");
 }

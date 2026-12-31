@@ -348,7 +348,8 @@ void CheckCompletion(const std::filesystem::path& tree) {
   Expect(!Has(entry, "user_index >= 4"), "any player index is accepted (XUSER_INDEX_ANY)");
   const size_t run_at = entry.find("auto run = [");
   const size_t begin_at = entry.find("keyboard::Bridge().Begin(user)");
-  const size_t flag_at = entry.find("is_xam_dialog_present_.store(true)");
+  const size_t flag_at = std::min(entry.find("is_xam_dialog_present_.store(true)"),
+                                  entry.find("xam_state()->SetUIActive(true)"));  // UCL's core
   Expect(run_at != std::string::npos && begin_at > run_at && flag_at > run_at && begin_at != std::string::npos &&
              flag_at != std::string::npos,
          "the controller and the system interface are taken only when the request runs");
@@ -462,9 +463,13 @@ void DrawFrames(float width, float height) {
   io.DisplaySize = ImVec2(width, height);
   io.DeltaTime = 1.0f / 60.0f;
   io.IniFilename = nullptr;
+#if IMGUI_VERSION_NUM >= 19200  // UCL's core: letters are drawn into the atlas as they are used
+  io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
+#else
   unsigned char* pixels;
   int w, h;
   io.Fonts->GetTexDataAsRGBA32(&pixels, &w, &h);
+#endif
   xe::ui::KeyboardLabels german;
   german.keyboard = "Tastatur";
   german.space = "Leerzeichen";

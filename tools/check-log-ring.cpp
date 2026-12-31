@@ -316,8 +316,11 @@ void CheckTree() {
          "logging.cc: only the terminator waits for room");
   Expect(Has(logging, "xbox360ps5::log_ring::Budget budget_{kBlockCount};"), "logging.cc: the budget is the whole ring");
   const std::string writer = Between(logging, "  void WriteThread() {", "\n public:");
+  // UCL's core (docs/UCL-CORE.md) takes up to half the ring in a pass, by upstream's own code.
   Expect(InOrder(writer, {"claim_strategy_.wait_until_published(", "kBatchBlocks", "consumed_.publish(last_sequence);",
-                          "budget_.Release(read_count);", "FlushAllSinks();"}),
+                          "budget_.Release(read_count);", "FlushAllSinks();"}) ||
+             InOrder(writer, {"claim_strategy_.wait_until_published(", "kMaxBatchBlockCount",
+                              "consumed_.publish(last_sequence);", "budget_.Release(read_count);", "FlushAllSinks();"}),
          "logging.cc: the writer takes every published line in one pass, gives blocks back after consuming them, "
          "and flushes once a pass");
   Expect(Has(writer, "drop_note.Due(") && Has(writer, "lines dropped"), "logging.cc: the writer notes dropped lines");

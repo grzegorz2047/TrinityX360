@@ -123,12 +123,14 @@ void CheckGame() {
   Expect(Has(draw, "for (int n = 4; n >= 1; --n)") && Has(draw, "fade(40, 44, 52, a * 7 / 100)"),
          "(d) a soft shadow below it");
   Expect(Has(draw, "list->AddRectFilled(at(x, y), at(x + width, y + height), fade(214, 217, 221, a), round * scale);") &&
-             Has(draw, "ImDrawFlags_RoundCornersTop") &&
+             // UCL's core (docs/UCL-CORE.md) has Dear ImGui 1.92: other flags, and AddRect's last two the other way round.
+             (Has(draw, "ImDrawFlags_RoundCornersTop") || Has(draw, "ImDrawFlags_RoundTop")) &&
              Has(draw, "list->AddRectFilledMultiColor(at(x, y + round), at(x + width, y + height - round), fade(246, 247, 249, a),"),
          "(d) a light-to-grey gradient face with rounded corners");
   Expect(Has(draw, "list->AddLine(at(x + round, y + 2), at(x + width - round, y + 2), fade(255, 255, 255,"),
          "(d) a highlight along its top");
-  Expect(Has(draw, "if (focused) list->AddRect(at(x, y), at(x + width, y + height), fade(70, 76, 84, a), round * scale, 0, 3.0f * scale);") &&
+  Expect((Has(draw, "if (focused) list->AddRect(at(x, y), at(x + width, y + height), fade(70, 76, 84, a), round * scale, 0, 3.0f * scale);") ||
+          Has(draw, "if (focused) list->AddRect(at(x, y), at(x + width, y + height), fade(70, 76, 84, a), round * scale, 3.0f * scale);")) &&
              Has(draw, "(width * scale - size.x) / 2") && Has(draw, "fade(44, 48, 54, a), label);"),
          "(d) dark text centred (never greyed out); the dark outline only when focused");
   Expect(!Has(draw, "\"!\"") && !Has(draw, "AddCircle(") && !Has(draw, "fade(118, 188, 62") && !Has(draw, "fade(200, 120, 40"),

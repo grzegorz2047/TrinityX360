@@ -197,6 +197,29 @@ static void CheckTree() {
     ++failures;
     return;
   }
+  if (Has(ob, "ClaimGuestClose(")) {
+    // UCL's core (docs/UCL-CORE.md) has upstream's own: the object's type is recorded when a
+    // handle is opened by pointer, the open handles are counted, and NtClose runs the title
+    // type's close procedure with the count before the close, then lets go of the handle.
+    const std::string opened = Body(ob, "dword_result_t ObOpenObjectByPointer_entry(");
+    CHECK(Has(opened, "object->SetNativeType();"));
+    CHECK(Has(opened, "OpenGuestHandle(") && Has(opened, "HasTitleObjectType(*object)"));
+    CHECK(opened.find("object->SetNativeType();") < opened.find("HasTitleObjectType(*object)"));
+    const std::string read_type = Body(ob, "bool ReadTitleObjectType(const XObject& object, TitleObjectType* out_type) {");
+    CHECK(Has(read_type, "type_ptr >= globals + kXeniaObjectTypesBegin"));  // not the kernel's own types
+    CHECK(Has(read_type, "*out_type = {type_ptr, type->close_proc, type->delete_proc};"));
+    const std::string close = Body(ob, "uint32_t NtClose(uint32_t handle) {");
+    const size_t claim = close.find("ClaimGuestClose(\n        handle, object.get(), &handle_count, &generation);");
+    const size_t type = close.find("ReadTitleObjectType(*object, &title_type)", claim);
+    const size_t run = close.find("title_type.close_proc, args,", type);
+    const size_t release = close.rfind("object_table->ReleaseHandleOf(handle, object.get(), generation);");
+    CHECK(claim != std::string::npos && type != std::string::npos && run != std::string::npos);
+    CHECK(release != std::string::npos && run < release);
+    CHECK(Has(close, "uint64_t args[] = {object->guest_object(),\n                         static_cast<uint32_t>(handle_count)};"));
+    CHECK(Has(close, "} else if (XThread::IsInThread()) {"));  // no guest code from a host thread
+    CHECK(Has(ob, "DECLARE_XBOXKRNL_EXPORT1(NtClose, kNone, kImplemented);"));
+    return;
+  }
   CHECK(Has(ob, "#include \"xbox360ps5/guest_object_close.hpp\""));
   const std::string create = Body(ob, "dword_result_t ObCreateObject_entry(");
   CHECK(Has(create, "goc::TitleType(object_factory.guest_address(), kernel_types,"));
