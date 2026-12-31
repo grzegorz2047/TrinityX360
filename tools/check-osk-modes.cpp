@@ -164,9 +164,13 @@ void CheckFonts() {
   ImFont* body20 = AddFont("Roboto-Medium.ttf", 20, ascii);
   ImFont* body28 = AddFont("Roboto-Medium.ttf", 28, latin1);
   ImFont* body36 = AddFont("Roboto-Medium.ttf", 36, latin1);
+#if IMGUI_VERSION_NUM >= 19200  // UCL's core: letters are drawn into the atlas as they are used
+  io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
+#else
   unsigned char* pixels;
   int w, h;
   io.Fonts->GetTexDataAsRGBA32(&pixels, &w, &h);
+#endif
   io.FontDefault = body28;
   io.DisplaySize = ImVec2(1920, 1080);
   io.DeltaTime = 1.0f / 60.0f;
@@ -175,7 +179,11 @@ void CheckFonts() {
   Expect(xe::ui::KeyboardFont(20, "Usu") == body20, "size 20: the interface's family, not the monospace font");
   Expect(xe::ui::KeyboardFont(20) == body20 && xe::ui::KeyboardFont(21) == body20, "the nearest size of the family");
   Expect(xe::ui::KeyboardFont(36, "abc") == body36 && xe::ui::KeyboardFont(48) == body36, "bigger sizes");
+#if IMGUI_VERSION_NUM >= 19200  // UCL's core: any letter of the file is drawn on demand, none is missing
+  Expect(xe::ui::KeyboardFont(20, "Caf\xc3\xa9") == body20, "a size has every letter of its file");
+#else
   Expect(xe::ui::KeyboardFont(20, "Caf\xc3\xa9") == body28, "a size without a letter of the text gives way to the default font");
+#endif
   Expect(xe::ui::KeyboardFont(20, "Usu") != mono20 && xe::ui::KeyboardFont(13) != mono20, "never the other family");
   ImGui::Render();
   ImGui::DestroyContext();
@@ -187,9 +195,13 @@ void DrawFrames() {
   io.DisplaySize = ImVec2(1920, 1080);
   io.DeltaTime = 1.0f / 60.0f;
   io.IniFilename = nullptr;
+#if IMGUI_VERSION_NUM >= 19200  // UCL's core: letters are drawn into the atlas as they are used
+  io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
+#else
   unsigned char* pixels;
   int w, h;
   io.Fonts->GetTexDataAsRGBA32(&pixels, &w, &h);
+#endif
   const uint32_t modes[] = {kSims3, kb::flags::kNumeric, kb::flags::kEmail, kb::flags::kPhone, 0};
   for (uint32_t mode : modes) {
     kb::Editor editor(u"Name", 17, kb::OptionsFromFlags(mode));

@@ -235,6 +235,29 @@ void Tree() {
   const std::string store = Between(src, "void* X64HelperEmitter::EmitReservedStoreHelper(",
                                     "void X64HelperEmitter::EmitSaveVolatileRegs()");
   Expect(!acquire.empty() && !store.empty(), "both helpers found in x64_backend.cc");
+  if (acquire.find("reserve_generation") != std::string::npos) {
+    // UCL's core (docs/UCL-CORE.md): a reservation is an address and the generation of its granule
+    // instead of a held block, so there is none to give back; the same results as the fix's.
+    Expect(acquire.find("reserve_generation)), r9d);") != std::string::npos &&
+               acquire.find("reserve_address)), ecx);") != std::string::npos &&
+               acquire.find("bts(GetBackendFlagsPtr(), kX64BackendHasReserveBit);") != std::string::npos,
+           "a load-and-reserve replaces the reservation the thread held");
+    Expect(acquire.find("DebugBreak") == std::string::npos && acquire.find("eax") == std::string::npos &&
+               acquire.find("rax") == acquire.find("rax holds the host addr"),
+           "the load-and-reserve helper has no trap and leaves rax alone");
+    const size_t clear = store.find("btr(GetBackendFlagsPtr(), kX64BackendHasReserveBit);\n  jnc(fail);");
+    const size_t address = store.find("reserve_address)), ecx);\n  jnz(fail);", clear);
+    const size_t claim = store.find("cmpxchg(dword[rcx], edx);\n  jnz(fail);", address);
+    const size_t write = store.find("cmpxchg(ptr[r9], r8);", claim);
+    Expect(clear != std::string::npos && address != std::string::npos && claim != std::string::npos &&
+               write != std::string::npos,
+           "a store-conditional ends the reservation, and one to another address stores nothing");
+    const size_t release = store.find("L(release_fail);\n  inc(edx);\n  mov(dword[rcx], edx);", write);
+    Expect(release != std::string::npos && store.find("L(fail);\n  or_(eax, 1);", release) != std::string::npos,
+           "a store that did not happen gives its claim back and returns failure (ZF clear)");
+    Expect(store.find("DebugBreak") == std::string::npos, "no trap left in the store-conditional helper");
+    return;
+  }
 
   // Load-and-reserve: the re-entry label before the block computation, the old block given back
   // through rdx/r9 only, then the jump back; no int3 left.

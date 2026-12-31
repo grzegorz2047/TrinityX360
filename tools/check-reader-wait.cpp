@@ -283,7 +283,11 @@ void CheckTree() {
   const std::string base = Read(".deps/xenia-canary/src/xenia/gpu/command_processor.cc");
   Expect(!cp.empty() && !base.empty(), "the tree is there (run from the assembled tree's root)");
   // The read.
-  const std::string callback = Body(cp, "void VulkanCommandProcessor::ReadbackReadCallback(");
+  std::string callback = Body(cp, "void VulkanCommandProcessor::ReadbackReadCallback(");
+  if (callback.empty()) {  // UCL's core (docs/UCL-CORE.md): it says what it wrote, here nothing
+    callback = Body(cp, "std::pair<uint32_t, uint32_t> VulkanCommandProcessor::ReadbackReadCallback(");
+    Expect(Has(callback, "return {0, 0};"), "the read callback writes nothing itself");
+  }
   const size_t wait = callback.find("reader_wait::Wait(");
   Expect(wait != std::string::npos &&
              wait < callback.find("self->readback_read_fires_.fetch_add(1") &&

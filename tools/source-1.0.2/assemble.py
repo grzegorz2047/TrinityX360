@@ -1,7 +1,11 @@
 """Assemble a source tree for PS5X360 v1.0.2 from the author's public source drops.
 
     python3 -I tools/source-1.0.2/assemble.py --out build/src102 [--cache .deps/src102-cache]
-        [--version X.Y.Z] [--release]
+        [--version X.Y.Z] [--release] [--core ucl]
+
+--core ucl (or PS5X360_CORE=ucl) makes the core from the base of UCL's Xbox 360 core instead of
+netplay d2cf527aa, for a test build (ucl_core.py, docs/UCL-CORE.md); its version label ends in
+"+ucl". Without it nothing changes.
 
 The version shown on the home screen ("TrinityX360 v<version>", fix 46 and fixes/199-trinityx360-name.patch) is --version, else
 PS5X360_BUILD_VERSION, else tools/source-1.0.2/BUILD_VERSION (the test builds' candidate label),
@@ -53,6 +57,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 from layer import layer  # noqa: E402
+import ucl_core  # noqa: E402
 
 RELEASES = 'https://github.com/BrinooTk/PS5X360/releases/download'
 DROPS = {
@@ -492,6 +497,20 @@ def resolve_version(argument, environment, build_version=HERE / 'BUILD_VERSION',
     return version, source
 
 
+CORES = ('netplay', 'ucl')
+
+
+def resolve_core(argument, environment, release=False):
+    """The base of the core: --core, else PS5X360_CORE, else netplay (the shipped one). A release
+    is made with that one only: the other is for comparing on a console."""
+    core = (argument or '').strip() or (environment or '').strip() or CORES[0]
+    if core not in CORES:
+        sys.exit(f'--core {core}: one of {", ".join(CORES)}')
+    if release and core != CORES[0]:
+        sys.exit(f'release build: the {core} core is for test builds only')
+    return core
+
+
 def write_version(out, report, version, source, release):
     """<out>/VERSION (canary/CMakeLists.txt makes it XBOX360PS5_VERSION) and SOURCES.json's record."""
     (out / 'VERSION').write_text(version + '\n', newline='\n')
@@ -627,8 +646,20 @@ def main():
     parser.add_argument('--release', action='store_true',
                         help='a release build: --version or PS5X360_BUILD_VERSION must be X.Y.Z and '
                              'no fix may be left out (also PS5X360_RELEASE=1)')
+    parser.add_argument('--core', metavar='NAME',
+                        help="the core's base: netplay (default) or ucl, for a test build "
+                             '(also PS5X360_CORE)')
+    parser.add_argument('--unresolved', action='store_true',
+                        help='with --core ucl: leave the conflicts of the merge in the core, to '
+                             'renew ucl-core/*.patch (docs/UCL-CORE.md)')
     args = parser.parse_args()
     release, version, version_source, skip = settings(args, os.environ)
+    base = resolve_core(args.core, os.environ.get('PS5X360_CORE'), release)
+    if base == 'ucl':
+        if args.skip_core:
+            parser.error('--core ucl with --skip-core: there is no core to make')
+        version += '+ucl'  # shown on the home screen, so the two test builds cannot be mixed up
+        ucl_core.no_maintenance(args.cache.resolve(), os.environ)
     print(f'version {version} (from {version_source}){", release build" if release else ""}', flush=True)
     out, cache = args.out.resolve(), args.cache.resolve()
     for sub in ('include', 'platform', 'src', 'port', 'reconstructed', 'online', 'canary', 'licenses'):
@@ -649,6 +680,9 @@ def main():
     build_title(out, drops, report)
     write_version(out, report, version, version_source, release)
     apply_fixes(out, report, with_core=not args.skip_core, skip=skip)
+    if base == 'ucl':
+        ucl_core.build(out, core, NETPLAY_COMMIT, cache, SUBMODULES_EXCLUDED, report,
+                       resolve=not args.unresolved)
     report['excluded'] = {'paths': list(EXCLUDED), 'files': len(EXCLUDED_SEEN)}
     (out / 'SOURCES.json').write_text(json.dumps(report, indent=1, sort_keys=True) + '\n')
     counts = {}

@@ -54,7 +54,8 @@ build() {
        $src/src/xenia/vfs/devices/disc_image_file.cc"
   local cflags="-std=c++20 -O1 -g -pthread -march=znver2 -DFMT_HEADER_ONLY $extra $sanitize
     -I$src/src -I$tree/include -I$tree/reconstructed -I$core/src -I$core
-    -I$core/third_party/fmt/include -I$core/third_party/utfcpp/source -I$core/third_party"
+    -I$core/third_party/fmt/include -I$core/third_party/utfcpp/source -I$core/third_party
+    -idirafter $repo/tools/host-sdl3"
   export CXX launcher cflags
   # shellcheck disable=SC2016,SC2086
   printf '%s\n' "$repo/tools/check-gdfx-names.cpp" $base $vfs |
@@ -73,8 +74,17 @@ trap 'rm -rf "$orig"' EXIT
 mkdir -p "$orig/.deps/xenia-canary/src/xenia"
 cp -r "$core/src/xenia/base" "$core/src/xenia/vfs" "$orig/.deps/xenia-canary/src/xenia/"
 # Outside any repository, git apply works on the plain directory.
-(cd "$orig" && git apply -R --include='.deps/xenia-canary/src/xenia/base/*' \
-  --include='.deps/xenia-canary/src/xenia/vfs/*' "$fix")
+reverse() {
+  (cd "$orig" && git apply -R "$@" --include='.deps/xenia-canary/src/xenia/base/*' \
+    --include='.deps/xenia-canary/src/xenia/vfs/*' "$fix")
+}
+# UCL's core (docs/UCL-CORE.md) looks a device up another way; what the fix changed there is one log
+# line, so that file stays and the rest is reversed.
+if ! reverse --check 2>/dev/null; then
+  reverse --exclude='*/virtual_file_system.cc'
+else
+  reverse
+fi
 if grep -q 'fix 26' "$orig/.deps/xenia-canary/src/xenia/base/string.cc"; then
   echo "FAIL: fix 26 did not reverse" >&2
   exit 1

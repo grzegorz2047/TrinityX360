@@ -399,8 +399,12 @@ void CheckTree() {
     }
     const char* flood = Has(std::string(path), "xam_net") ? "XELOGE(\"NetDll_WSAGetLastError: {}\", last_error);"
                                                            : "XELOGE(\"Unsupported X_WSA_ERROR: {}\"";
-    const size_t site = text.find(flood);
-    Expect(site != npos && define != npos && site > define, std::string(path) + ": the flooding line is routed through a gate: " + flood);
+    size_t site = text.find(flood);
+    // UCL's core (docs/UCL-CORE.md) turns an unknown error into a guest error without a line.
+    const bool no_line = site == npos && Has(std::string(path), "xsocket") &&
+                         Has(text, "transport_->") && !Has(text, "Unsupported X_WSA_ERROR: {}");
+    if (no_line) site = define;
+    Expect(define != npos && (no_line || (site != npos && site > define)), std::string(path) + ": the flooding line is routed through a gate: " + flood);
   }
 
   const std::string main_cpp = Read("src/canary_game_main.cpp");

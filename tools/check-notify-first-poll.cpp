@@ -258,6 +258,22 @@ void CoreUsesThem() {
   assert(listener.find("notifications_.pending()") != std::string::npos);
 
   const std::string socket = Read(".deps/xenia-canary/src/xenia/kernel/xsocket.cc");
+  const char* const transport_path = ".deps/xenia-canary/src/xenia/kernel/host_transport_posix.cc";
+  if (std::ifstream(transport_path)) {
+    const std::string transport = Read(transport_path);
+    // UCL's core (docs/UCL-CORE.md): the host's calls are in a transport of their own, which has
+    // both options as ~SO_LINGER and ~SO_REUSEADDR; both before the generic setsockopt.
+    const auto option = transport.find("int HostTransport::SetOption(");
+    const auto dont_linger = transport.find("if (level == SOL_SOCKET && optname == ~SO_LINGER", option);
+    const auto off = transport.find("native_linger.l_onoff = !dont_linger;", dont_linger);
+    const auto exclusive = transport.find("if (level == SOL_SOCKET && optname == ~SO_REUSEADDR", off);
+    const auto rest = transport.find("setsockopt(native_handle_, level, optname, value, len));", exclusive);
+    assert(option != std::string::npos && dont_linger != std::string::npos && off != std::string::npos &&
+           exclusive != std::string::npos && rest != std::string::npos);
+    assert(socket.find("transport_->SetOption(native_level, native_optname,") != std::string::npos);
+    std::printf("  the core's listener, RegisterNotifyListener and the host transport use them\n");
+    return;
+  }
   const auto set_option = socket.find("XSocket::SetOption(");
   const auto classify = socket.find("socket_option::Classify(level, optname)");
   const auto generic = socket.find("int ret = setsockopt(native_handle_", set_option);

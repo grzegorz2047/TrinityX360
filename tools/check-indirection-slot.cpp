@@ -58,6 +58,9 @@ extern "C" int posix_memalign(void** pointer, size_t alignment, size_t size);
 #include <utility>
 #include <vector>
 
+#ifndef FMT_HEADER_ONLY
+#define FMT_HEADER_ONLY  // UCL's core logs from the header under test; the check links no fmt
+#endif
 #if defined(__clang__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunknown-pragmas"  // cvar.h's MSVC pragmas
@@ -75,6 +78,17 @@ extern "C" int posix_memalign(void** pointer, size_t alignment, size_t size);
 #include <signal.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
+
+#if __has_include("xenia/cpu/ppc/ppc_estimates.cc")
+// UCL's core (docs/UCL-CORE.md): ResetGuestCode logs, and nothing is logged here.
+namespace xe::logging {
+bool ShouldLog(LogLevel, uint32_t) { return false; }
+namespace internal {
+std::pair<char*, size_t> GetThreadBuffer() { return {nullptr, 0}; }
+void AppendLogLine(LogLevel, const char, size_t) {}
+}  // namespace internal
+}  // namespace xe::logging
 #endif
 
 namespace {
@@ -218,6 +232,7 @@ class TestCache : public CodeCacheBase<TestCache> {
   void* LookupUnwindInfo(uint64_t) override { return nullptr; }
   void FillCode(void*, size_t) {}
   void FlushCodeRange(void*, size_t) {}
+  void ResetGuestUnwind() {}  // UCL's core asks for it when a title is unloaded
   UnwindReservation RequestUnwindReservation(uint8_t*) { return {}; }
   void PlaceCode(uint32_t, void*, const EmitFunctionInfo&, void*, UnwindReservation) {}
 
@@ -346,19 +361,26 @@ void CheckStores(TestCache& cache) {
              Raw(0x88000010u) == 0x40002000u,
          "a second store to that page does not commit or fill it again");
 
-  // PlaceGuestCode's "fix up indirection table".
+  // PlaceGuestCode's "fix up indirection table". UCL's core (docs/UCL-CORE.md) leaves the slot to
+  // X64Assembler::Assemble's AddIndirection, once the code is relocated: the check does the same.
+  const auto place_in_slot = [&](uint32_t guest) {
+    cache.PlaceGuestCode(guest, machine_code, info, nullptr, execute, write);
+#if __has_include("xenia/cpu/ppc/ppc_estimates.cc")
+    cache.AddIndirection(guest, uint32_t(reinterpret_cast<uintptr_t>(execute)));
+#endif
+  };
   for (uint32_t guest : kNoSlot) {
     cache.PlaceGuestCode(guest, machine_code, info, nullptr, execute, write);
   }
   Expect(Raw(0x9FFFFFFCu) == 0, "PlaceGuestCode(0x9FFFFFFC) stores no slot");
   const size_t commits_place = g_table_commits.size();  // after the on-demand page above
-  cache.PlaceGuestCode(0x82000200u, machine_code, info, nullptr, execute, write);
+  place_in_slot(0x82000200u);
   Expect(Raw(0x82000200u) == uint32_t(reinterpret_cast<uintptr_t>(execute)),
          "PlaceGuestCode(0x82000200) stores its code address in the slot");
   Expect(g_table_commits.size() == commits_place && Raw(0x82000100u) == 0x40001100u,
          "PlaceGuestCode(0x82000200) neither commits nor refills its committed page (the slot of "
          "0x82000100 in it is " + Hex(Raw(0x82000100u)) + ")");
-  cache.PlaceGuestCode(0x8C000400u, machine_code, info, nullptr, execute, write);
+  place_in_slot(0x8C000400u);
   Expect(CommittedTable(0x8C000000u, 0x8C001000u) &&
              Raw(0x8C000400u) == uint32_t(reinterpret_cast<uintptr_t>(execute)) &&
              Raw(0x8C000000u) == kDefault,
@@ -575,8 +597,13 @@ void CheckAssembledTree() {
          "AddIndirection stores through CommittedIndirectionSlot");
   const std::string place = Body(cache, "void PlaceGuestCode(");
   const size_t fixup = place.find("// Fix up indirection table");
-  Expect(fixup != std::string::npos &&
-             place.find("CommittedIndirectionSlot(guest_address)", fixup) != std::string::npos,
+  // UCL's core (docs/UCL-CORE.md): no fix-up there, X64Assembler::Assemble's AddIndirection does it.
+  const bool by_assembler =
+      fixup == std::string::npos && place.find("indirection_table") == std::string::npos &&
+      place.find("// The assembler adds the indirection once the code is relocated.") != std::string::npos;
+  Expect(by_assembler ||
+             (fixup != std::string::npos &&
+              place.find("CommittedIndirectionSlot(guest_address)", fixup) != std::string::npos),
          "PlaceGuestCode's fix-up stores through CommittedIndirectionSlot");
   const std::string commit = Body(cache, "void CommitExecutableRange(");
   Expect(commit.find("guest_low = slot_low;") != std::string::npos &&

@@ -113,7 +113,12 @@ int main() {
   CHECK(Count(ui_cc, "a dialog could not be shown on the UI thread; released") == 2);
   // ... and the game gets a failure there, not 1.0.2's uninitialized result; every closed
   // dialog's result is logged.
-  CHECK(Count(ui_cc, "      result = X_ERROR_FUNCTION_FAILED;\n      delete dialog;") == 2);
+  // UCL's core (docs/UCL-CORE.md) makes the dialog on the UI thread, so one that is not shown was
+  // never made; its result starts as a failure.
+  CHECK(Count(ui_cc, "      result = X_ERROR_FUNCTION_FAILED;\n      delete dialog;") == 2 ||
+        (Count(ui_cc, "    X_RESULT result = X_ERROR_FUNCTION_FAILED;") == 2 &&
+         Count(ui_cc, "released\");\n    kernel_state()->xam_state()->SetUIActive(false);\n"
+                      "    return X_ERROR_FUNCTION_FAILED;") == 2));
   CHECK(Count(ui_cc, "System UI: dialog closed, result {:08X}") == 2);
   CHECK(Count(game, "SystemUiFlag::kGuide, ui_now") == 1);
   CHECK(Count(game, "is_xam_dialog_present_.store(ui_now)") == 0);

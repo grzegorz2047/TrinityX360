@@ -12,6 +12,10 @@ tree: title paths as they are (`src/`, `include/`, `platform/`, `port/`), core p
 the title files it changes. Some drop files have CRLF line endings; the patches keep them byte
 for byte (`.gitattributes`: `-text`).
 
+With `--core ucl` (test builds only) the patched core is then merged with the newer base of UCL's
+Xbox 360 core: [`docs/UCL-CORE.md`](../../../docs/UCL-CORE.md), checked by `tools/check-ucl-core.py`.
+A fix needs nothing for it unless it changes a line that `ucl-core/resolution.patch` also changes.
+
 **Rule: shader and pipeline cache versions.** A player's Vulkan pipeline cache (`.xpso`) is
 dropped and rebuilt only when its stored version changes, and that version is
 `std::max(PipelineDescription::kVersion, SpirvShaderTranslator::Modification::kVersion)`

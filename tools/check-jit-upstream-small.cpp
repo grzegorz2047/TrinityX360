@@ -73,6 +73,9 @@ extern "C" int posix_memalign(void** pointer, size_t alignment, size_t size);
 #endif
 #include "xenia/base/arena.cc"
 #include "xenia/base/string_buffer.cc"
+#if __has_include("xenia/cpu/ppc/ppc_estimates.cc")  // UCL's core (docs/UCL-CORE.md)
+#include "xenia/cpu/ppc/ppc_estimates.cc"
+#endif
 #include "xenia/cpu/hir/opcodes.cc"
 #include "xenia/cpu/hir/instr.cc"
 #include "xenia/cpu/hir/value.cc"
@@ -109,6 +112,25 @@ xe::cpu::hir::Block* CountMerge(xe::cpu::hir::Block* left, xe::cpu::hir::Block* 
 namespace cvar {
 std::map<std::string, IConfigVar*>* ConfigVars = nullptr;
 std::vector<std::string>* config_type_mismatch_warnings = nullptr;
+#if __has_include("xenia/cpu/ppc/ppc_estimates.cc")
+// UCL's core has these in cvar.cc, away from the variables' templates.
+namespace detail {
+#define CHECK_CVAR_TYPE(type)                                                                  \
+  void AddLaunchOption(cxxopts::Options*, const std::string&, const std::string&,              \
+                       const std::string&, const type*) { std::abort(); }                      \
+  type GetLaunchOption(cxxopts::ParseResult*, const std::string&, const type*) { std::abort(); } \
+  std::optional<type> GetConfigValue(const toml::node*, const type*) { std::abort(); }
+CHECK_CVAR_TYPE(bool)
+CHECK_CVAR_TYPE(int32_t)
+CHECK_CVAR_TYPE(uint32_t)
+CHECK_CVAR_TYPE(int64_t)
+CHECK_CVAR_TYPE(uint64_t)
+CHECK_CVAR_TYPE(double)
+CHECK_CVAR_TYPE(std::string)
+CHECK_CVAR_TYPE(std::filesystem::path)
+#undef CHECK_CVAR_TYPE
+}  // namespace detail
+#endif
 }  // namespace cvar
 namespace cvars {
 uint64_t break_on_instruction = 0;
@@ -1038,7 +1060,17 @@ void CheckTree() {
   const std::string core = ".deps/xenia-canary/src/xenia/cpu/";
   const std::string memory = NoSpace(ReadFile(core + "ppc/ppc_emit_memory.cc"));
   // lswx / stswx stay unimplemented: they need XER's byte count, which this core does not keep.
+  // UCL's core (docs/UCL-CORE.md) keeps it and has both, through the string emitter of lswi / stswi.
+  const bool has_xer_count = memory.find("f.LoadXERCount()") != std::string::npos;
+  if (has_xer_count) {
+    Expect(memory.find("intInstrEmit_lswx(PPCHIRBuilder&f,constInstrData&i){returnInstrEmit_StringIndexed(f,i,false);}") !=
+                   std::string::npos &&
+               memory.find("intInstrEmit_stswx(PPCHIRBuilder&f,constInstrData&i){returnInstrEmit_StringIndexed(f,i,true);}") !=
+                   std::string::npos,
+           "lswx and stswx go by XER's byte count");
+  }
   for (const char* name : {"lswx", "stswx"}) {
+    if (has_xer_count) break;
     Expect(memory.find(std::string("intInstrEmit_") + name +
                        "(PPCHIRBuilder&f,constInstrData&i){XEINSTRNOTIMPLEMENTED();return1;}") != std::string::npos,
            std::string(name) + " is still reported as unimplemented (no XER byte count in this core)");

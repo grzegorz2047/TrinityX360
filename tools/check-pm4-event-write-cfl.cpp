@@ -266,16 +266,22 @@ void CheckTree() {
 
   const std::string ib = Function(pm4, "void COMMAND_PROCESSOR::ExecuteIndirectBuffer(uint32_t ptr,");
   Expect(ib.find("if (COMMAND_PROCESSOR::ExecutePacket()) {\n        continue;\n      } else {") != std::string::npos &&
-             ib.find("        break;\n      }\n    } while (reader_.read_count());") != std::string::npos,
+             (ib.find("        break;\n      }\n    } while (reader_.read_count());") != std::string::npos ||
+              // UCL's core (docs/UCL-CORE.md) also stops when the title is ended.
+              ib.find("        break;\n      }\n    } while (reader_.read_count() && !abort_ring_buffer_);") != std::string::npos),
          "an indirect buffer still stops at a failed packet (what dropped the rest of it)");
   const std::string unimplemented = Function(pm4, "bool COMMAND_PROCESSOR::HitUnimplementedOpcode(uint32_t opcode,");
   Expect(unimplemented.find("return false;") != std::string::npos, "an unimplemented opcode still fails its packet");
 
   const std::string shd = Function(pm4, "bool COMMAND_PROCESSOR::ExecutePacketType3_EVENT_WRITE_SHD(");
+  // UCL's core sends off a pending readback between the first two.
   Expect(Count(shd, "reader_.ReadAndSwap<uint32_t>()") == 3 && Count(shd, "reader_.") == 3 &&
-             shd.find("uint32_t initiator = reader_.ReadAndSwap<uint32_t>();\n  uint32_t address = "
-                      "reader_.ReadAndSwap<uint32_t>();\n  uint32_t value = reader_.ReadAndSwap<uint32_t>();") !=
-                 std::string::npos,
+             (shd.find("uint32_t initiator = reader_.ReadAndSwap<uint32_t>();\n  uint32_t address = "
+                       "reader_.ReadAndSwap<uint32_t>();\n  uint32_t value = reader_.ReadAndSwap<uint32_t>();") !=
+                  std::string::npos ||
+              shd.find("uint32_t initiator = reader_.ReadAndSwap<uint32_t>();\n  FlushReadbackIfPending();\n"
+                       "  uint32_t address = reader_.ReadAndSwap<uint32_t>();\n"
+                       "  uint32_t value = reader_.ReadAndSwap<uint32_t>();") != std::string::npos),
          "the SHD handler reads exactly initiator, address, value (the CFL layout)");
   Expect(shd.find("if ((initiator >> 31) & 0x1) {") != std::string::npos && shd.find("data_value = counter_;") != std::string::npos &&
              shd.find("data_value = value;") != std::string::npos && shd.find("address &= ~0x3;") != std::string::npos &&

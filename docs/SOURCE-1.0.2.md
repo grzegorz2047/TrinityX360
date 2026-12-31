@@ -16,6 +16,8 @@ source (see [Releases](#releases)). The released app is **TrinityX360** (named P
   [`build-source-1.0.2.yml`](../.github/workflows/build-source-1.0.2.yml)
 - Release (draft, package and corresponding source):
   [`release-source.yml`](../.github/workflows/release-source.yml) (see [Releases](#releases))
+- The same port on the newer base of UCL's Xbox 360 core, for test builds only:
+  [`UCL-CORE.md`](UCL-CORE.md)
 - Comparison: [`tools/source-1.0.2/compare.py`](../tools/source-1.0.2/compare.py)
 - The binary patches of the `v1.0.2-opt*` releases as source changes, and the later fixes:
   [`tools/source-1.0.2/fixes`](../tools/source-1.0.2/fixes/README.md) (see
@@ -47,6 +49,8 @@ pinned reference commits) and uses ccache: with the cache, the RADV build and Me
 skipped (dependencies 36 s instead of up to 9 min). It runs by hand (`workflow_dispatch`; GitHub
 offers the button because `main` carries a copy of the workflow file) for a test build, and as a
 reusable workflow (`workflow_call`) from the source release (see [Releases](#releases)).
+With `image` on, a dispatched build also makes the `PPSA83600.ffpkg` test image from the official
+package and the new eboot (artifact `test-image-<label>`).
 
 Earlier runs, each fixing what the previous one found:
 [44482112072](https://github.com/grzegorz2047/TrinityX360/actions/runs/44482112072) (stale core

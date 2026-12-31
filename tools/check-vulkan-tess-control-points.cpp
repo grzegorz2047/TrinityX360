@@ -256,6 +256,28 @@ void CheckTree(const std::string& root) {
   Expect(!vk.empty(), "tree: vulkan_pipeline_cache.cc missing");
   Expect(vk.find("#include \"xenia/gpu/vulkan/tessellation_control_points.h\"") != std::string::npos,
          "tree: vulkan_pipeline_cache.cc includes the helper");
+  if (vk.find("bool VulkanPipelineCache::UsesPerCornerControlPoints(") != std::string::npos) {
+    // UCL's core (docs/UCL-CORE.md) has upstream's own fix: one test for the three sites.
+    Expect(std::regex_search(vk, std::regex(
+               R"(UsesPerCornerControlPoints\(\s*const PipelineDescription& description\) \{\s*if \(description\.tessellation_mode == PipelineTessellationMode::kAdaptive\) \{\s*return true;)")),
+           "tree: adaptive patches take every corner");
+    Expect(std::regex_search(vk, std::regex(
+               R"(return host_vertex_shader_type ==\s*Shader::HostVertexShaderType::kTriangleDomainCPIndexed \|\|\s*host_vertex_shader_type ==\s*Shader::HostVertexShaderType::kQuadDomainCPIndexed;)")),
+           "tree: triangle and quad lists take every corner, patch-indexed draws do not");
+    Expect(vk.find("description.tessellation_patch,\n        UsesPerCornerControlPoints(description));") != std::string::npos &&
+               vk.find("pipeline_description.tessellation_patch,\n            UsesPerCornerControlPoints(pipeline_description));") !=
+                   std::string::npos,
+           "tree: both hull shader choices go by it");
+    Expect(std::regex_search(vk, std::regex(
+               R"(if \(UsesPerCornerControlPoints\(description\)\) \{\s*tessellation_state\.patchControlPoints =\s*\(description\.tessellation_patch ==\s*PipelineTessellationPatchType::kTriangle\)\s*\? 3\s*: 4;\s*\} else \{\s*tessellation_state\.patchControlPoints = 1;)")) &&
+               Count(vk, "patchControlPoints =") == 2,
+           "tree: patchControlPoints goes by it");
+    for (const char* hs : {"discrete_triangle_3cp_hs_", "discrete_quad_4cp_hs_", "continuous_triangle_3cp_hs_",
+                           "continuous_quad_4cp_hs_"})
+      Expect(std::regex_search(vk, std::regex(std::string(R"(use_control_point_count\s*\? )") + hs)),
+             std::string("tree: GetTessellationControlShader still has '") + hs + "'");
+    return;
+  }
   auto calls = CallArguments(vk, "GetTessellationPatchControlPointCount");
   Expect(calls.size() == 3,
          "tree: the helper is used at exactly the three sites (hull shader at creation, for stored "

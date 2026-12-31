@@ -13,7 +13,8 @@
 # label in the tree's VERSION and SOURCES.json, the release eboot check, the GPL source tarball
 # step), tools/check-source-package.py (package.py), tools/check-release-images.py
 # (make_images.sh's title id and the release workflows' image names), tools/check-release-guard.py
-# (release-source.yml's decisions) and tools/check-core-commit.py (build.sh's core commit).
+# (release-source.yml's decisions), tools/check-core-commit.py (build.sh's core commit) and
+# tools/check-ucl-core.py (the core on the base of UCL's, ucl_core.py).
 # tools/check-docs-reloaded.py checks the user docs for the app's name, TrinityX360 since 1.0.6
 # (PS5X360Reloaded before), and its title id (PPSA83600, next to the official PPSA50011).
 # tools/check-kinect-page.mjs (fix 56: the phone camera page and its pairing state) runs with node,
@@ -973,6 +974,14 @@ if "$python" -I "$repo/tools/check-core-commit.py"; then
   echo "pass check-core-commit.py"
 else
   echo "FAIL check-core-commit.py"
+  status=1
+fi
+# The core on the base of UCL's (docs/UCL-CORE.md): its merge on small repositories, its patches.
+echo "=== check-ucl-core.py"
+if "$python" -I "$repo/tools/check-ucl-core.py"; then
+  echo "pass check-ucl-core.py"
+else
+  echo "FAIL check-ucl-core.py"
   status=1
 fi
 # The mihawk-99 reference pins: PS5_Vulkan fde9e379 and the PS5_Mesa and PS5_PayloadSDK commits its

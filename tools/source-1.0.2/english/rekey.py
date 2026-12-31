@@ -594,6 +594,14 @@ def before_tree(tree, work):
     # made for and later fixes do not end up in it.
     copied = {rel for rel, _ in code_files(before)}
     included = [f'--include={rel}' for rel in sorted(copied)]
+    # A tree on UCL's core (docs/UCL-CORE.md) has its title patch after every fix: reversed first.
+    title = FIX.parent.parent / 'ucl-core' / 'title.patch'
+    if title.exists():
+        def title_patch(*options):
+            return subprocess.run(GIT + ['apply', '-R', *options, '--whitespace=nowarn', *included, str(title)],
+                                  cwd=before, env=env, capture_output=True, text=True)
+        if title_patch('--check').returncode == 0:
+            title_patch().check_returncode()
     for later in reversed(later_fixes()):
         touched = set(re.findall(r'^diff --git a/(\S+) b/', later.read_text(encoding='utf-8', errors='replace'), re.M))
         if not touched & copied:

@@ -239,13 +239,18 @@ void CheckTree() {
   assert(vec.find("e.vpackuswb(i.dest, e.xmm0, e.xmm1);") != std::string::npos);
   assert(vec.find("e.vpackusdw(i.dest, e.xmm0, e.xmm1);") != std::string::npos);
   // a52f5176c, at every site the core has
-  assert(Count(seq, "e.vroundsd(i.dest, src1, src1, 0b") == 4);
+  // UCL's core (docs/UCL-CORE.md) also rounds in MXCSR's mode, and its square root goes through
+  // xmm2, which it looks at for a NaN first.
+  const bool ucl = seq.find("ppc::EstimateReciprocal") != std::string::npos;
+  assert(Count(seq, "e.vroundsd(i.dest, src1, src1, 0b") == (ucl ? 5 : 4));
+  assert(seq.find("e.vroundsd(i.dest, src1);") == std::string::npos);
   assert(seq.find("e.vcvtsi2sd(i.dest, e.xmm0, input);") != std::string::npos);
   assert(seq.find("e.vcvtsd2ss(i.dest, src, src);") != std::string::npos);
   assert(seq.find("e.vcvtss2sd(i.dest, src, src);") != std::string::npos);
   assert(seq.find("e.vsqrtss(i.dest, src1, src1);") != std::string::npos);
-  assert(seq.find("e.vsqrtsd(i.dest, src1, src1);") != std::string::npos);
-  assert(Count(seq, "e.vcvtsd2ss(e.xmm1, e.xmm2, e.xmm2);") == 2);
+  assert(seq.find(ucl ? "e.vsqrtsd(e.xmm2, src1, src1);" : "e.vsqrtsd(i.dest, src1, src1);") !=
+         std::string::npos);
+  assert(Count(seq, "e.vcvtsd2ss(e.xmm1, e.xmm2, e.xmm2);") == (ucl ? 3 : 2));
   for (const char* two : {"e.vcvtsd2ss(i.dest, src);", "e.vcvtss2sd(i.dest, src);", "e.vcvtsi2sd(i.dest, input);",
                           "e.vcvtsd2ss(e.xmm1, e.xmm2);", "e.vcvtsd2ss(e.xmm0, srcreg);"})
     assert(seq.find(two) == std::string::npos);

@@ -96,7 +96,9 @@ void CheckTree() {
   const size_t suspend = code.find("X_STATUS XThread::Suspend(uint32_t* out_suspend_count) {");
   Expect(code.find("suspend_trace_.Note(xbox360ps5::suspend_trace::kSuspendedBy,", suspend) != std::string::npos,
          "a suspension by another thread noted");
-  const size_t self = code.find("uint32_t XThread::SelfSuspend() {");
+  size_t self = code.find("uint32_t XThread::SelfSuspend() {");
+  if (self == std::string::npos)  // UCL's core (docs/UCL-CORE.md): the count goes out by pointer
+    self = code.find("X_STATUS XThread::SelfSuspend(uint32_t* out_suspend_count) {");
   const size_t mark = code.find("entering_self_suspend_.store(true, std::memory_order_relaxed);", self);
   size_t add = code.find("const uint32_t previous = suspend_count.fetch_add(1);", self);
   if (add == std::string::npos)  // fix 151: raised through Raise, which stops at 255

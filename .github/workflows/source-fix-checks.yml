@@ -64,6 +64,8 @@ on:
       - 'tools/check-release-guard.py'
       - 'tools/check-release-images.py'
       - 'tools/check-core-commit.py'
+      - 'tools/check-ucl-core.py'
+      - 'tools/host-sdl3/**'
       - 'tools/check-reference-pins.py'
       - 'tools/build-radv-platform.sh'
       - '.github/workflows/build-ps5.yml'
@@ -381,7 +383,12 @@ permissions:
 
 jobs:
   checks:
-    name: Fix checks on the assembled 1.0.2 tree
+    # Both cores: the one that ships, and the one on the base of UCL's (docs/UCL-CORE.md).
+    name: Fix checks on the assembled 1.0.2 tree${{ matrix.core == 'ucl' && ' (UCL core)' || '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        core: [netplay, ucl]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -427,7 +434,7 @@ jobs:
         id: cc_keys
         run: |
           if [[ -f tools/ci/ccache_keys.py ]]; then
-            python3 -I tools/ci/ccache_keys.py keys --prefix fix-checks-ccache- --run-id ${{ github.run_id }}-${{ github.run_attempt }}
+            python3 -I tools/ci/ccache_keys.py keys --prefix fix-checks-ccache- --run-id ${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.core }}
           else  # a tree from before tools/ci (an older line or tag): this commit's runs, then the newest
             sha=$(git rev-parse HEAD)
             { echo "sha=$sha"; echo "key=fix-checks-ccache-$sha-${{ github.run_id }}-${{ github.run_attempt }}"; echo "restore-keys=fix-checks-ccache-$sha-"; echo "fallback=fix-checks-ccache-"; } >> "$GITHUB_OUTPUT"
@@ -452,6 +459,8 @@ jobs:
           restore-keys: ${{ steps.cc_keys.outputs.fallback }}
 
       - name: Assemble the 1.0.2 source tree
+        env:
+          PS5X360_CORE: ${{ matrix.core }}
         run: python3 -I tools/source-1.0.2/assemble.py --out build/src102 --cache .deps/src102-cache
 
       - name: Host checks of the fixes
@@ -486,4 +495,4 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/ccache
-          key: ${{ steps.cc_keys.outputs.key || format('fix-checks-ccache-{0}-{1}', github.run_id, github.run_attempt) }}
+          key: ${{ steps.cc_keys.outputs.key || format('fix-checks-ccache-{0}-{1}-{2}', github.run_id, github.run_attempt, matrix.core) }}

@@ -107,7 +107,9 @@ void CheckTree() {
   const std::string object = Read(".deps/xenia-canary/src/xenia/kernel/xobject.cc");
   const size_t create = object.find("uint8_t* XObject::CreateNative(uint32_t size) {");
   const size_t mem_note = object.find("xbox360ps5::system_heap::NoteObject(mem, uint32_t(type()));  // fix 79", create);
-  const size_t type_alloc = object.find("auto object_type = memory()->SystemHeapAlloc(sizeof(X_OBJECT_TYPE));", create);
+  size_t type_alloc = object.find("auto object_type = memory()->SystemHeapAlloc(sizeof(X_OBJECT_TYPE));", create);
+  if (type_alloc == std::string::npos)  // UCL's core: only for a type the kernel does not export
+    type_alloc = object.find("} else if (auto object_type =\n                 memory()->SystemHeapAlloc(sizeof(X_OBJECT_TYPE))) {", create);
   const size_t type_note = object.find("xbox360ps5::system_heap::NoteObject(object_type, uint32_t(type()));  // fix 79", type_alloc);
   Expect(create != std::string::npos && mem_note != std::string::npos && type_alloc != std::string::npos && type_note != std::string::npos &&
              type_note - type_alloc < 200,
